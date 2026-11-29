@@ -20,6 +20,8 @@ Macroeconomic and field studies ground StigmeRig verification gates against unme
 - **Brownfield Slowdown**: METR (2025/2026 brownfield RCT) measured slower delivery when AI agents skip codebase verification.
 - **Documentation Drag**: Rotenstein et al. (*JAMA*, 2025) and Murray (*JAMIA Open*, 2025) documented review burden from verbose machine output.
 - **Safety Reset**: Amazon 90-Day Code Safety Reset (2026) reinforced mandatory human review gates and rollback discipline.
+- **PR Bloat & Wait**: Faros AI (`faros.ai`, 1,255 teams) measured `+154%` PR growth and `+91%` review delays.
+- **Throughput vs Stability**: Google Cloud DORA (`dora.dev`, ~5,000 respondents) tied unguarded AI velocity to stability drops.
 
 Four engineering papers and essays shaped the execution architecture directly.
 
@@ -46,6 +48,8 @@ The table below maps practitioner talks and reference repositories to StigmeRig 
 | Nouha Dziri (Cohere) | [Talk](https://www.youtube.com/watch?v=maitMe9HCvw "talk") | Early planning bursts, `archetype_models`, `tier_overprovisioned_alert` |
 | Garry Tan (GStack) | [Talk](https://www.youtube.com/watch?v=wkv2ifxPpF8 "talk") | Thin execution runner, specialized archetypes |
 | Design Engineering | [Talk](https://www.youtube.com/watch?v=4Oq_gdhjYUw "talk") | Separating discovery spikes from `WaveRunner` |
+| Jarred Sumner (Anthropic / Bun) | [Talk](https://youtu.be/TvsF67C2F54 "talk") | `scope_hygiene_warn`, pre-wave test locks, warm subsystem builders |
+| Louis Claxton (Anthropic) | [Playbook](https://claude.com/resources/articles/the-ai-native-sdlc-playbook "essay") | Statistical control bands, pre-wave test locks, `max_diff_lines` bloat guard, 5-nit review cap |
 | Reference Repos | [ecc](https://github.com/affaan-m/ecc "repo"), [lacuna-research-mcp](https://github.com/tiptreesystems/lacuna-research-mcp "repo") | Isolated git worktrees (`ecc`), automated trap harvesting (`lacuna-research-mcp`) |
 
 ## 3. Adjudicated Design Trade-Offs (Adopt / Adapt / Defer / Reject)
@@ -72,6 +76,8 @@ StigmeRig adapts external verification and model-routing patterns for local CLI 
 - **Trap Lifecycle**: Blocker deduplication and `@remove-when` (`TRAP-EVG-001`) keep rule sets compact across releases.
 - **Discovery Isolation**: Exploratory spikes run outside `WaveRunner` before formal task decomposition begins.
 - **Friction Scoring**: StigmeRig applies the 4-axis `HIGH_FRICTION_PR_RUBRIC` locally without remote PR bots.
+- **Warm Subsystem Builders**: Builders continue inside one lease with pre-wave locked test suites while leaf verifiers stay cold.
+- **Statistical Control Bands & Test Locks**: StigmeRig applies Western Electric drift tiers (`stigmerig telemetry bands`), `lock-tests`, and a 5-nit linter-skip rubric.
 
 ### Defer
 
@@ -81,6 +87,7 @@ StigmeRig defers large-scale distributed features that exceed single-operator lo
 - **High-Volume Issue Daemons**: Autonomous triage daemons for `1,000+` external issues remain deferred.
 - **External Formal Provers**: Standalone SMT and TLA+ theorem provers stay deferred beyond `--baseline` trap assertions.
 - **Multi-Region Task Brokers**: Distributed consensus clusters remain unnecessary for single-machine repositories.
+- **Massive Burst Generation**: 140-agent code bursts require external conformance suites and frontier-lab compute beyond local single-operator rigs.
 
 ### Reject
 

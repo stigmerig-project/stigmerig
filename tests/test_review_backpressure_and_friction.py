@@ -545,7 +545,7 @@ class TestReviewBackpressureAndFriction(unittest.TestCase):
                         evidence_paths=[evidence],
                     )
                 self.assertTrue(ok2, msg2)
-                self.assertNotIn("Warning: high-friction task 'TASK-905'", err_buf2.getvalue())
+                self.assertNotIn("Warning: task 'TASK-905'", err_buf2.getvalue())
 
                 with db.get_audit_conn() as aconn:
                     rows = aconn.execute(
@@ -697,6 +697,348 @@ class TestReviewBackpressureAndFriction(unittest.TestCase):
             finally:
                 try:
                     wt_mgr.remove_worktree("TASK-906", delete_branch=True)
+                except Exception:
+                    pass
+                subprocess.run(["git", "worktree", "prune"], cwd=str(repo), capture_output=True)
+                gc.collect()
+
+    def test_non_high_friction_builder_logs_scope_hygiene_warn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test Runner"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "user.email", "runner@local.test"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=str(repo), check=True)
+            (repo / "tests").mkdir()
+            (repo / "tests" / "test_auth.py").write_text(
+                "def test_ok():\n    assert 1 == 1\n    assert 2 == 2\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "tests/test_auth.py"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init tests"], cwd=str(repo), check=True, capture_output=True)
+
+            db = StigmeRigDB(rig_dir=repo / ".stigmerig", workspace_root=repo)
+            db.init_rig(scaffold_icm=False)
+            (repo / ".stigmerig" / "rig.json").write_text(
+                json.dumps({
+                    "version": "0.1.0",
+                    "max_pending_review": 3,
+                    "high_friction_tags": ["security", "infra"],
+                }, indent=2),
+                encoding="utf-8",
+            )
+            wt_mgr = WorktreeManager(repo_root=repo)
+            runner = WaveRunner(db=db, worktree_mgr=wt_mgr)
+            evidence = repo / "proof.log"
+            evidence.write_text("targeted check ok\n", encoding="utf-8")
+
+            try:
+                db.create_task("TASK-907", "Untagged builder deletes test assertion")
+
+                def builder_deletes_assertion(exec_dir: Path) -> bool:
+                    (exec_dir / "tests" / "test_auth.py").write_text(
+                        "def test_ok():\n    assert 2 == 2\n",
+                        encoding="utf-8",
+                    )
+                    return True
+
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    ok, msg = runner.run_task_in_worktree(
+                        task_id="TASK-907",
+                        agent="builder-1",
+                        action_fn=builder_deletes_assertion,
+                        archetype="diff_synthesizer",
+                        allow_self_approval=True,
+                        evidence_paths=[evidence],
+                    )
+                self.assertTrue(ok, msg)
+                stderr_text = err_buf.getvalue()
+                self.assertIn("Warning: task 'TASK-907' (diff_synthesizer)", stderr_text)
+                self.assertIn("tests/test_auth.py", stderr_text)
+
+                with db.get_audit_conn() as aconn:
+                    rows = aconn.execute(
+                        "SELECT task_id, action, verification_status FROM audit_log WHERE action = 'scope_hygiene_warn'"
+                    ).fetchall()
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["task_id"], "TASK-907")
+                self.assertEqual(rows[0]["verification_status"], "warn")
+                audit_ok, audit_msg = db.verify_audit_chain()
+                self.assertTrue(audit_ok, audit_msg)
+            finally:
+                try:
+                    wt_mgr.remove_worktree("TASK-907", delete_branch=True)
+                except Exception:
+                    pass
+                subprocess.run(["git", "worktree", "prune"], cwd=str(repo), capture_output=True)
+                gc.collect()
+
+    def test_is_test_lock_active_and_rig_json_validation(self) -> None:
+        self.assertFalse(self.db.is_test_lock_active("not-a-mapping"))  # type: ignore[arg-type]
+        self.assertFalse(self.db.is_test_lock_active(None))  # type: ignore[arg-type]
+        self.assertFalse(self.db.is_test_lock_active({"tags": "foo, bar"}))
+        self.assertTrue(self.db.is_test_lock_active({"tags": "foo, Lock-Tests "}))
+
+        self._write_rig_json({"version": "0.1.0", "enforce_test_lock": True})
+        self.assertTrue(self.db.is_test_lock_active({"tags": ""}))
+
+        self._write_rig_json({"version": "0.1.0", "enforce_test_lock": "yes"})
+        with self.assertRaises(ValueError):
+            self.db.is_test_lock_active({"tags": "foo"})
+
+    def test_wave_lock_tests_blocks_builder_pre_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test Runner"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "user.email", "runner@local.test"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=str(repo), check=True)
+            (repo / "tests").mkdir()
+            (repo / "tests" / "test_auth.py").write_text(
+                "def test_ok():\n    assert 1 == 1\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "tests/test_auth.py"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init tests"], cwd=str(repo), check=True, capture_output=True)
+
+            db = StigmeRigDB(rig_dir=repo / ".stigmerig", workspace_root=repo)
+            db.init_rig(scaffold_icm=False)
+            wt_mgr = WorktreeManager(repo_root=repo)
+            runner = WaveRunner(db=db, worktree_mgr=wt_mgr)
+            evidence = repo / "proof.log"
+            evidence.write_text("targeted check ok\n", encoding="utf-8")
+
+            main_head_before = subprocess.run(
+                ["git", "rev-parse", "refs/heads/main"],
+                cwd=str(repo),
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            main_count_before = int(
+                subprocess.run(
+                    ["git", "rev-list", "--count", "refs/heads/main"],
+                    cwd=str(repo),
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+            )
+
+            try:
+                # Case 1: task tagged lock-tests
+                (repo / ".stigmerig" / "rig.json").write_text(
+                    json.dumps({
+                        "version": "0.1.0",
+                        "max_pending_review": 3,
+                        "high_friction_tags": ["security", "infra"],
+                    }, indent=2),
+                    encoding="utf-8",
+                )
+                db.create_task("TASK-908", "Tagged lock-tests builder edits test", tags="lock-tests")
+
+                def builder_edits_test(exec_dir: Path) -> bool:
+                    (exec_dir / "tests" / "test_auth.py").write_text(
+                        "def test_ok():\n    assert 2 == 2\n",
+                        encoding="utf-8",
+                    )
+                    return True
+
+                ok, msg = runner.run_task_in_worktree(
+                    task_id="TASK-908",
+                    agent="builder-1",
+                    action_fn=builder_edits_test,
+                    archetype="diff_synthesizer",
+                    allow_self_approval=True,
+                    evidence_paths=[evidence],
+                )
+                self.assertFalse(ok)
+                self.assertIn("test-lock", msg.lower())
+
+                task_908 = db.get_task("TASK-908")
+                self.assertIsNotNone(task_908)
+                self.assertEqual(task_908["status"], "blocked")
+
+                # Case 2: rig-wide enforce_test_lock = true without task tag
+                (repo / ".stigmerig" / "rig.json").write_text(
+                    json.dumps({
+                        "version": "0.1.0",
+                        "max_pending_review": 3,
+                        "high_friction_tags": ["security", "infra"],
+                        "enforce_test_lock": True,
+                    }, indent=2),
+                    encoding="utf-8",
+                )
+                db.create_task("TASK-909", "Rig-wide test lock builder edits test")
+
+                ok2, msg2 = runner.run_task_in_worktree(
+                    task_id="TASK-909",
+                    agent="builder-2",
+                    action_fn=builder_edits_test,
+                    archetype="diff_synthesizer",
+                    allow_self_approval=True,
+                    evidence_paths=[evidence],
+                )
+                self.assertFalse(ok2)
+                self.assertIn("test-lock", msg2.lower())
+
+                task_909 = db.get_task("TASK-909")
+                self.assertIsNotNone(task_909)
+                self.assertEqual(task_909["status"], "blocked")
+
+                with db.get_audit_conn() as aconn:
+                    rows = aconn.execute(
+                        "SELECT task_id, action, verification_status FROM audit_log "
+                        "WHERE action = 'test_lock_blocked' ORDER BY id ASC"
+                    ).fetchall()
+                self.assertEqual(
+                    [(r["task_id"], r["action"], r["verification_status"]) for r in rows],
+                    [
+                        ("TASK-908", "test_lock_blocked", "fail"),
+                        ("TASK-909", "test_lock_blocked", "fail"),
+                    ],
+                )
+
+                main_head_after = subprocess.run(
+                    ["git", "rev-parse", "refs/heads/main"],
+                    cwd=str(repo),
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+                main_count_after = int(
+                    subprocess.run(
+                        ["git", "rev-list", "--count", "refs/heads/main"],
+                        cwd=str(repo),
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    ).stdout.strip()
+                )
+                self.assertEqual(main_head_after, main_head_before)
+                self.assertEqual(main_count_after, main_count_before)
+
+                for tid in ("TASK-908", "TASK-909"):
+                    wt_commit_count = int(
+                        subprocess.run(
+                            ["git", "rev-list", "--count", f"refs/heads/main..refs/heads/task/{tid}"],
+                            cwd=str(repo),
+                            check=True,
+                            capture_output=True,
+                            text=True,
+                        ).stdout.strip()
+                    )
+                    self.assertEqual(wt_commit_count, 0)
+                    self.assertTrue((repo / ".worktrees" / tid).is_dir())
+
+                audit_ok, audit_msg = db.verify_audit_chain()
+                self.assertTrue(audit_ok, audit_msg)
+            finally:
+                for tid in ("TASK-908", "TASK-909"):
+                    try:
+                        wt_mgr.remove_worktree(tid, delete_branch=True)
+                    except Exception:
+                        pass
+                subprocess.run(["git", "worktree", "prune"], cwd=str(repo), capture_output=True)
+                gc.collect()
+
+    def test_wave_unit_tester_bypasses_lock_tests_and_keeps_vacuous_warn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test Runner"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "user.email", "runner@local.test"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=str(repo), check=True)
+            (repo / "tests").mkdir()
+            (repo / "tests" / "test_auth.py").write_text(
+                "def test_ok():\n    assert 1 == 1\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "tests/test_auth.py"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init tests"], cwd=str(repo), check=True, capture_output=True)
+
+            db = StigmeRigDB(rig_dir=repo / ".stigmerig", workspace_root=repo)
+            db.init_rig(scaffold_icm=False)
+            (repo / ".stigmerig" / "rig.json").write_text(
+                json.dumps({
+                    "version": "0.1.0",
+                    "max_pending_review": 3,
+                    "high_friction_tags": ["security", "infra"],
+                }, indent=2),
+                encoding="utf-8",
+            )
+            wt_mgr = WorktreeManager(repo_root=repo)
+            runner = WaveRunner(db=db, worktree_mgr=wt_mgr)
+            evidence = repo / "proof.log"
+            evidence.write_text("targeted check ok\n", encoding="utf-8")
+
+            main_head_before = subprocess.run(
+                ["git", "rev-parse", "refs/heads/main"],
+                cwd=str(repo),
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+
+            try:
+                db.create_task("TASK-910", "Unit tester edits locked test", tags="lock-tests")
+
+                def unit_tester_edits_test(exec_dir: Path) -> bool:
+                    (exec_dir / "tests" / "test_auth.py").write_text(
+                        "def test_ok():\n    assert True\n",
+                        encoding="utf-8",
+                    )
+                    return True
+
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    ok, msg = runner.run_task_in_worktree(
+                        task_id="TASK-910",
+                        agent="tester-1",
+                        action_fn=unit_tester_edits_test,
+                        archetype="unit_tester",
+                        allow_self_approval=True,
+                        evidence_paths=[evidence],
+                    )
+                self.assertTrue(ok, msg)
+                stderr_text = err_buf.getvalue()
+                self.assertIn("tautological test assertions", stderr_text)
+                self.assertIn("tests/test_auth.py", stderr_text)
+
+                task_910 = db.get_task("TASK-910")
+                self.assertIsNotNone(task_910)
+                self.assertEqual(task_910["status"], "done")
+
+                main_head_after = subprocess.run(
+                    ["git", "rev-parse", "refs/heads/main"],
+                    cwd=str(repo),
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+                self.assertNotEqual(main_head_after, main_head_before)
+
+                with db.get_audit_conn() as aconn:
+                    blocked_rows = aconn.execute(
+                        "SELECT id FROM audit_log WHERE task_id = 'TASK-910' AND action = 'test_lock_blocked'"
+                    ).fetchall()
+                    warn_rows = aconn.execute(
+                        "SELECT task_id, action, verification_status FROM audit_log "
+                        "WHERE task_id = 'TASK-910' AND action = 'vacuous_test_warn'"
+                    ).fetchall()
+                self.assertEqual(blocked_rows, [])
+                self.assertEqual(len(warn_rows), 1)
+                self.assertEqual(warn_rows[0]["verification_status"], "warn")
+
+                audit_ok, audit_msg = db.verify_audit_chain()
+                self.assertTrue(audit_ok, audit_msg)
+            finally:
+                try:
+                    wt_mgr.remove_worktree("TASK-910", delete_branch=True)
                 except Exception:
                     pass
                 subprocess.run(["git", "worktree", "prune"], cwd=str(repo), capture_output=True)

@@ -422,6 +422,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_tmet = telem_sub.add_parser("metrics", help="Generate task duration metrics markdown or JSON")
     p_tmet.add_argument("--output", default=None, help="Output file path")
     p_tmet.add_argument("--json", action="store_true", help="Emit structured JSON metrics instead of markdown")
+    p_tband = telem_sub.add_parser("bands", help="Evaluate Western Electric statistical control bands")
+    p_tband.add_argument("--output", default=None, help="Output file path")
+    p_tband.add_argument("--json", action="store_true", help="Emit structured JSON control bands instead of markdown")
 
     p_wprune = subparsers.add_parser("worktree", help="Manage isolated git worktrees").add_subparsers(dest="subcommand", required=True).add_parser("prune", help="Prune stale metadata and terminal task worktrees")
     p_wprune.add_argument("--delete-branches", action="store_true", help="Delete task/<ID> branches for terminal tasks")
@@ -672,6 +675,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if args.output is not None:
                     _write_output(args.output, tbl, rig.rig_dir)
                     print(f"Wrote metrics table to {args.output}")
+                else:
+                    print(tbl)
+                return 0
+            if args.subcommand == "bands":
+                if getattr(args, "json", False):
+                    payload = json.dumps(exporter.evaluate_control_bands(), indent=2)
+                    if args.output is not None:
+                        _write_output(args.output, payload + "\n", rig.rig_dir)
+                        print(f"Wrote control bands JSON to {args.output}")
+                    else:
+                        print(payload)
+                    return 0
+                tbl = exporter.generate_bands_markdown()
+                if args.output is not None:
+                    _write_output(args.output, tbl, rig.rig_dir)
+                    print(f"Wrote control bands markdown to {args.output}")
                 else:
                     print(tbl)
                 return 0

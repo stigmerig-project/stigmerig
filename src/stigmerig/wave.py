@@ -666,6 +666,24 @@ class WaveRunner:
                                 self.db.fail_task(task_id, agent=agent, reason=friction_err)
                             return False, friction_err
                     if any(_is_test_path(p) for p in touched_paths):
+                        locked = [p for p in touched_paths if _is_test_path(p)]
+                        with self._db_lock:
+                            is_locked = self.db.is_test_lock_active(task_record)
+                        if locked and is_locked and arch.strip().lower() != "unit_tester":
+                            lock_err = (
+                                f"Test-lock gate blocked non-unit_tester task '{task_id}' ({arch}) "
+                                f"from modifying test files: {', '.join(locked)}"
+                            )
+                            with self._db_lock:
+                                self.db.log_audit(
+                                    task_id=task_id,
+                                    action="test_lock_blocked",
+                                    agent=agent,
+                                    verification_status="fail",
+                                    payload=json.dumps({"archetype": arch, "test_files": locked}),
+                                )
+                                self.db.fail_task(task_id, agent=agent, reason=lock_err)
+                            return False, lock_err
                         cached_u0_proc = subprocess.run(
                             ["git", "diff", "--cached", "-U0", "--", ".", *_WORKTREE_EXCLUDE_PATHSPECS],
                             cwd=str(worktree_path),
@@ -696,14 +714,14 @@ class WaveRunner:
                                     verification_status="warn",
                                     payload=json.dumps({"archetype": arch, "test_files": vacuous_tests}),
                                 )
-                        if friction_triggered and arch.strip().lower() != "unit_tester":
+                        if arch.strip().lower() != "unit_tester":
                             flagged_tests = sorted(
                                 set(_detect_test_assertion_deletions(cached_u0))
                                 | set(_detect_test_assertion_deletions(branch_u0))
                             )
                             if flagged_tests:
                                 print(
-                                    f"Warning: high-friction task '{task_id}' ({arch}) modified or removed test assertions in: {', '.join(flagged_tests)}",
+                                    f"Warning: task '{task_id}' ({arch}) modified or removed test assertions in: {', '.join(flagged_tests)}",
                                     file=sys.stderr,
                                 )
                                 with self._db_lock:

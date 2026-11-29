@@ -5,11 +5,12 @@ from __future__ import annotations
 import datetime
 import inspect
 import json
+import math
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from stigmerig.db import DEFAULT_FRONTIER_MODEL_TOKENS, StigmeRigDB, _escape_md_cell, _is_self_approval, _validate_diff_metrics
+from stigmerig.db import BAND_METRICS, DEFAULT_FRONTIER_MODEL_TOKENS, StigmeRigDB, _escape_md_cell, _is_self_approval, _validate_diff_metrics
 
 
 VERIFY_ONLY_ARCHETYPES: frozenset[str] = frozenset({
@@ -18,6 +19,120 @@ VERIFY_ONLY_ARCHETYPES: frozenset[str] = frozenset({
     "policy_gatekeeper",
     "topology_reader",
 })
+
+BAND_ACTION_MAP: Dict[str, str] = {
+    "insufficient_data": "none",
+    "normal": "none",
+    "1sigma": "log",
+    "2sigma": "diagnose_readonly",
+    "3sigma": "propose_or_halt",
+}
+
+_BAND_TIER_NAMES: Tuple[str, ...] = ("normal", "1sigma", "2sigma", "3sigma")
+
+
+def evaluate_western_electric_bands(
+    samples: Sequence[float | int],
+    window: int = 20,
+    min_samples: int = 8,
+    direction: str = "upper",
+    rules: str = "western_electric",
+) -> Dict[str, Any]:
+    """Evaluate statistical control bands and Western Electric run rules on a numeric series."""
+    if not isinstance(window, int) or isinstance(window, bool) or window < 5:
+        raise ValueError("window must be an int >= 5")
+    if not isinstance(min_samples, int) or isinstance(min_samples, bool) or not (5 <= min_samples <= window):
+        raise ValueError("min_samples must be an int with 5 <= min_samples <= window")
+    if direction not in {"upper", "both"}:
+        raise ValueError("direction must be 'upper' or 'both'")
+    if rules not in {"western_electric", "sigma"}:
+        raise ValueError("rules must be 'western_electric' or 'sigma'")
+    if not isinstance(samples, Sequence) or isinstance(samples, (str, bytes)):
+        raise ValueError("samples must be a non-string Sequence of finite numbers")
+
+    floats: List[float] = []
+    for x in samples:
+        if isinstance(x, bool) or not isinstance(x, (int, float)):
+            raise ValueError("samples must contain only finite int or float values")
+        fx = float(x)
+        if not math.isfinite(fx):
+            raise ValueError("samples must contain only finite int or float values")
+        floats.append(fx)
+
+    recent = floats[-window:]
+    if len(recent) < min_samples:
+        return {
+            "status": "insufficient_data",
+            "sample_count": len(recent),
+            "min_samples": min_samples,
+            "mean": None,
+            "stdev": None,
+            "latest": round(recent[-1], 4) if recent else None,
+            "z_score": None,
+            "tier": "insufficient_data",
+            "action": "none",
+            "triggered_rules": [],
+        }
+
+    baseline = recent[:-1]
+    latest = recent[-1]
+    mean = sum(baseline) / len(baseline)
+    stdev = math.sqrt(sum((v - mean) ** 2 for v in baseline) / len(baseline))
+
+    if stdev == 0.0:
+        breach = (latest > mean) if direction == "upper" else (latest != mean)
+        tier = "3sigma" if breach else "normal"
+        z_score: Optional[float] = None if breach else 0.0
+        triggered_rules = ["rule_1_3sigma_zero_variance"] if breach else []
+    else:
+        zs = [(v - mean) / stdev for v in recent]
+        z_latest = zs[-1]
+        both = direction == "both"
+        max_rank = 0
+        triggered_rules = []
+
+        if (abs(z_latest) > 3.0) if both else (z_latest > 3.0):
+            triggered_rules.append("rule_1_3sigma")
+            max_rank = max(max_rank, 3)
+        if (abs(z_latest) > 2.0) if both else (z_latest > 2.0):
+            triggered_rules.append("rule_1_2sigma")
+            max_rank = max(max_rank, 2)
+        if rules == "western_electric":
+            if len(zs) >= 3:
+                tail3 = zs[-3:]
+                if sum(1 for z in tail3 if z > 2.0) >= 2 or (both and sum(1 for z in tail3 if z < -2.0) >= 2):
+                    triggered_rules.append("rule_2_2of3_2sigma")
+                    max_rank = max(max_rank, 2)
+            if len(zs) >= 5:
+                tail5 = zs[-5:]
+                if sum(1 for z in tail5 if z > 1.0) >= 4 or (both and sum(1 for z in tail5 if z < -1.0) >= 4):
+                    triggered_rules.append("rule_3_4of5_1sigma")
+                    max_rank = max(max_rank, 2)
+            if len(zs) >= 8:
+                tail8 = zs[-8:]
+                if all(z > 0.0 for z in tail8) or (both and all(z < 0.0 for z in tail8)):
+                    triggered_rules.append("rule_4_8side_drift")
+                    max_rank = max(max_rank, 1)
+        if (abs(z_latest) > 1.0) if both else (z_latest > 1.0):
+            triggered_rules.append("rule_0_1sigma")
+            max_rank = max(max_rank, 1)
+
+        tier = _BAND_TIER_NAMES[max_rank]
+        z_score = round(z_latest, 4)
+
+    return {
+        "status": "ok",
+        "sample_count": len(recent),
+        "min_samples": min_samples,
+        "mean": round(mean, 4),
+        "stdev": round(stdev, 4),
+        "latest": round(latest, 4),
+        "z_score": z_score,
+        "tier": tier,
+        "action": BAND_ACTION_MAP[tier],
+        "triggered_rules": triggered_rules,
+    }
+
 
 _EVENT_TYPE_MAP: Dict[str, str] = {
     "AGENT CREATED": "created",
@@ -381,7 +496,6 @@ class TelemetryExporter:
         force_claimed_leaf_ids: set[str] = set()
         verified_completed_ids: set[str] = set()
         over_ids: set[str] = set()
-        diff_metrics_by_task: Dict[str, Dict[str, int]] = {}
         for ev in events:
             tid = str(ev.get("task_id") or "").strip()
             if not tid or tid not in leaf_ids:
@@ -409,14 +523,7 @@ class TelemetryExporter:
                 implementer = str(payload_d.get("implementer") or ev.get("agent") or "").strip()
                 if verifier and not _is_self_approval(implementer, verifier) and not _is_self_approval(ev.get("agent"), verifier):
                     verified_completed_ids.add(tid)
-                raw_dm = payload_d.get("diff_metrics")
-                if isinstance(raw_dm, dict):
-                    try:
-                        norm_dm = _validate_diff_metrics(raw_dm)
-                    except ValueError:
-                        norm_dm = None
-                    if norm_dm is not None:
-                        diff_metrics_by_task[tid] = norm_dm
+        diff_metrics_by_task = self._collect_diff_metrics_by_task(events, leaf_ids=leaf_ids)
 
         pending_review_tasks = sum(
             1 for t in leaf_tasks if str(t.get("status") or "").strip().lower() == "review"
@@ -566,6 +673,17 @@ class TelemetryExporter:
         files_deleted_total = sum(m["files_deleted"] for m in diff_metrics_by_task.values())
         subtractive_task_count = sum(1 for m in diff_metrics_by_task.values() if m["net_loc_delta"] < 0)
 
+        max_diff_lines = self.db._load_rig_config().get("max_diff_lines", 400)
+        task_diffs = {
+            tid: m["lines_added"] + m["lines_deleted"]
+            for tid, m in diff_metrics_by_task.items()
+        }
+        max_task_diff_lines = max(task_diffs.values(), default=0)
+        oversized_diff_tasks = sorted(
+            tid for tid, dl in task_diffs.items() if dl > max_diff_lines
+        )
+        oversized_diff_count = len(oversized_diff_tasks)
+
         return {
             "total_tasks": total_tasks,
             "total_records": total_records,
@@ -589,6 +707,9 @@ class TelemetryExporter:
             "net_loc_delta_total": net_loc_delta_total,
             "files_deleted_total": files_deleted_total,
             "subtractive_task_count": subtractive_task_count,
+            "max_task_diff_lines": max_task_diff_lines,
+            "oversized_diff_tasks": oversized_diff_tasks,
+            "oversized_diff_count": oversized_diff_count,
             "epics": epics_summary,
             "blocked_reasons": {
                 "by_reason": reason_counts,
@@ -598,12 +719,143 @@ class TelemetryExporter:
             },
         }
 
+    def _collect_diff_metrics_by_task(
+        self,
+        events: Sequence[Mapping[str, Any]],
+        leaf_ids: Optional[set[str]] = None,
+    ) -> Dict[str, Dict[str, int]]:
+        """Collect validated diff_metrics per task in chronological completion order."""
+        completed_ids = {
+            str(ev.get("task_id") or "").strip()
+            for ev in events
+            if ev.get("event_type") == "completed" and str(ev.get("task_id") or "").strip()
+        }
+        out: Dict[str, Dict[str, int]] = {}
+        for ev in events:
+            tid = str(ev.get("task_id") or "").strip()
+            if not tid or tid not in completed_ids or (leaf_ids is not None and tid not in leaf_ids):
+                continue
+            ev_type_low = str(ev.get("event_type") or "").strip().lower()
+            if ev_type_low not in ("completed", "diff_metrics"):
+                continue
+            payload_d = _parse_payload_dict(ev.get("payload"))
+            raw_dm = payload_d.get("diff_metrics")
+            if raw_dm is None and ev_type_low == "diff_metrics" and payload_d:
+                raw_dm = payload_d
+            if isinstance(raw_dm, dict):
+                try:
+                    norm_dm = _validate_diff_metrics(raw_dm)
+                except ValueError:
+                    norm_dm = None
+                if norm_dm is not None:
+                    out.pop(tid, None)
+                    out[tid] = norm_dm
+        return out
+
+    def evaluate_control_bands(
+        self,
+        events: Optional[List[Dict[str, Any]]] = None,
+        durations: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Evaluate Western Electric control bands across task duration and diff metrics."""
+        shared_events = self.get_events() if events is None else events
+        shared_durations = self.compute_duration_metrics(shared_events) if durations is None else durations
+
+        exec_series: List[float | int] = []
+        review_series: List[float | int] = []
+        for item in shared_durations:
+            ev_val = item.get("exec_seconds")
+            if ev_val is not None and not isinstance(ev_val, bool):
+                exec_series.append(ev_val)
+            rv_val = item.get("review_seconds")
+            if rv_val is not None and not isinstance(rv_val, bool):
+                review_series.append(rv_val)
+
+        diff_by_task = self._collect_diff_metrics_by_task(shared_events, leaf_ids=None)
+        diff_lines_series: List[int] = [
+            m["lines_added"] + m["lines_deleted"] for m in diff_by_task.values()
+        ]
+        net_loc_series: List[int] = [m["net_loc_delta"] for m in diff_by_task.values()]
+
+        series_by_metric: Dict[str, Sequence[float | int]] = {
+            "exec_seconds": exec_series,
+            "review_seconds": review_series,
+            "diff_lines": diff_lines_series,
+            "net_loc_delta": net_loc_series,
+        }
+
+        cb_cfg = self.db._load_rig_config().get("control_bands") or {}
+        tier_rank = {
+            "insufficient_data": 0,
+            "normal": 1,
+            "1sigma": 2,
+            "2sigma": 3,
+            "3sigma": 4,
+        }
+        metrics_out: Dict[str, Dict[str, Any]] = {}
+        breached_metrics: List[str] = []
+        highest_tier = "insufficient_data"
+
+        for metric_name in BAND_METRICS:
+            raw_m_cfg = cb_cfg.get(metric_name) if isinstance(cb_cfg, Mapping) else None
+            m_cfg = raw_m_cfg if isinstance(raw_m_cfg, Mapping) else {}
+            default_dir = "both" if metric_name == "net_loc_delta" else "upper"
+            result = evaluate_western_electric_bands(
+                series_by_metric.get(metric_name, []),
+                window=m_cfg.get("window", 20),
+                min_samples=m_cfg.get("min_samples", 8),
+                direction=m_cfg.get("direction", default_dir),
+                rules=m_cfg.get("rules", "western_electric"),
+            )
+            metrics_out[metric_name] = result
+            tier = result["tier"]
+            if tier_rank[tier] > tier_rank[highest_tier]:
+                highest_tier = tier
+            if tier in ("1sigma", "2sigma", "3sigma"):
+                breached_metrics.append(metric_name)
+
+        return {
+            "highest_tier": highest_tier,
+            "recommended_action": BAND_ACTION_MAP[highest_tier],
+            "breached_metrics": breached_metrics,
+            "metrics": metrics_out,
+        }
+
+    def generate_bands_markdown(self, events: Optional[List[Dict[str, Any]]] = None) -> str:
+        """Render statistical control band evaluation summary in markdown."""
+        report = self.evaluate_control_bands(events=events)
+        breached = ", ".join(f"`{_escape_md_code(m)}`" for m in report["breached_metrics"]) or "none"
+        lines = [
+            "# Telemetry Statistical Control Bands",
+            "",
+            f"- **Highest Tier**: `{_escape_md_code(report['highest_tier'])}`",
+            f"- **Recommended Action**: `{_escape_md_code(report['recommended_action'])}`",
+            f"- **Breached Metrics**: {breached}",
+            "",
+            "| Metric | Status | Samples | Mean | Stdev | Latest | Z-Score | Tier | Action | Triggered Rules |",
+            "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+        ]
+        for metric_name, res in report["metrics"].items():
+            mean_s = f"{res['mean']:.4f}" if res["mean"] is not None else "-"
+            stdev_s = f"{res['stdev']:.4f}" if res["stdev"] is not None else "-"
+            latest_s = f"{res['latest']:.4f}" if res["latest"] is not None else "-"
+            z_s = f"{res['z_score']:.4f}" if res["z_score"] is not None else "-"
+            rules_s = ", ".join(f"`{_escape_md_code(r)}`" for r in res["triggered_rules"]) or "-"
+            lines.append(
+                f"| `{_escape_md_code(metric_name)}` | {_escape_md_cell(res['status'])} | "
+                f"{res['sample_count']} | {mean_s} | {stdev_s} | {latest_s} | {z_s} | "
+                f"`{_escape_md_code(res['tier'])}` | `{_escape_md_code(res['action'])}` | {rules_s} |"
+            )
+        return "\n".join(lines) + "\n"
+
     def export_metrics_json(self) -> Dict[str, Any]:
         """Export structured duration, governance, topology, and blocker metrics."""
         events = self.get_events()
+        durations = self.compute_duration_metrics(events)
         return {
-            "durations": self.compute_duration_metrics(events),
+            "durations": durations,
             "governance_and_topology": self.compute_topology_and_dmv_metrics(events),
+            "control_bands": self.evaluate_control_bands(events=events, durations=durations),
         }
 
     def generate_metrics_markdown(self, events: Optional[List[Dict[str, Any]]] = None) -> str:

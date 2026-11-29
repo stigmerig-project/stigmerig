@@ -14,8 +14,8 @@ It coordinates autonomous coding agents through environmental stigmergy without 
 Install StigmeRig from GitHub with `pip` or `uv`:
 
 ```bash
-pip install "git+https://github.com/stigmerig-project/stigmerig.git@v0.1.9"
-uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v0.1.9"
+pip install "git+https://github.com/stigmerig-project/stigmerig.git@v0.1.10"
+uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v0.1.10"
 stigmerig --help
 ```
 
@@ -66,7 +66,7 @@ StigmeRig coordinates cooperative local agents inside a shared repository. It is
 - **Target Scale (`1-5` Engineers)**: Built for small teams and under `50` active tasks on the Python standard library (`dependencies = []`) with zero background daemons.
 - **Excluded Overhead**: Per-task file allowlists (`--allowed-globs`), local HMAC key rotation, lockfile re-hashing, issue-polling mirrors, and embedded vector stores stay external to protect velocity.
 
-## Security and Concurrency Invariants (v0.1.9)
+## Security and Concurrency Invariants (v0.1.10)
 
 StigmeRig enforces operational security and concurrency invariants across all workflows:
 
@@ -89,6 +89,7 @@ StigmeRig enforces operational security and concurrency invariants across all wo
 - **Non-Blocking Follow-Up Spawning**: Repeatable `--follow-up` flags on `task done` and `task approve` atomically spawn top-level `FU-` backlog tasks.
 - **Rolling Git Worktree Waves**: Executes 3 to 5 tasks per batch in `.worktrees/<ID>` with archetype commit attribution and `--no-ff` merges.
 - **Anti-DMV and Wave Topology Telemetry**: Computes `verify_only_ratio`, `ceremony_ratio`, `review_wait_ratio`, epic `phase_depth`, and Mermaid handoff diagrams.
+- **Statistical Control Bands and Test Locks**: Computes Western Electric bands (`stigmerig telemetry bands`) and flags oversized diffs (`max_diff_lines`). Also enforces `lock-tests` and `enforce_test_lock` pre-commit gates.
 - **Subtractive Evergreen Telemetry and Freshness**: Tracks `@remove-when` expiration (`TRAP-EVG-001`), stale files, `net_loc_delta_total`, and `subtractive_task_count`.
 - **Config-Driven Model Lineage and Tier Telemetry**: Maps archetype models via `rig.json` `archetype_models`, adds `WaveRunner` `Model:` trailers, and tracks `tier_overprovisioned_alert`.
 - **Brownfield Baseline Ratchets**: Suppresses legacy violations using multiset fingerprints while catching net-new regressions.
@@ -227,6 +228,7 @@ results = runner.run_wave(
 - **Safe Non-Fast-Forward Merge**: Verifies a clean worktree, merges with `git merge --no-ff`, or runs `git merge --abort` on conflict.
 - **Model Lineage and Diff Metrics**: Appends resolved `Model:` commit trailers and records `lines_added`, `lines_deleted`, `net_loc_delta`, and `files_deleted`.
 - **Worktree Test Diff Audits**: Logs `vacuous_test_warn` on net-new tautological test assertions and `scope_hygiene_warn` upon builder assertion deletions.
+- **Pre-Commit Test-Lock Gate**: Setting `lock-tests` tag or `enforce_test_lock` rejects non-`unit_tester` test edits pre-commit (`test_lock_blocked`). Seed `unit_tester` first to land failing tests, then run builders with `lock-tests`.
 
 ## Deterministic Telemetry and Trap Tracking
 
@@ -242,9 +244,10 @@ Export structured metrics as JSON for automated CI gates or dashboards:
 
 ```bash
 stigmerig telemetry metrics --json
+stigmerig telemetry bands --json
 ```
 
-Generate Mermaid sequence diagrams of agent handoffs with `stigmerig telemetry sequence`.
+Generate Mermaid sequence diagrams of agent handoffs with `stigmerig telemetry sequence`, or inspect drift tiers with `stigmerig telemetry bands [--json] [--output <path>]`.
 
 ### Anti-DMV Governance Ratios
 
@@ -254,6 +257,7 @@ Generate Mermaid sequence diagrams of agent handoffs with `stigmerig telemetry s
 | **Rework & Review** | `rework_tasks`, `rework_rate`, `pending_review_tasks`, `review_wait_ratio`, `review_bottleneck_alert` | Tracks contention, blocked rework, and asynchronous review wait bottlenecks. |
 | **Evidence & Tiers** | `unverified_completion_rate`, `tier_overprovisioned_count`, `tier_overprovisioned_alert` | Audits SHA-256 verification receipts and frontier model overprovisioning. |
 | **Subtractive Deltas** | `subtractive_task_count`, `net_loc_delta_total`, `lines_added_total`, `lines_deleted_total`, `files_deleted_total` | Measures net code reduction across completed worktree diffs. |
+| **Control Bands & Diff Guard** | `control_bands`, `max_diff_lines`, `max_task_diff_lines`, `oversized_diff_tasks` | Tracks Western Electric drift tiers (`1sigma`–`3sigma`) and flags oversized task diffs (`> 400` lines by default). |
 | **Epic Wave Topology** | `phase_depth`, `max_wave_width`, `topology_class` | Classifies parent epics (`single`, `concurrent`, `linear`, `hybrid_dag`) and wave concurrency. |
 
 ### Deduplicated Blocker Traps

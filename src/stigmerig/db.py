@@ -58,9 +58,11 @@ _DIFFSTAT_KV_KEYS: Dict[str, str] = {
 HIGH_FRICTION_PR_RUBRIC: Tuple[str, ...] = (
     "PR Rubric [root_cause]: Verify the change resolves the underlying root cause rather than masking symptoms.",
     "PR Rubric [edge_cases]: Verify boundary inputs, empty states, and error paths are handled.",
-    "PR Rubric [scope_hygiene]: Enforce minimal diff scope with zero edits to existing test assertions.",
+    "PR Rubric [scope_hygiene]: Enforce minimal diff scope with zero edits to existing test assertions. Cap review nits at 5 and skip linter-enforced rules.",
     "PR Rubric [verification]: Show targeted checks fail before the change and pass after it, or state why no pre-change failure exists. Cite pass/fail counts as --evidence.",
 )
+
+BAND_METRICS: Tuple[str, ...] = ("exec_seconds", "review_seconds", "diff_lines", "net_loc_delta")
 
 
 def _validate_diff_metrics(metrics: Optional[Mapping[str, Any]]) -> Optional[Dict[str, int]]:
@@ -579,6 +581,9 @@ class StigmeRigDB:
                 "stale_threshold_days": 180,
                 "protected_globs": ("**/migrations/**", "**/contracts/**"),
             },
+            "enforce_test_lock": False,
+            "max_diff_lines": 400,
+            "control_bands": {},
         }
         rig_json = self.rig_dir / "rig.json"
         if not rig_json.is_file():
@@ -662,6 +667,54 @@ class StigmeRigDB:
                 freshness_cfg["protected_globs"] = tuple(g.strip().replace("\\", "/") for g in protected_globs)
             defaults["freshness"] = freshness_cfg
 
+        raw_etl = raw.get("enforce_test_lock")
+        if raw_etl is not None:
+            if not isinstance(raw_etl, bool):
+                raise ValueError(f"Invalid enforce_test_lock in rig.json: {raw_etl!r}")
+            defaults["enforce_test_lock"] = raw_etl
+
+        raw_mdl = raw.get("max_diff_lines")
+        if raw_mdl is not None:
+            if isinstance(raw_mdl, bool) or not isinstance(raw_mdl, int) or raw_mdl < 1:
+                raise ValueError(f"Invalid max_diff_lines in rig.json: {raw_mdl!r}")
+            defaults["max_diff_lines"] = raw_mdl
+
+        raw_cb = raw.get("control_bands")
+        if raw_cb is not None:
+            if not isinstance(raw_cb, dict):
+                raise ValueError("Invalid control_bands in rig.json: must be an object")
+            cb_defaults: Dict[str, Any] = {
+                "window": 20,
+                "min_samples": 8,
+                "direction": "upper",
+                "rules": "western_electric",
+            }
+            allowed_cb_keys = frozenset(cb_defaults)
+            norm_cb: Dict[str, Dict[str, Any]] = {}
+            for metric, m_cfg in raw_cb.items():
+                if metric not in BAND_METRICS:
+                    raise ValueError(f"Invalid control_bands metric in rig.json: {metric!r}")
+                if not isinstance(m_cfg, dict):
+                    raise ValueError(f"Invalid control_bands[{metric!r}] in rig.json: must be an object")
+                unknown_keys = set(m_cfg.keys()) - allowed_cb_keys
+                if unknown_keys:
+                    raise ValueError(f"Invalid control_bands[{metric!r}] keys in rig.json: {sorted(unknown_keys)!r}")
+                merged = {**cb_defaults, **m_cfg}
+                window = merged["window"]
+                if isinstance(window, bool) or not isinstance(window, int) or window < 5:
+                    raise ValueError(f"Invalid control_bands[{metric!r}].window in rig.json: {window!r}")
+                min_samples = merged["min_samples"]
+                if isinstance(min_samples, bool) or not isinstance(min_samples, int) or min_samples < 5 or min_samples > window:
+                    raise ValueError(f"Invalid control_bands[{metric!r}].min_samples in rig.json: {min_samples!r}")
+                direction = merged["direction"]
+                if not isinstance(direction, str) or direction not in {"upper", "both"}:
+                    raise ValueError(f"Invalid control_bands[{metric!r}].direction in rig.json: {direction!r}")
+                rules = merged["rules"]
+                if not isinstance(rules, str) or rules not in {"western_electric", "sigma"}:
+                    raise ValueError(f"Invalid control_bands[{metric!r}].rules in rig.json: {rules!r}")
+                norm_cb[metric] = merged
+            defaults["control_bands"] = norm_cb
+
         return defaults
 
     def resolve_task_model(
@@ -724,6 +777,16 @@ class StigmeRigDB:
         if self._matches_intentional_friction(dict(task), norm_touched):
             return HIGH_FRICTION_PR_RUBRIC
         return ()
+
+    def is_test_lock_active(self, task: Mapping[str, Any]) -> bool:
+        """Return True if rig-wide test lock is enforced or the task carries the lock-tests tag."""
+        if not isinstance(task, Mapping):
+            return False
+        cfg = self._load_rig_config()
+        if cfg["enforce_test_lock"]:
+            return True
+        task_tags = {t.strip().lower() for t in str(task.get("tags") or "").split(",") if t.strip()}
+        return "lock-tests" in task_tags
 
     def _validate_icm_paths(self, *, include_icm_files: bool = True) -> None:
         """Reject symlinks and NTFS junctions on parent_dir, rig_dir, AGENTS.md, and sidecar."""

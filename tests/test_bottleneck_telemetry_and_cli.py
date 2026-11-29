@@ -13,10 +13,11 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from stigmerig import cli
 from stigmerig.db import StigmeRigDB, VERIFY_ONLY_ARCHETYPES
-from stigmerig.telemetry import TelemetryExporter
+from stigmerig.telemetry import TelemetryExporter, evaluate_western_electric_bands
 from stigmerig.wave import WaveRunner, WorktreeManager
 
 
@@ -713,6 +714,205 @@ class TestBottleneckTelemetryTierAAndB(unittest.TestCase):
         self.assertIn("Review Wait Ratio (`review_wait_ratio`)", md_text)
         self.assertIn("Unverified Completion Rate (`unverified_completion_rate`)", md_text)
 
+    def test_cli_telemetry_bands_json_and_markdown(self) -> None:
+        db = StigmeRigDB(rig_dir=self.rig_dir)
+        db.init_rig(scaffold_icm=False)
+
+        tasks_data = []
+        events_data = []
+        for idx in range(9):
+            tid = f"TSK-BAND-{idx + 1}"
+            is_spike = idx == 8
+            exec_end_min = 25 if is_spike else (10 + (idx % 2))
+            lines_added = 500 if is_spike else (20 + (idx % 2) * 4)
+            lines_deleted = 200 if is_spike else 10
+            net_loc = lines_added - lines_deleted
+            dm_json = json.dumps({
+                "verifier": "verifier-1",
+                "implementer": "builder-1",
+                "diff_metrics": {
+                    "lines_added": lines_added,
+                    "lines_deleted": lines_deleted,
+                    "net_loc_delta": net_loc,
+                    "files_deleted": 0,
+                },
+            })
+            tasks_data.append((
+                tid,
+                f"Band task {idx + 1}",
+                "done",
+                "2026-03-01T10:00:00Z",
+                f"2026-03-01T10:{exec_end_min:02d}:00Z",
+                "diff_synthesizer",
+            ))
+            events_data.extend([
+                (tid, "created", "System", "{}", "2026-03-01T10:00:00Z"),
+                (tid, "claimed", "builder-1", "{}", "2026-03-01T10:01:00Z"),
+                (tid, "review_submitted", "builder-1", "{}", "2026-03-01T10:05:00Z"),
+                (tid, "completed", "builder-1", dm_json, f"2026-03-01T10:{exec_end_min:02d}:00Z"),
+            ])
+
+        with db.get_queue_conn() as conn:
+            conn.executemany(
+                "INSERT INTO tasks (id, title, status, created_at, updated_at, archetype, priority) VALUES (?, ?, ?, ?, ?, ?, 100)",
+                tasks_data,
+            )
+            conn.executemany(
+                "INSERT INTO task_events (task_id, event_type, agent, payload, timestamp) VALUES (?, ?, ?, ?, ?)",
+                events_data,
+            )
+            conn.commit()
+
+        out_json = io.StringIO()
+        with contextlib.redirect_stdout(out_json):
+            code = cli.main(["--rig-dir", str(self.rig_dir), "telemetry", "bands", "--json"])
+        self.assertEqual(code, 0)
+        data = json.loads(out_json.getvalue())
+        self.assertEqual(data["highest_tier"], "3sigma")
+        self.assertEqual(data["recommended_action"], "propose_or_halt")
+        self.assertIn("diff_lines", data["breached_metrics"])
+        self.assertIn("exec_seconds", data["metrics"])
+        self.assertEqual(data["metrics"]["diff_lines"]["tier"], "3sigma")
+
+        out_md = io.StringIO()
+        with contextlib.redirect_stdout(out_md):
+            code_md = cli.main(["--rig-dir", str(self.rig_dir), "telemetry", "bands"])
+        self.assertEqual(code_md, 0)
+        md_text = out_md.getvalue()
+        self.assertIn("# Telemetry Statistical Control Bands", md_text)
+        self.assertIn("**Highest Tier**: `3sigma`", md_text)
+        self.assertIn("`diff_lines`", md_text)
+        self.assertIn("`rule_1_3sigma`", md_text)
+
+        out_json_path = self.root / "bands_out.json"
+        out_json_file_stdout = io.StringIO()
+        with contextlib.redirect_stdout(out_json_file_stdout):
+            code_json_out = cli.main([
+                "--rig-dir", str(self.rig_dir),
+                "telemetry", "bands", "--json", "--output", str(out_json_path),
+            ])
+        self.assertEqual(code_json_out, 0)
+        self.assertTrue(out_json_path.is_file())
+        self.assertEqual(json.loads(out_json_path.read_text(encoding="utf-8")), data)
+        self.assertIn("Wrote control bands JSON", out_json_file_stdout.getvalue())
+
+        out_md_path = self.root / "bands_out.md"
+        out_md_file_stdout = io.StringIO()
+        with contextlib.redirect_stdout(out_md_file_stdout):
+            code_md_out = cli.main([
+                "--rig-dir", str(self.rig_dir),
+                "telemetry", "bands", "--output", str(out_md_path),
+            ])
+        self.assertEqual(code_md_out, 0)
+        self.assertTrue(out_md_path.is_file())
+        self.assertEqual(out_md_path.read_text(encoding="utf-8") + "\n", md_text)
+        self.assertIn("Wrote control bands markdown", out_md_file_stdout.getvalue())
+
+    def test_max_diff_lines_threshold_config_validation_and_epic_exclusion(self) -> None:
+        db = StigmeRigDB(rig_dir=self.rig_dir)
+        db.init_rig(scaffold_icm=False)
+        rig_json = self.rig_dir / "rig.json"
+        rig_json.write_text(json.dumps({"version": "0.1.0", "max_diff_lines": 50}, indent=2), encoding="utf-8")
+
+        tasks_data = [
+            ("EPIC-1", "Parent Epic", "done", "2026-03-01T10:00:00Z", "2026-03-01T10:30:00Z", None, "epic"),
+            ("TSK-OK", "Boundary task", "done", "2026-03-01T10:00:00Z", "2026-03-01T10:10:00Z", "EPIC-1", "diff_synthesizer"),
+            ("TSK-BIG", "Oversized task", "done", "2026-03-01T10:00:00Z", "2026-03-01T10:20:00Z", "EPIC-1", "diff_synthesizer"),
+        ]
+        events_data = [
+            ("EPIC-1", "created", "System", "{}", "2026-03-01T10:00:00Z"),
+            (
+                "EPIC-1",
+                "completed",
+                "coordinator",
+                json.dumps({
+                    "verifier": "verifier-1",
+                    "diff_metrics": {"lines_added": 999, "lines_deleted": 100, "net_loc_delta": 899, "files_deleted": 0},
+                }),
+                "2026-03-01T10:30:00Z",
+            ),
+            ("TSK-OK", "created", "System", "{}", "2026-03-01T10:00:00Z"),
+            (
+                "TSK-OK",
+                "completed",
+                "builder-1",
+                json.dumps({
+                    "verifier": "verifier-1",
+                    "diff_metrics": {"lines_added": 30, "lines_deleted": 20, "net_loc_delta": 10, "files_deleted": 0},
+                }),
+                "2026-03-01T10:10:00Z",
+            ),
+            ("TSK-BIG", "created", "System", "{}", "2026-03-01T10:00:00Z"),
+            (
+                "TSK-BIG",
+                "completed",
+                "builder-2",
+                json.dumps({
+                    "verifier": "verifier-1",
+                    "diff_metrics": {"lines_added": 30, "lines_deleted": 21, "net_loc_delta": 9, "files_deleted": 0},
+                }),
+                "2026-03-01T10:20:00Z",
+            ),
+        ]
+        with db.get_queue_conn() as conn:
+            conn.executemany(
+                "INSERT INTO tasks (id, title, status, created_at, updated_at, parent_id, archetype, priority) VALUES (?, ?, ?, ?, ?, ?, ?, 100)",
+                tasks_data,
+            )
+            conn.executemany(
+                "INSERT INTO task_events (task_id, event_type, agent, payload, timestamp) VALUES (?, ?, ?, ?, ?)",
+                events_data,
+            )
+            conn.commit()
+
+        exporter = TelemetryExporter(db)
+        metrics = exporter.compute_topology_and_dmv_metrics()
+        self.assertEqual(metrics["max_task_diff_lines"], 51)
+        self.assertEqual(metrics["oversized_diff_tasks"], ["TSK-BIG"])
+        self.assertEqual(metrics["oversized_diff_count"], 1)
+        self.assertEqual(metrics["lines_added_total"], 60)
+        self.assertEqual(metrics["lines_deleted_total"], 41)
+
+        for bad_val in (0, -5, True, "50", 50.5):
+            rig_json.write_text(json.dumps({"version": "0.1.0", "max_diff_lines": bad_val}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                exporter.compute_topology_and_dmv_metrics()
+
+    def test_export_metrics_json_single_event_scan_and_control_bands(self) -> None:
+        db = StigmeRigDB(rig_dir=self.rig_dir)
+        db.init_rig(scaffold_icm=False)
+        with db.get_queue_conn() as conn:
+            conn.execute(
+                "INSERT INTO tasks (id, title, status, created_at, updated_at, archetype, priority) VALUES (?, ?, ?, ?, ?, ?, 100)",
+                ("TSK-EXP-1", "Export task", "done", "2026-03-01T10:00:00Z", "2026-03-01T10:05:00Z", "diff_synthesizer"),
+            )
+            conn.executemany(
+                "INSERT INTO task_events (task_id, event_type, agent, payload, timestamp) VALUES (?, ?, ?, ?, ?)",
+                [
+                    ("TSK-EXP-1", "created", "System", "{}", "2026-03-01T10:00:00Z"),
+                    ("TSK-EXP-1", "claimed", "builder-1", "{}", "2026-03-01T10:01:00Z"),
+                    ("TSK-EXP-1", "completed", "builder-1", '{"verifier": "verifier-1"}', "2026-03-01T10:05:00Z"),
+                ],
+            )
+            conn.commit()
+
+        exporter = TelemetryExporter(db)
+        with mock.patch.object(exporter, "get_events", wraps=exporter.get_events) as spy_get_events:
+            exported = exporter.export_metrics_json()
+
+        self.assertEqual(spy_get_events.call_count, 1)
+        self.assertIn("durations", exported)
+        self.assertIn("governance_and_topology", exported)
+        self.assertIn("control_bands", exported)
+        cb = exported["control_bands"]
+        self.assertIn("highest_tier", cb)
+        self.assertIn("recommended_action", cb)
+        self.assertIn("breached_metrics", cb)
+        self.assertEqual(
+            set(cb["metrics"].keys()),
+            {"exec_seconds", "review_seconds", "diff_lines", "net_loc_delta"},
+        )
+
 
 class TestCliModelProvenanceAttribution(unittest.TestCase):
     """Hermetic tests for --model, STIGMERIG_MODEL fallback, unset omission, and validation."""
@@ -1024,6 +1224,146 @@ class TestCliModelProvenanceAttribution(unittest.TestCase):
             )
             self.assertEqual(code, 1)
             self.assertIn("[ERROR]", err)
+
+
+class TestWesternElectricControlBands(unittest.TestCase):
+    """Hermetic unit tests for evaluate_western_electric_bands."""
+
+    def test_evaluate_western_electric_bands_validation(self) -> None:
+        base = [1.0] * 8
+        for bad_window in (4, 0, -1, True, False, "20"):
+            with self.assertRaises(ValueError):
+                evaluate_western_electric_bands(base, window=bad_window)  # type: ignore[arg-type]
+
+        for bad_min in (4, 0, 21, True, False, "8"):
+            with self.assertRaises(ValueError):
+                evaluate_western_electric_bands(base, window=20, min_samples=bad_min)  # type: ignore[arg-type]
+
+        for bad_dir in ("lower", "", "two_sided", 1):
+            with self.assertRaises(ValueError):
+                evaluate_western_electric_bands(base, direction=bad_dir)  # type: ignore[arg-type]
+
+        for bad_rules in ("we", "none", "", 0):
+            with self.assertRaises(ValueError):
+                evaluate_western_electric_bands(base, rules=bad_rules)  # type: ignore[arg-type]
+
+        for bad_seq in ("12345678", b"12345678", {1, 2, 3, 4, 5, 6, 7, 8}, 42):
+            with self.assertRaises(ValueError):
+                evaluate_western_electric_bands(bad_seq)  # type: ignore[arg-type]
+
+        for bad_elem in (
+            [1.0] * 7 + ["2.0"],
+            [1.0] * 7 + [True],
+            [1.0] * 7 + [None],
+            [1.0] * 7 + [float("nan")],
+            [1.0] * 7 + [float("inf")],
+            [1.0] * 7 + [float("-inf")],
+        ):
+            with self.assertRaises(ValueError):
+                evaluate_western_electric_bands(bad_elem)  # type: ignore[arg-type]
+
+    def test_evaluate_western_electric_bands_insufficient_and_zero_variance(self) -> None:
+        empty_res = evaluate_western_electric_bands([])
+        self.assertEqual(empty_res["status"], "insufficient_data")
+        self.assertEqual(empty_res["sample_count"], 0)
+        self.assertIsNone(empty_res["latest"])
+        self.assertIsNone(empty_res["mean"])
+        self.assertIsNone(empty_res["stdev"])
+        self.assertIsNone(empty_res["z_score"])
+        self.assertEqual(empty_res["tier"], "insufficient_data")
+        self.assertEqual(empty_res["action"], "none")
+        self.assertEqual(empty_res["triggered_rules"], [])
+
+        short_res = evaluate_western_electric_bands([10, 20, 30, 40, 50, 60, 70], min_samples=8)
+        self.assertEqual(short_res["status"], "insufficient_data")
+        self.assertEqual(short_res["sample_count"], 7)
+        self.assertEqual(short_res["latest"], 70.0)
+        self.assertEqual(short_res["tier"], "insufficient_data")
+        self.assertEqual(short_res["action"], "none")
+
+        zv_normal = evaluate_western_electric_bands([10] * 8)
+        self.assertEqual(zv_normal["status"], "ok")
+        self.assertEqual(zv_normal["stdev"], 0.0)
+        self.assertEqual(zv_normal["z_score"], 0.0)
+        self.assertEqual(zv_normal["tier"], "normal")
+        self.assertEqual(zv_normal["action"], "none")
+        self.assertEqual(zv_normal["triggered_rules"], [])
+
+        zv_lower_upper_dir = evaluate_western_electric_bands([10] * 7 + [5], direction="upper")
+        self.assertEqual(zv_lower_upper_dir["stdev"], 0.0)
+        self.assertEqual(zv_lower_upper_dir["z_score"], 0.0)
+        self.assertEqual(zv_lower_upper_dir["tier"], "normal")
+
+        zv_breach_upper = evaluate_western_electric_bands([10] * 7 + [11], direction="upper")
+        self.assertEqual(zv_breach_upper["status"], "ok")
+        self.assertEqual(zv_breach_upper["stdev"], 0.0)
+        self.assertIsNone(zv_breach_upper["z_score"])
+        self.assertEqual(zv_breach_upper["tier"], "3sigma")
+        self.assertEqual(zv_breach_upper["action"], "propose_or_halt")
+        self.assertEqual(zv_breach_upper["triggered_rules"], ["rule_1_3sigma_zero_variance"])
+
+        zv_breach_both = evaluate_western_electric_bands([10] * 7 + [9], direction="both")
+        self.assertEqual(zv_breach_both["tier"], "3sigma")
+        self.assertEqual(zv_breach_both["triggered_rules"], ["rule_1_3sigma_zero_variance"])
+
+    def test_evaluate_western_electric_bands_positive_stdev_rules(self) -> None:
+        # Baseline [0, 2, 0, 2, 0, 2, 0, 2] has mean=1.0, stdev=1.0
+        r3 = evaluate_western_electric_bands([0, 2, 0, 2, 0, 2, 0, 2, 4.5])
+        self.assertEqual(r3["tier"], "3sigma")
+        self.assertEqual(r3["action"], "propose_or_halt")
+        self.assertEqual(r3["z_score"], 3.5)
+        self.assertIn("rule_1_3sigma", r3["triggered_rules"])
+        self.assertIn("rule_1_2sigma", r3["triggered_rules"])
+        self.assertIn("rule_0_1sigma", r3["triggered_rules"])
+
+        r0 = evaluate_western_electric_bands([0, 2, 0, 2, 0, 2, 0, 2, 2.5])
+        self.assertEqual(r0["tier"], "1sigma")
+        self.assertEqual(r0["action"], "log")
+        self.assertEqual(r0["z_score"], 1.5)
+        self.assertEqual(r0["triggered_rules"], ["rule_0_1sigma"])
+
+        # rule_2_2of3_2sigma isolated (z_latest <= 1.0)
+        we2_series = [0] * 12 + [5, 5, 2]
+        r_we2 = evaluate_western_electric_bands(we2_series)
+        self.assertEqual(r_we2["tier"], "2sigma")
+        self.assertEqual(r_we2["action"], "diagnose_readonly")
+        self.assertEqual(r_we2["triggered_rules"], ["rule_2_2of3_2sigma"])
+
+        # rule_3_4of5_1sigma isolated
+        we3_series = [0] * 14 + [3, 3, 3, 3, 1]
+        r_we3 = evaluate_western_electric_bands(we3_series)
+        self.assertEqual(r_we3["tier"], "2sigma")
+        self.assertEqual(r_we3["action"], "diagnose_readonly")
+        self.assertEqual(r_we3["triggered_rules"], ["rule_3_4of5_1sigma"])
+
+        # rule_4_8side_drift isolated
+        we4_series = [-10] + [0] * 11 + [1] * 8
+        r_we4 = evaluate_western_electric_bands(we4_series)
+        self.assertEqual(r_we4["tier"], "1sigma")
+        self.assertEqual(r_we4["action"], "log")
+        self.assertEqual(r_we4["triggered_rules"], ["rule_4_8side_drift"])
+
+        # rules="sigma" skips WE rules 2-4
+        for series in (we2_series, we3_series, we4_series):
+            sigma_only = evaluate_western_electric_bands(series, rules="sigma")
+            self.assertEqual(sigma_only["tier"], "normal")
+            self.assertEqual(sigma_only["action"], "none")
+            self.assertEqual(sigma_only["triggered_rules"], [])
+
+        # direction="both" catches negative spikes, whereas direction="upper" ignores them
+        neg_spike = [0, 2, 0, 2, 0, 2, 0, 2, -2.5]
+        neg_upper = evaluate_western_electric_bands(neg_spike, direction="upper")
+        self.assertEqual(neg_upper["tier"], "normal")
+        self.assertEqual(neg_upper["triggered_rules"], [])
+
+        neg_both = evaluate_western_electric_bands(neg_spike, direction="both")
+        self.assertEqual(neg_both["tier"], "3sigma")
+        self.assertEqual(neg_both["z_score"], -3.5)
+        self.assertIn("rule_1_3sigma", neg_both["triggered_rules"])
+
+        neg_we2 = evaluate_western_electric_bands([0] * 12 + [-5, -5, -2], direction="both")
+        self.assertEqual(neg_we2["tier"], "2sigma")
+        self.assertEqual(neg_we2["triggered_rules"], ["rule_2_2of3_2sigma"])
 
 
 if __name__ == "__main__":
