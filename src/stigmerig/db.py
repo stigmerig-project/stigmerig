@@ -484,6 +484,20 @@ def _is_self_approval(actor: Optional[str], verifier: Optional[str]) -> bool:
     return bool(pa) and pa == pv
 
 
+def _is_test_path(rel_path: str) -> bool:
+    """Return True when rel_path resides in a test directory or matches common test file naming."""
+    norm = rel_path.strip().replace("\\", "/").lstrip("/")
+    if not norm:
+        return False
+    parts = [p.lower() for p in norm.split("/") if p]
+    if not parts:
+        return False
+    if any(seg in {"test", "tests", "__tests__"} for seg in parts[:-1]):
+        return True
+    base = parts[-1]
+    return any(fnmatch.fnmatch(base, pat) for pat in ("test_*.*", "*_test.*", "*.test.*", "*.spec.*"))
+
+
 def utc_now_iso() -> str:
     """Return current UTC time in ISO format."""
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -582,6 +596,7 @@ class StigmeRigDB:
                 "protected_globs": ("**/migrations/**", "**/contracts/**"),
             },
             "enforce_test_lock": False,
+            "enforce_code_health": False,
             "max_diff_lines": 400,
             "control_bands": {},
         }
@@ -672,6 +687,12 @@ class StigmeRigDB:
             if not isinstance(raw_etl, bool):
                 raise ValueError(f"Invalid enforce_test_lock in rig.json: {raw_etl!r}")
             defaults["enforce_test_lock"] = raw_etl
+
+        raw_ech = raw.get("enforce_code_health")
+        if raw_ech is not None:
+            if not isinstance(raw_ech, bool):
+                raise ValueError(f"Invalid enforce_code_health in rig.json: {raw_ech!r}")
+            defaults["enforce_code_health"] = raw_ech
 
         raw_mdl = raw.get("max_diff_lines")
         if raw_mdl is not None:
@@ -787,6 +808,81 @@ class StigmeRigDB:
             return True
         task_tags = {t.strip().lower() for t in str(task.get("tags") or "").split(",") if t.strip()}
         return "lock-tests" in task_tags
+
+    def _enforce_test_lock_if_active(
+        self,
+        task: Mapping[str, Any],
+        touched_paths: Sequence[str],
+        audit_agent: str,
+        archetype_override: Optional[str] = None,
+    ) -> None:
+        """Block non-unit_tester tasks from mutating test paths under active test lock."""
+        if not touched_paths or not self.is_test_lock_active(task):
+            return
+        arch = str(archetype_override or task.get("archetype") or "diff_synthesizer").strip()
+        if arch.lower() == "unit_tester":
+            return
+        locked = sorted({p for p in touched_paths if _is_test_path(p)})
+        if not locked:
+            return
+        safe_agent = (audit_agent or "unknown").replace("\r", " ").replace("\n", " ")
+        self.log_audit(
+            task_id=str(task["id"]),
+            action="test_lock_blocked",
+            agent=safe_agent,
+            verification_status="fail",
+            payload=json.dumps({"archetype": arch, "test_files": locked}),
+        )
+        raise PermissionError(
+            f"Test-lock gate blocked non-unit_tester task '{task['id']}' ({arch}) "
+            f"from modifying test files: {', '.join(locked)}"
+        )
+
+    def is_code_health_active(
+        self,
+        task: Optional[Mapping[str, Any]] = None,
+        explicit_flag: bool = False,
+    ) -> bool:
+        """Return True if --check-code-health, enforce_code_health config, or tag applies."""
+        if explicit_flag:
+            return True
+        cfg = self._load_rig_config()
+        if cfg.get("enforce_code_health"):
+            return True
+        if isinstance(task, Mapping):
+            task_tags = {t.strip().lower() for t in str(task.get("tags") or "").split(",") if t.strip()}
+            if "code-health" in task_tags:
+                return True
+        return False
+
+    def _enforce_code_health_if_active(
+        self,
+        task: Mapping[str, Any],
+        touched_paths: Sequence[str],
+        audit_agent: str,
+        check_code_health: bool = False,
+    ) -> None:
+        """Run lazy stigmerig.health diff ratchet and block breaches with PermissionError."""
+        if not self.is_code_health_active(task, explicit_flag=check_code_health):
+            return
+        repo_root = self.rig_dir.parent
+        if not (repo_root / ".git").exists():
+            return
+        from stigmerig.health import audit_git_diff
+
+        result = audit_git_diff(repo_root, base_ref="HEAD", paths=touched_paths or None)
+        if result["ok"]:
+            return
+        safe_agent = (audit_agent or "unknown").replace("\r", " ").replace("\n", " ")
+        self.log_audit(
+            task_id=str(task["id"]),
+            action="code_health_blocked",
+            agent=safe_agent,
+            verification_status="fail",
+            payload=json.dumps({"violations": result["violations"]}),
+        )
+        summary = "; ".join(f"{v['path']}:{v['unit']}:{v['metric']}={v['after']}" for v in result["violations"][:3])
+        raise PermissionError(f"Code-health gate blocked task '{task['id']}': {summary}")
 
     def _validate_icm_paths(self, *, include_icm_files: bool = True) -> None:
         """Reject symlinks and NTFS junctions on parent_dir, rig_dir, AGENTS.md, and sidecar."""
@@ -1103,8 +1199,10 @@ class StigmeRigDB:
     ) -> Tuple[bool, List[str]]:
         """Execute queue mutations and chained audit inserts in one attached transaction.
 
-        Provides single-connection runtime atomicity across queue.db and audit.db;
-        note that SQLite per-file WAL durability limits still apply under sudden power loss.
+        Provides single-connection runtime atomicity that rolls back both queue.db
+        and audit.db on in-process exceptions; SQLite WAL multi-database commits
+        still remain per-file atomic across abrupt process termination (SIGKILL,
+        crash) or sudden power loss.
         """
         tx_now = now or utc_now_iso()
         with self._lock:
@@ -1831,6 +1929,8 @@ Add task details and acceptance criteria here.
         follow_ups: Optional[Sequence[str]] = None,
         follow_up_ids_out: Optional[List[str]] = None,
         diff_metrics: Optional[Mapping[str, Any]] = None,
+        archetype: Optional[str] = None,
+        check_code_health: bool = False,
     ) -> Tuple[bool, str]:
         """Mark task as done enforcing anti-self-approval and intentional friction when required."""
         self._validate_task_id(task_id)
@@ -1887,6 +1987,9 @@ Add task details and acceptance criteria here.
             return False, f"Cannot complete task '{task_id}': claimed by '{task.get('claimed_by')}', not '{agent}'"
         if task.get("lease_until") is not None and task.get("lease_until") < now:
             return False, f"Cannot complete task '{task_id}': lease expired at {task.get('lease_until')}"
+
+        self._enforce_test_lock_if_active(task, norm_touched, agent, archetype_override=archetype)
+        self._enforce_code_health_if_active(task, norm_touched, agent, check_code_health=check_code_health)
 
         implementer = task.get("claimed_by") or agent
         friction_triggered = self._matches_intentional_friction(task, norm_touched)
@@ -1968,6 +2071,8 @@ Add task details and acceptance criteria here.
         session_id: Optional[str] = None,
         model_id: Optional[str] = None,
         diff_metrics: Optional[Mapping[str, Any]] = None,
+        touched_paths: Optional[Sequence[str | Path]] = None,
+        check_code_health: bool = False,
     ) -> Tuple[bool, str]:
         """Transition a working task to review with verification receipt and SHA-256 evidence."""
         self._validate_task_id(task_id)
@@ -1987,6 +2092,7 @@ Add task details and acceptance criteria here.
             raise ValueError("session_id must be a non-empty printable string")
         resolved_model = resolve_model_id(model_id)
         norm_diff_metrics = _validate_diff_metrics(diff_metrics)
+        norm_touched = self._validate_touched_paths(touched_paths)
 
         self._ensure_queue_ready()
         self._ensure_audit_ready()
@@ -2001,6 +2107,9 @@ Add task details and acceptance criteria here.
             return False, f"Cannot submit task '{task_id}' for review: claimed by '{task.get('claimed_by')}', not '{agent}'"
         if task.get("lease_until") is not None and task.get("lease_until") < now:
             return False, f"Cannot submit task '{task_id}' for review: lease expired at {task.get('lease_until')}"
+
+        self._enforce_test_lock_if_active(task, norm_touched, agent)
+        self._enforce_code_health_if_active(task, norm_touched, agent, check_code_health=check_code_health)
 
         evidence_records: List[Dict[str, Any]] = []
         if evidence_paths is not None:
@@ -2022,6 +2131,8 @@ Add task details and acceptance criteria here.
             event_payload["diffstat"] = diffstat
         if norm_diff_metrics is not None:
             event_payload["diff_metrics"] = norm_diff_metrics
+        if norm_touched:
+            event_payload["touched_paths"] = list(norm_touched)
         if evidence_records:
             event_payload["evidence"] = evidence_records
 
@@ -2085,6 +2196,7 @@ Add task details and acceptance criteria here.
         model_id: Optional[str] = None,
         follow_ups: Optional[Sequence[str]] = None,
         follow_up_ids_out: Optional[List[str]] = None,
+        check_code_health: bool = False,
     ) -> Tuple[bool, str]:
         """Approve a task in review and transition it to done with independent verifier enforcement."""
         self._validate_task_id(task_id)
@@ -2133,6 +2245,8 @@ Add task details and acceptance criteria here.
         latest_review_evidence: List[Dict[str, Any]] = []
         latest_review_diff_metrics: Optional[Dict[str, int]] = None
         seen_latest_review_diff = False
+        latest_review_touched: List[str] = []
+        seen_latest_review_touched = False
         latest_implementer: Optional[str] = task.get("claimed_by")
 
         with self.get_queue_conn() as conn:
@@ -2179,6 +2293,14 @@ Add task details and acceptance criteria here.
                                         latest_review_diff_metrics = _validate_diff_metrics(raw_diff_metrics)
                                     except ValueError:
                                         latest_review_diff_metrics = None
+                            if ev_type == "review_submitted" and not seen_latest_review_touched:
+                                seen_latest_review_touched = True
+                                raw_tp = parsed.get("touched_paths")
+                                if isinstance(raw_tp, list):
+                                    try:
+                                        latest_review_touched = list(self._validate_touched_paths(raw_tp))
+                                    except ValueError:
+                                        latest_review_touched = []
 
         for imp in sorted(implementers):
             if _is_self_approval(imp, verifier):
@@ -2186,12 +2308,16 @@ Add task details and acceptance criteria here.
                     f"Self-approval forbidden: verifier '{verifier}' matches pre-review implementer '{imp}'."
                 )
 
+        combined_touched = tuple(dict.fromkeys([*latest_review_touched, *norm_touched]))
+        self._enforce_test_lock_if_active(task, combined_touched, verifier)
+        self._enforce_code_health_if_active(task, combined_touched, verifier, check_code_health=check_code_health)
+
         if evidence_paths is not None:
             evidence_records = self._validate_and_hash_evidence(evidence_paths)
         else:
             evidence_records = latest_review_evidence
 
-        if self._matches_intentional_friction(task, norm_touched) and not evidence_records:
+        if self._matches_intentional_friction(task, combined_touched) and not evidence_records:
             raise ValueError(
                 f"Intentional friction gate requires non-empty SHA-256 evidence on task '{task_id}'."
             )

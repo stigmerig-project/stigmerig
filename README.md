@@ -4,10 +4,16 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue)](https://www.python.org/downloads/)
 
-StigmeRig is a sovereign, local-first multi-agent coordination engine.
-It coordinates autonomous coding agents through environmental stigmergy without centralized cloud brokers.
+StigmeRig is a sovereign, local-first control plane for autonomous coding agents.
+It replaces fragile prompt chains with auditable state transitions, separation of duties, and bounded concurrency.
 
 ![StigmeRig: Multi-Agent Coordination and Orchestration Engine](assets/stigmerig-social-preview.png)
+
+## Why It Exists
+
+Unconstrained AI coding teams create three operational risks: self-approved changes, missing audit trails, and review bottlenecks.
+StigmeRig enforces deterministic governance locally on SQLite and git worktrees without cloud brokers or background daemons.
+Engineering leaders gain tamper-evident verification receipts and measurable governance ratios before adopting multi-agent workflows.
 
 ## Quick Install
 
@@ -23,7 +29,7 @@ stigmerig --help
 
 StigmeRig applies biological stigmergy (Grasse, 1959) so agents coordinate via SQLite state instead of long prompt chains.
 Following Brooks and Goldratt, it caps wave concurrency and requires verification receipts to prevent integration bottlenecks.
-See [docs/ARCHITECTURE_LINEAGE.md](docs/ARCHITECTURE_LINEAGE.md) for full provenance and empirical background.
+See [docs/ARCHITECTURE_LINEAGE.md](docs/ARCHITECTURE_LINEAGE.md) for architectural trade-offs and design decisions.
 
 ## Control Plane Architecture
 
@@ -76,6 +82,7 @@ StigmeRig enforces operational security and concurrency invariants across all wo
 - **Intentional Friction on Critical Paths**: Tasks matching `high_friction_tags` or `high_friction_globs` forbid self-approval and require independent verification evidence.
 - **Resolved Path Containment**: Task identifiers must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`. Task files and `.worktrees/<TASK_ID>` directories enforce resolved path containment.
 - **Forensic Worktree Retention**: When an action raises an exception, StigmeRig marks the task `blocked`. The runner retains the isolated worktree on disk for inspection.
+- **Coupled Queue-Audit Transactions**: Single-connection `ATTACH DATABASE` writes roll back `queue.db` and `audit.db` together on runtime exceptions. SQLite WAL mode keeps multi-file commits atomic per file during `SIGKILL` crashes or power loss.
 - **Cooperative Trust Boundary**: CLI flags such as `--agent` and `--verifier` enforce workflow separation across cooperative local agents.
 
 ## Core Features
@@ -89,7 +96,7 @@ StigmeRig enforces operational security and concurrency invariants across all wo
 - **Non-Blocking Follow-Up Spawning**: Repeatable `--follow-up` flags on `task done` and `task approve` atomically spawn top-level `FU-` backlog tasks.
 - **Rolling Git Worktree Waves**: Executes 3 to 5 tasks per batch in `.worktrees/<ID>` with archetype commit attribution and `--no-ff` merges.
 - **Anti-DMV and Wave Topology Telemetry**: Computes `verify_only_ratio`, `ceremony_ratio`, `review_wait_ratio`, epic `phase_depth`, and Mermaid handoff diagrams.
-- **Statistical Control Bands and Test Locks**: Computes Western Electric bands (`stigmerig telemetry bands`) and flags oversized diffs (`max_diff_lines`). Also enforces `lock-tests` and `enforce_test_lock` pre-commit gates.
+- **Statistical Control Bands and Test Locks**: Computes Western Electric bands (`stigmerig telemetry bands`) and flags oversized diffs (`max_diff_lines`). Enforces `lock-tests` and `enforce_test_lock` across `WaveRunner` worktrees and CLI `review`, `approve`, and `done` commands.
 - **Subtractive Evergreen Telemetry and Freshness**: Tracks `@remove-when` expiration (`TRAP-EVG-001`), stale files, `net_loc_delta_total`, and `subtractive_task_count`.
 - **Config-Driven Model Lineage and Tier Telemetry**: Maps archetype models via `rig.json` `archetype_models`, adds `WaveRunner` `Model:` trailers, and tracks `tier_overprovisioned_alert`.
 - **Brownfield Baseline Ratchets**: Suppresses legacy violations using multiset fingerprints while catching net-new regressions.
@@ -220,7 +227,7 @@ results = runner.run_wave(
 )
 ```
 
-`WaveRunner` enforces six deterministic execution invariants:
+`WaveRunner` and CLI lifecycle transitions enforce seven deterministic execution invariants:
 
 - **Bounded Concurrency**: Clamps `max_concurrency` to a ceiling of 5 tasks per wave (recommended 3 to 5).
 - **Isolated Task Branches**: Creates `.worktrees/<ID>` bound to branch `task/<ID>` before invoking the worker callback.
@@ -228,7 +235,8 @@ results = runner.run_wave(
 - **Safe Non-Fast-Forward Merge**: Verifies a clean worktree, merges with `git merge --no-ff`, or runs `git merge --abort` on conflict.
 - **Model Lineage and Diff Metrics**: Appends resolved `Model:` commit trailers and records `lines_added`, `lines_deleted`, `net_loc_delta`, and `files_deleted`.
 - **Worktree Test Diff Audits**: Logs `vacuous_test_warn` on net-new tautological test assertions and `scope_hygiene_warn` upon builder assertion deletions.
-- **Pre-Commit Test-Lock Gate**: Setting `lock-tests` tag or `enforce_test_lock` rejects non-`unit_tester` test edits pre-commit (`test_lock_blocked`). Seed `unit_tester` first to land failing tests, then run builders with `lock-tests`.
+- **Test-Suite Immutability Lock (`lock-tests`)**: Rejects non-`unit_tester` edits to `tests/` or `test_*` paths across `WaveRunner` worktrees and CLI `review`, `approve`, or `done` transitions. Blocked attempts log `test_lock_blocked` to `audit.db`. Seed `unit_tester` first to land failing tests, then run builders with `lock-tests`.
+- **Polyglot Code Health & Topology Ratchets (`stigmerig health`)**: Audits Python, TypeScript/JS, Rust, and Go diffs against unit size, complexity, parameter, and near-clone limits. Runs stdlib cycle and fan-in checks without external packages.
 
 ## Deterministic Telemetry and Trap Tracking
 
@@ -332,9 +340,9 @@ Pass `--rig-dir <path>` before any subcommand to target an isolated `.stigmerig`
 | `stigmerig task list` | Query tasks ordered by priority and creation timestamp. | `--status <todo\|working\|review\|done\|blocked>`, `--parent <id>` |
 | `stigmerig task get` | Inspect full JSON metadata for a single task. | `--id` |
 | `stigmerig task claim` | Acquire an atomic CAS task lease with expiration TTL. | `--id`, `--agent`, `--ttl <seconds>`, `--force-backpressure`, `--json` |
-| `stigmerig task review` | Submit a working task for review with receipts. | `--id`, `--agent`, `--summary`, `--verification-cmd`, `--diffstat`, `--evidence`, `--model` |
-| `stigmerig task approve` | Approve a reviewed task with an independent verifier and optional follow-ups. | `--id`, `--verifier`, `--session-id`, `--evidence`, `--model`, `--follow-up` |
-| `stigmerig task done` | Close a task after independent verification, spawn follow-ups, record advisory diff metrics, and compute next rail step. | `--id`, `--agent`, `--verifier`, `--session-id`, `--evidence`, `--model`, `--diffstat`, `--allow-self-approval`, `--follow-up` |
+| `stigmerig task review` | Submit a working task for review with receipts. | `--id`, `--agent`, `--summary`, `--verification-cmd`, `--diffstat`, `--evidence`, `--touched`, `--model`, `--check-code-health` |
+| `stigmerig task approve` | Approve a reviewed task with an independent verifier and optional follow-ups. | `--id`, `--verifier`, `--session-id`, `--evidence`, `--touched`, `--model`, `--follow-up`, `--check-code-health` |
+| `stigmerig task done` | Close a task after independent verification, spawn follow-ups, record advisory diff metrics, and compute next rail step. | `--id`, `--agent`, `--verifier`, `--session-id`, `--evidence`, `--touched`, `--model`, `--diffstat`, `--allow-self-approval`, `--follow-up`, `--check-code-health` |
 | `stigmerig task fail` | Mark a task blocked and deduplicate its blocker signature in `traps.json`. | `--id`, `--agent`, `--reason` |
 | `stigmerig audit log` | Append a custom SHA-256 hash-chained entry to `audit.db`. | `--task`, `--action`, `--agent`, `--status`, `--payload` |
 | `stigmerig audit verify` | Validate genesis continuity and SHA-256 digests across `audit_log`. | None |
@@ -342,6 +350,7 @@ Pass `--rig-dir <path>` before any subcommand to target an isolated `.stigmerig`
 | `stigmerig telemetry sequence` | Emit a Mermaid sequence diagram of recorded agent handoffs. | `--task <id>`, `--output <file>` |
 | `stigmerig telemetry metrics` | Export task durations, Anti-DMV ratios, wave shapes, subtractive `diff_metrics`, and recurring traps. | `--json`, `--output <file>` |
 | `stigmerig traps` | Seed, register, promote, dismiss, verify, scan traps, and check annotation freshness. | `scan`, `freshness`, `verify`, `seed`, `register`, `promote`, `dismiss`, `--registry`, `--baseline`, `--write-baseline`, `--targets-json`, `--stale-days`, `--fail-on-expired`, `--pack`, `--json` |
+| `stigmerig health` | Run Core-4 polyglot unit size/CC/clone ratchets and dependency cycle topology checks. | `diff`, `scan`, `topology`, `--root`, `--base`, `--fail-on-cycles`, `--max-fan-in`, `--include-lazy-imports`, `--json` |
 
 Environment variables configure default runtime resolution:
 
@@ -359,6 +368,7 @@ Newly initialized rigs scaffold `.stigmerig/rig.json` with default backpressure 
   "version": "0.1.0",
   "icm_enabled": true,
   "max_pending_review": 3,
+  "enforce_code_health": false,
   "high_friction_tags": ["security", "migration", "infra", "release", "destructive"],
   "high_friction_globs": [".github/workflows/**", "migrations/**"]
 }

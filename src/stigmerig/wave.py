@@ -556,12 +556,15 @@ class WaveRunner:
         allow_self_approval: bool = False,
         evidence_paths: Optional[Sequence[str | Path]] = None,
         model_id: Optional[str] = None,
+        check_code_health: bool = False,
     ) -> Tuple[bool, str]:
         """Execute a single task inside an isolated worktree."""
         if not isinstance(task_id, str) or not TASK_ID_PATTERN.fullmatch(task_id):
             return False, f"Invalid task_id: {task_id!r}"
         if not isinstance(allow_self_approval, bool):
             return False, "allow_self_approval must be a boolean"
+        if not isinstance(check_code_health, bool):
+            return False, "check_code_health must be a boolean"
         if _invalid_meta(agent, verifier, archetype) or (
             model_id is not None and (not isinstance(model_id, str) or not model_id.strip() or _invalid_meta("ok", model_id))
         ):
@@ -732,6 +735,8 @@ class WaveRunner:
                                         verification_status="warn",
                                         payload=json.dumps({"archetype": arch, "test_files": flagged_tests}),
                                     )
+                    if (health_err := self._enforce_worktree_code_health(task_id, agent, worktree_path, target_branch, task_record, check_code_health)) is not None:
+                        return False, health_err
                     diff_proc = subprocess.run(
                         ["git", "diff", "--cached", "--quiet"],
                         cwd=str(worktree_path),
@@ -801,6 +806,7 @@ class WaveRunner:
                     touched_paths=touched_paths,
                     model_id=effective_model,
                     diff_metrics=captured_diff_metrics,
+                    archetype=arch,
                 )
         except Exception as exc:
             err_msg = f"{exc}: {d}" if isinstance(exc, subprocess.CalledProcessError) and (d := _proc_detail(exc)) and d not in str(exc) else str(exc)
@@ -811,10 +817,43 @@ class WaveRunner:
                 return False, f"Task error: {err_msg} (fail_task error: {db_exc})"
             return False, f"Task error: {err_msg}"
 
+    def _enforce_worktree_code_health(
+        self,
+        task_id: str,
+        agent: str,
+        worktree_path: Path,
+        target_branch: str,
+        task_record: Dict[str, Any],
+        check_code_health: bool,
+    ) -> Optional[str]:
+        """Run monotonic code-health audit pre-commit and retain worktree on violations."""
+        with self._db_lock:
+            active = check_code_health or self.db.is_code_health_active(task_record)
+        if not active:
+            return None
+        from stigmerig.health import audit_git_diff
+
+        res = audit_git_diff(worktree_path, base_ref=f"refs/heads/{target_branch}")
+        if res["ok"]:
+            return None
+        summary = "; ".join(f"{v['path']}:{v['unit']}:{v['metric']}={v['after']}" for v in res["violations"][:3])
+        health_err = f"Code-health gate blocked task '{task_id}': {summary}"
+        with self._db_lock:
+            self.db.log_audit(
+                task_id=task_id,
+                action="code_health_blocked",
+                agent=agent,
+                verification_status="fail",
+                payload=json.dumps({"violations": res["violations"]}),
+            )
+            self.db.fail_task(task_id, agent=agent, reason=health_err)
+        return health_err
+
     def run_wave(
         self,
         task_specs: List[Dict[str, Any]],
         max_concurrency: int = 5,
+        check_code_health: bool = False,
     ) -> Dict[str, Tuple[bool, str]]:
         """Run a wave of tasks. Limit concurrency to 3 to 5 tasks per wave."""
         if isinstance(max_concurrency, bool) or not isinstance(max_concurrency, int) or max_concurrency < 1:
@@ -843,6 +882,7 @@ class WaveRunner:
                     allow_self_approval=allow_self_approval,
                     evidence_paths=spec.get("evidence_paths"),
                     model_id=spec.get("model_id"),
+                    check_code_health=bool(spec.get("check_code_health", check_code_health)),
                 )
                 return t_id, (ok, msg)
 

@@ -1044,6 +1044,161 @@ class TestReviewBackpressureAndFriction(unittest.TestCase):
                 subprocess.run(["git", "worktree", "prune"], cwd=str(repo), capture_output=True)
                 gc.collect()
 
+    @staticmethod
+    def _init_git_repo_with_rig(repo: Path) -> tuple[StigmeRigDB, Path]:
+        repo.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test Runner"], cwd=str(repo), check=True)
+        subprocess.run(["git", "config", "user.email", "runner@local.test"], cwd=str(repo), check=True)
+        subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=str(repo), check=True)
+        (repo / "src").mkdir(exist_ok=True)
+        (repo / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+        (repo / "tests").mkdir(exist_ok=True)
+        (repo / "tests" / "test_app.py").write_text("def test_ok():\n    assert 1 == 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "src/app.py", "tests/test_app.py"], cwd=str(repo), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init repo"], cwd=str(repo), check=True, capture_output=True)
+        rig_dir = repo / ".stigmerig"
+        db = StigmeRigDB(rig_dir=rig_dir, workspace_root=repo)
+        db.init_rig(scaffold_icm=False)
+        return db, rig_dir
+
+    @staticmethod
+    def _run_cli(argv: list[str]) -> tuple[int, str, str]:
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            rc = cli.main(argv)
+        return rc, out_buf.getvalue(), err_buf.getvalue()
+
+    def test_cli_lock_tests_blocks_review_and_done_in_git_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir) / "repo"
+            db, rig_dir = self._init_git_repo_with_rig(repo)
+            db.create_task("TASK-920", "Locked test CLI review and done", archetype="diff_synthesizer", tags="lock-tests")
+            self.assertTrue(db.claim_task("TASK-920", "claude-1"))
+
+            # Working-tree edit to test file triggers auto-detection on CLI review and done.
+            (repo / "tests" / "test_app.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+
+            rc_rev, _, err_rev = self._run_cli([
+                "--rig-dir", str(rig_dir),
+                "task", "review",
+                "--id", "TASK-920",
+                "--agent", "claude-1",
+                "--summary", "attempted test edit",
+            ])
+            self.assertEqual(rc_rev, 1)
+            self.assertIn("Test-lock gate blocked", err_rev)
+            self.assertEqual(db.get_task("TASK-920")["status"], "working")
+
+            rc_done, _, err_done = self._run_cli([
+                "--rig-dir", str(rig_dir),
+                "task", "done",
+                "--id", "TASK-920",
+                "--agent", "claude-1",
+                "--verifier", "codex-verifier-1",
+            ])
+            self.assertEqual(rc_done, 1)
+            self.assertIn("Test-lock gate blocked", err_done)
+            self.assertEqual(db.get_task("TASK-920")["status"], "working")
+
+            with db.get_audit_conn() as aconn:
+                blocked = aconn.execute(
+                    "SELECT action, verification_status, payload_hash FROM audit_log "
+                    "WHERE task_id = 'TASK-920' AND action = 'test_lock_blocked'"
+                ).fetchall()
+            self.assertEqual(len(blocked), 2)
+            self.assertEqual(blocked[0]["verification_status"], "fail")
+            self.assertEqual(len(blocked[0]["payload_hash"]), 64)
+            self.assertIn("tests/test_app.py", err_rev)
+            self.assertIn("tests/test_app.py", err_done)
+            ok_chain, chain_msg = db.verify_audit_chain()
+            self.assertTrue(ok_chain, chain_msg)
+
+    def test_cli_lock_tests_blocks_approve_via_submitted_or_explicit_touched(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir) / "repo"
+            db, rig_dir = self._init_git_repo_with_rig(repo)
+            db.create_task("TASK-921", "Locked test CLI approve inheritance", archetype="diff_synthesizer")
+            self.assertTrue(db.claim_task("TASK-921", "claude-1"))
+
+            # Lock disabled initially: submit review with explicit --touched recording tests/test_app.py.
+            rc_rev, _, err_rev = self._run_cli([
+                "--rig-dir", str(rig_dir),
+                "task", "review",
+                "--id", "TASK-921",
+                "--agent", "claude-1",
+                "--summary", "submitted before lock enabled",
+                "--touched", "tests/test_app.py",
+            ])
+            self.assertEqual(rc_rev, 0, err_rev)
+            self.assertEqual(db.get_task("TASK-921")["status"], "review")
+
+            # Enable enforce_test_lock before approval; clean working tree still inherits submitted touched_paths.
+            (rig_dir / "rig.json").write_text(
+                json.dumps({"version": "0.1.0", "enforce_test_lock": True}, indent=2),
+                encoding="utf-8",
+            )
+
+            rc_app, _, err_app = self._run_cli([
+                "--rig-dir", str(rig_dir),
+                "task", "approve",
+                "--id", "TASK-921",
+                "--verifier", "codex-verifier-1",
+            ])
+            self.assertEqual(rc_app, 1)
+            self.assertIn("Test-lock gate blocked", err_app)
+            self.assertEqual(db.get_task("TASK-921")["status"], "review")
+
+            # Also verify explicit --touched on task approve blocks clean tasks under enforce_test_lock.
+            db.create_task("TASK-923", "Explicit touched on approve", archetype="diff_synthesizer")
+            self.assertTrue(db.claim_task("TASK-923", "claude-2"))
+            self.assertTrue(db.submit_for_review("TASK-923", "claude-2", "clean review")[0])
+            rc_app2, _, err_app2 = self._run_cli([
+                "--rig-dir", str(rig_dir),
+                "task", "approve",
+                "--id", "TASK-923",
+                "--verifier", "codex-verifier-2",
+                "--touched", "tests/test_app.py",
+            ])
+            self.assertEqual(rc_app2, 1)
+            self.assertIn("Test-lock gate blocked", err_app2)
+            self.assertEqual(db.get_task("TASK-923")["status"], "review")
+
+    def test_cli_lock_tests_allows_unit_tester_across_cli_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir) / "repo"
+            db, rig_dir = self._init_git_repo_with_rig(repo)
+            db.create_task("TASK-922", "Unit tester CLI review approve", archetype="unit_tester", tags="lock-tests")
+            self.assertTrue(db.claim_task("TASK-922", "tester-1"))
+            (repo / "tests" / "test_app.py").write_text("def test_ok():\n    assert 2 == 2\n", encoding="utf-8")
+
+            rc_rev, _, err_rev = self._run_cli([
+                "--rig-dir", str(rig_dir),
+                "task", "review",
+                "--id", "TASK-922",
+                "--agent", "tester-1",
+                "--summary", "updated unit test",
+            ])
+            self.assertEqual(rc_rev, 0, err_rev)
+
+            rc_app, _, err_app = self._run_cli([
+                "--rig-dir", str(rig_dir),
+                "task", "approve",
+                "--id", "TASK-922",
+                "--verifier", "reviewer-1",
+            ])
+            self.assertEqual(rc_app, 0, err_app)
+            self.assertEqual(db.get_task("TASK-922")["status"], "done")
+
+            with db.get_audit_conn() as aconn:
+                blocked = aconn.execute(
+                    "SELECT id FROM audit_log WHERE task_id = 'TASK-922' AND action = 'test_lock_blocked'"
+                ).fetchall()
+            self.assertEqual(blocked, [])
+            ok_chain, chain_msg = db.verify_audit_chain()
+            self.assertTrue(ok_chain, chain_msg)
+
 
 if __name__ == "__main__":
     unittest.main()

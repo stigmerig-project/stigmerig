@@ -26,6 +26,83 @@ def _has_ctrl(text: str, *, allow_ws: bool = False) -> bool:
     return any(not c.isprintable() and (not allow_ws or c not in "\t\n\r") for c in text)
 
 
+_GIT_ENV_STRIP = frozenset({
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+})
+_GIT_EXCLUDE_PATHSPECS = (
+    ":(exclude).stigmerig",
+    ":(exclude).stigmerig/**",
+    ":(exclude).worktrees",
+    ":(exclude).worktrees/**",
+    ":(exclude)*.db-wal",
+    ":(exclude)*.db-shm",
+)
+
+
+def _detect_git_touched_paths(rig_dir: Path, task_id: str) -> list[str]:
+    """Detect modified, untracked, or task-branch paths inside a git-backed workspace."""
+    ws_root = rig_dir.parent.resolve()
+    if not (ws_root / ".git").exists():
+        return []
+
+    clean_env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
+
+    def _run_git(*git_args: str) -> subprocess.CompletedProcess[str] | None:
+        try:
+            return subprocess.run(
+                ["git", *git_args],
+                cwd=str(ws_root),
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    detected: list[str] = []
+
+    def _collect(proc: subprocess.CompletedProcess[str] | None) -> None:
+        if proc is None or proc.returncode != 0:
+            return
+        for raw in proc.stdout.splitlines():
+            norm = raw.strip().replace("\\", "/").lstrip("/")
+            if not norm:
+                continue
+            if (
+                norm == ".stigmerig"
+                or norm.startswith(".stigmerig/")
+                or norm == ".worktrees"
+                or norm.startswith(".worktrees/")
+                or norm.endswith((".db-wal", ".db-shm"))
+            ):
+                continue
+            detected.append(norm)
+
+    head_proc = _run_git("rev-parse", "--verify", "--quiet", "HEAD")
+    if head_proc is not None and head_proc.returncode == 0:
+        _collect(_run_git("diff", "--name-only", "HEAD", "--", ".", *_GIT_EXCLUDE_PATHSPECS))
+    else:
+        _collect(_run_git("diff", "--cached", "--name-only", "--", ".", *_GIT_EXCLUDE_PATHSPECS))
+        _collect(_run_git("diff", "--name-only", "--", ".", *_GIT_EXCLUDE_PATHSPECS))
+
+    _collect(_run_git("ls-files", "--others", "--exclude-standard", "--", ".", *_GIT_EXCLUDE_PATHSPECS))
+
+    branch_proc = _run_git("symbolic-ref", "--quiet", "--short", "HEAD")
+    if branch_proc is not None and branch_proc.returncode == 0 and branch_proc.stdout.strip() == f"task/{task_id}":
+        has_main = _run_git("show-ref", "--verify", "--quiet", "refs/heads/main")
+        if has_main is not None and has_main.returncode == 0:
+            _collect(_run_git("diff", "--name-only", "refs/heads/main...HEAD", "--", ".", *_GIT_EXCLUDE_PATHSPECS))
+
+    return list(dict.fromkeys(detected))
+
+
 def _bad_part(part: str, *, out: bool = False) -> bool:
     s = part.rstrip(". ").lower()
     return s == ".git" or (out and (s in {".worktrees", ".env"} or s.startswith(".env.")))
@@ -89,6 +166,15 @@ def _validate_cli_args(args: argparse.Namespace) -> None:
                 raise ValueError("--follow-up titles must be non-empty single-line printable strings")
             if len(item.strip()) > 240:
                 raise ValueError("--follow-up titles must not exceed 240 characters")
+    touched_paths = getattr(args, "touched_paths", None)
+    if touched_paths is not None:
+        if not isinstance(touched_paths, (list, tuple)) or not touched_paths or any(
+            not isinstance(item, (str, os.PathLike)) or not str(os.fspath(item)).strip()
+            for item in touched_paths
+        ):
+            raise ValueError("--touched must not be empty or whitespace")
+        if any(_has_ctrl(str(os.fspath(item))) for item in touched_paths):
+            raise ValueError("--touched must not contain control or non-printable Unicode characters")
     for id_field in ("id", "task", "parent"):
         tid = getattr(args, id_field, None)
         if tid is not None and (not isinstance(tid, str) or _has_ctrl(tid) or not TASK_ID_PATTERN.fullmatch(tid)):
@@ -366,6 +452,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Repeatable follow-up task title to spawn on completion",
     )
     p_tdone.add_argument("--diffstat", default=None, help="Optional diffstat, numstat, or key-value diff metrics summary")
+    p_tdone.add_argument(
+        "--touched",
+        action="append",
+        default=None,
+        dest="touched_paths",
+        help="Repeatable modified path for friction and test-lock checks",
+    )
+    p_tdone.add_argument(
+        "--check-code-health",
+        action="store_true",
+        default=False,
+        help="Enforce monotonic code-health diff ratchet",
+    )
 
     p_trev = task_sub.add_parser("review", help="Submit a working task for review")
     p_trev.add_argument("--id", required=True, help="Task ID to submit for review")
@@ -375,6 +474,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_trev.add_argument("--diffstat", default=None, help="Diffstat summary")
     p_trev.add_argument("--model", default=None, help="Optional foundation model identifier (falls back to STIGMERIG_MODEL)")
     p_trev.add_argument("--evidence", action="append", default=None, dest="evidence", help="Repeatable evidence artifact path")
+    p_trev.add_argument(
+        "--touched",
+        action="append",
+        default=None,
+        dest="touched_paths",
+        help="Repeatable modified path for friction and test-lock checks",
+    )
+    p_trev.add_argument(
+        "--check-code-health",
+        action="store_true",
+        default=False,
+        help="Enforce monotonic code-health diff ratchet",
+    )
 
     p_tapp = task_sub.add_parser("approve", help="Approve a task in review")
     p_tapp.add_argument("--id", required=True, help="Task ID to approve")
@@ -383,11 +495,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_tapp.add_argument("--model", default=None, help="Optional foundation model identifier (falls back to STIGMERIG_MODEL)")
     p_tapp.add_argument("--evidence", action="append", default=None, dest="evidence", help="Repeatable evidence artifact path")
     p_tapp.add_argument(
+        "--touched",
+        action="append",
+        default=None,
+        dest="touched_paths",
+        help="Repeatable modified path for friction and test-lock checks",
+    )
+    p_tapp.add_argument(
         "--follow-up",
         action="append",
         default=None,
         dest="follow_ups",
         help="Repeatable follow-up task title to spawn on approval",
+    )
+    p_tapp.add_argument(
+        "--check-code-health",
+        action="store_true",
+        default=False,
+        help="Enforce monotonic code-health diff ratchet",
     )
 
     p_tfail = task_sub.add_parser("fail", help="Mark a task as blocked or failed")
@@ -431,7 +556,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_wprune.add_argument("--dry-run", action="store_true", help="Preview prunable worktrees and branches without deleting")
     p_wprune.add_argument("--output", default=None, help="Output file path for JSON prune report")
 
+    from stigmerig.health import add_health_parser
+
     add_traps_parser(subparsers)
+    add_health_parser(subparsers)
     return parser
 
 
@@ -455,6 +583,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     rig: Optional[StigmeRigDB] = None
 
     try:
+        if args.command == "health":
+            from stigmerig.health import run_health_command, validate_health_cli_args
+
+            validate_health_cli_args(args, parser)
+            return run_health_command(args)
+
         _validate_cli_args(args)
         db_dir = args.path if args.command == "init" and args.path is not None else args.rig_dir
         rig = StigmeRigDB(rig_dir=db_dir)
@@ -549,6 +683,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if args.subcommand == "done":
                 fu_ids: list[str] = []
                 done_diff_metrics = parse_diffstat_metrics(args.diffstat) if getattr(args, "diffstat", None) else None
+                merged_touched = list(
+                    dict.fromkeys([
+                        *(getattr(args, "touched_paths", None) or ()),
+                        *_detect_git_touched_paths(rig.rig_dir, args.id),
+                    ])
+                )
                 ok, msg = rig.complete_task(
                     task_id=args.id,
                     agent=args.agent,
@@ -556,10 +696,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     allow_self_approval=args.allow_self_approval,
                     session_id=getattr(args, "session_id", None),
                     evidence_paths=args.evidence,
+                    touched_paths=merged_touched or None,
                     model_id=args.model,
                     follow_ups=getattr(args, "follow_ups", None),
                     follow_up_ids_out=fu_ids,
                     diff_metrics=done_diff_metrics,
+                    check_code_health=bool(getattr(args, "check_code_health", False)),
                 )
                 if ok:
                     next_step = rig.get_next_workflow_step(args.id)
@@ -583,11 +725,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         review_diff_metrics = parse_diffstat_metrics(args.diffstat)
                     except ValueError:
                         review_diff_metrics = None
+                merged_touched = list(
+                    dict.fromkeys([
+                        *(getattr(args, "touched_paths", None) or ()),
+                        *_detect_git_touched_paths(rig.rig_dir, args.id),
+                    ])
+                )
                 ok, msg = rig.submit_for_review(
                     task_id=args.id, agent=args.agent, summary=args.summary,
                     verification_cmd=args.verification_cmd, diffstat=args.diffstat, evidence_paths=args.evidence,
                     model_id=args.model,
                     diff_metrics=review_diff_metrics,
+                    touched_paths=merged_touched or None,
+                    check_code_health=bool(getattr(args, "check_code_health", False)),
                 )
                 if ok:
                     print(json.dumps({"ok": True, "task_id": args.id, "message": msg}, indent=2))
@@ -597,11 +747,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
             if args.subcommand == "approve":
                 fu_ids = []
+                merged_touched = list(
+                    dict.fromkeys([
+                        *(getattr(args, "touched_paths", None) or ()),
+                        *_detect_git_touched_paths(rig.rig_dir, args.id),
+                    ])
+                )
                 ok, msg = rig.approve_review(
                     task_id=args.id, verifier=args.verifier, session_id=args.session_id, evidence_paths=args.evidence,
+                    touched_paths=merged_touched or None,
                     model_id=args.model,
                     follow_ups=getattr(args, "follow_ups", None),
                     follow_up_ids_out=fu_ids,
+                    check_code_health=bool(getattr(args, "check_code_health", False)),
                 )
                 if ok:
                     res = {
