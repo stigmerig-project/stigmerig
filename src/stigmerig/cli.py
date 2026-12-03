@@ -373,6 +373,52 @@ def _prune_worktrees(
         return {"ok": True, "dry_run": bool(dry_run), "repo_root": str(mgr.repo_root), "removed_worktrees": removed_wts, "deleted_branches": deleted_brs}
 
 
+def _add_telemetry_parser(subparsers: Any) -> None:
+    """Register telemetry sequence, metrics, and bands parsers."""
+    p_telem = subparsers.add_parser("telemetry", help="Export telemetry and sequence diagrams")
+    telem_sub = p_telem.add_subparsers(dest="subcommand", required=True)
+    p_tseq = telem_sub.add_parser("sequence", help="Generate Mermaid sequence diagram")
+    p_tseq.add_argument("--task", default=None, help="Filter sequence by task ID")
+    p_tseq.add_argument("--output", default=None, help="Output file path (prints to stdout if omitted)")
+    p_tmet = telem_sub.add_parser("metrics", help="Generate task duration metrics markdown or JSON")
+    p_tmet.add_argument("--output", default=None, help="Output file path")
+    p_tmet.add_argument("--json", action="store_true", help="Emit structured JSON metrics instead of markdown")
+    p_tband = telem_sub.add_parser("bands", help="Evaluate Western Electric statistical control bands")
+    p_tband.add_argument("--output", default=None, help="Output file path")
+    p_tband.add_argument("--json", action="store_true", help="Emit structured JSON control bands instead of markdown")
+
+
+def _add_init_parser(subparsers: Any) -> None:
+    """Register `stigmerig init` subparser and optional L0 budget arguments."""
+    p_init = subparsers.add_parser("init", help="Initialize coordination state directory")
+    p_init.add_argument("--path", type=str, default=None, help="Custom directory path to initialize")
+    p_init.add_argument("--no-icm", action="store_true", help="Skip ICM scaffolding (AGENTS.md, CONTEXT.md, rig.json)")
+    p_init.add_argument("--check", action="store_true", help="Verify ICM directive digests without modifying state")
+    p_init.add_argument("--sync-icm", action="store_true", help="Synchronize bounded ICM directive block")
+    p_init.add_argument("--max-lines", type=int, default=None, help="Optional AGENTS.md max line budget when combined with --check")
+    p_init.add_argument("--max-tokens", type=int, default=None, help="Optional AGENTS.md max composite token budget when combined with --check")
+
+
+def _add_extension_parsers(subparsers: Any) -> None:
+    """Register telemetry, worktree, traps, health, secrets, gitops, and plan subparsers."""
+    from stigmerig.gitops import add_gitops_parsers
+    from stigmerig.health import add_health_parser
+    from stigmerig.leaks import add_secrets_parser
+    from stigmerig.plan import add_plan_parser
+
+    _add_telemetry_parser(subparsers)
+    wt_sub = subparsers.add_parser("worktree", help="Manage isolated git worktrees").add_subparsers(dest="subcommand", required=True)
+    p_wprune = wt_sub.add_parser("prune", help="Prune stale metadata and terminal task worktrees")
+    p_wprune.add_argument("--delete-branches", action="store_true", help="Delete task/<ID> branches for terminal tasks")
+    p_wprune.add_argument("--dry-run", action="store_true", help="Preview prunable worktrees and branches without deleting")
+    p_wprune.add_argument("--output", default=None, help="Output file path for JSON prune report")
+    add_traps_parser(subparsers)
+    add_health_parser(subparsers)
+    add_secrets_parser(subparsers)
+    add_gitops_parsers(subparsers, wt_sub)
+    add_plan_parser(subparsers)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build StigmeRig argument parser."""
     parser = argparse.ArgumentParser(
@@ -387,13 +433,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     subparsers = parser.add_subparsers(dest="command", required=True)
-
-    # init
-    p_init = subparsers.add_parser("init", help="Initialize coordination state directory")
-    p_init.add_argument("--path", type=str, default=None, help="Custom directory path to initialize")
-    p_init.add_argument("--no-icm", action="store_true", help="Skip ICM scaffolding (AGENTS.md, CONTEXT.md, rig.json)")
-    p_init.add_argument("--check", action="store_true", help="Verify ICM directive digests without modifying state")
-    p_init.add_argument("--sync-icm", action="store_true", help="Synchronize bounded ICM directive block")
+    _add_init_parser(subparsers)
 
     # task
     p_task = subparsers.add_parser("task", help="Manage task lifecycle")
@@ -538,29 +578,103 @@ def build_parser() -> argparse.ArgumentParser:
     board_sub = p_board.add_subparsers(dest="subcommand", required=True)
     board_sub.add_parser("sync", help="Synchronize markdown board from queue.db")
 
-    # telemetry
-    p_telem = subparsers.add_parser("telemetry", help="Export telemetry and sequence diagrams")
-    telem_sub = p_telem.add_subparsers(dest="subcommand", required=True)
-    p_tseq = telem_sub.add_parser("sequence", help="Generate Mermaid sequence diagram")
-    p_tseq.add_argument("--task", default=None, help="Filter sequence by task ID")
-    p_tseq.add_argument("--output", default=None, help="Output file path (prints to stdout if omitted)")
-    p_tmet = telem_sub.add_parser("metrics", help="Generate task duration metrics markdown or JSON")
-    p_tmet.add_argument("--output", default=None, help="Output file path")
-    p_tmet.add_argument("--json", action="store_true", help="Emit structured JSON metrics instead of markdown")
-    p_tband = telem_sub.add_parser("bands", help="Evaluate Western Electric statistical control bands")
-    p_tband.add_argument("--output", default=None, help="Output file path")
-    p_tband.add_argument("--json", action="store_true", help="Emit structured JSON control bands instead of markdown")
-
-    p_wprune = subparsers.add_parser("worktree", help="Manage isolated git worktrees").add_subparsers(dest="subcommand", required=True).add_parser("prune", help="Prune stale metadata and terminal task worktrees")
-    p_wprune.add_argument("--delete-branches", action="store_true", help="Delete task/<ID> branches for terminal tasks")
-    p_wprune.add_argument("--dry-run", action="store_true", help="Preview prunable worktrees and branches without deleting")
-    p_wprune.add_argument("--output", default=None, help="Output file path for JSON prune report")
-
-    from stigmerig.health import add_health_parser
-
-    add_traps_parser(subparsers)
-    add_health_parser(subparsers)
+    _add_extension_parsers(subparsers)
     return parser
+
+
+def _dispatch_stateless_cli(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Optional[int]:
+    """Execute subcommands that run without queue or audit databases."""
+    if args.command == "health":
+        from stigmerig.health import run_health_command, validate_health_cli_args
+
+        validate_health_cli_args(args, parser)
+        return run_health_command(args)
+    if args.command == "secrets" and getattr(args, "subcommand", None) == "scan":
+        from stigmerig.leaks import run_secrets_command
+
+        return run_secrets_command(args)
+    if args.command == "worktree" and getattr(args, "subcommand", None) == "recover":
+        from stigmerig.gitops import run_worktree_recover_command
+
+        return run_worktree_recover_command(args)
+    if args.command == "checkpoint":
+        from stigmerig.gitops import run_checkpoint_command
+
+        return run_checkpoint_command(args)
+    if args.command == "plan" and getattr(args, "subcommand", None) == "phases":
+        from stigmerig.plan import run_plan_command
+
+        return run_plan_command(args)
+    return None
+
+
+def _run_init_cli(args: argparse.Namespace, rig: StigmeRigDB) -> int:
+    """Execute `stigmerig init` including optional L0 AGENTS.md line/token budget checks."""
+    max_lines = getattr(args, "max_lines", None)
+    max_tokens = getattr(args, "max_tokens", None)
+    if (max_lines is not None or max_tokens is not None) and not getattr(args, "check", False):
+        raise ValueError("--max-lines and --max-tokens require --check")
+    if getattr(args, "check", False):
+        ok, msg = rig.check_icm()
+        if not ok:
+            print(f"[ERROR] {msg}", file=sys.stderr)
+            return 1
+        print(msg)
+        if max_lines is not None or max_tokens is not None:
+            from stigmerig.db import measure_agents_l0_budget
+
+            agents_file = rig.rig_dir.parent / "AGENTS.md"
+            target = agents_file if agents_file.exists() else (rig.rig_dir / "AGENTS.stigmerig.md")
+            budget = measure_agents_l0_budget(
+                target,
+                max_lines=max_lines if max_lines is not None else 80,
+                max_tokens=max_tokens if max_tokens is not None else 1200,
+            )
+            if not budget["ok"]:
+                print(
+                    f"[ERROR] L0 budget exceeded in {target.name}: {budget['line_count']}/{budget['max_lines']} lines, "
+                    f"{budget['estimated_tokens_composite']}/{budget['max_tokens']} tokens",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"L0 budget OK ({target.name}): {budget['line_count']} lines, ~{budget['estimated_tokens_composite']} tokens")
+        return 0
+    hint = rig.init_rig(scaffold_icm=not getattr(args, "no_icm", False), sync_icm=getattr(args, "sync_icm", False))
+    print(f"Initialized StigmeRig in {rig.rig_dir}")
+    if hint:
+        print(hint)
+    return 0
+
+
+def _emit_telemetry_output(text: str, label: str, output_path: Optional[str], rig_dir: Path) -> int:
+    """Write or print telemetry output cleanly."""
+    if output_path is not None:
+        payload = text if text.endswith("\n") else text + "\n"
+        _write_output(output_path, payload, rig_dir)
+        print(f"Wrote {label} to {output_path}")
+    else:
+        print(text)
+    return 0
+
+
+def _run_telemetry_cli(args: argparse.Namespace, rig: StigmeRigDB) -> int:
+    """Execute `stigmerig telemetry` subcommands cleanly."""
+    from stigmerig.telemetry import TelemetryExporter
+
+    exporter = TelemetryExporter(rig)
+    as_json = bool(getattr(args, "json", False))
+    if args.subcommand == "sequence":
+        diag = exporter.generate_mermaid_sequence(task_id=args.task)
+        return _emit_telemetry_output(diag, "sequence diagram", args.output, rig.rig_dir)
+    if args.subcommand == "metrics":
+        body = json.dumps(exporter.export_metrics_json(), indent=2) if as_json else exporter.generate_metrics_markdown()
+        label = "metrics JSON" if as_json else "metrics table"
+        return _emit_telemetry_output(body, label, args.output, rig.rig_dir)
+    if args.subcommand == "bands":
+        body = json.dumps(exporter.evaluate_control_bands(), indent=2) if as_json else exporter.generate_bands_markdown()
+        label = "control bands JSON" if as_json else "control bands markdown"
+        return _emit_telemetry_output(body, label, args.output, rig.rig_dir)
+    return 0
 
 
 def _format_cli_error(exc: BaseException, rig_dir: Optional[Path]) -> str:
@@ -583,32 +697,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     rig: Optional[StigmeRigDB] = None
 
     try:
-        if args.command == "health":
-            from stigmerig.health import run_health_command, validate_health_cli_args
-
-            validate_health_cli_args(args, parser)
-            return run_health_command(args)
+        if (early_rc := _dispatch_stateless_cli(args, parser)) is not None:
+            return early_rc
 
         _validate_cli_args(args)
         db_dir = args.path if args.command == "init" and args.path is not None else args.rig_dir
         rig = StigmeRigDB(rig_dir=db_dir)
 
         if args.command == "init":
-            if getattr(args, "check", False):
-                ok, msg = rig.check_icm()
-                if ok:
-                    print(msg)
-                    return 0
-                print(f"[ERROR] {msg}", file=sys.stderr)
-                return 1
-            hint = rig.init_rig(
-                scaffold_icm=not getattr(args, "no_icm", False),
-                sync_icm=getattr(args, "sync_icm", False),
-            )
-            print(f"Initialized StigmeRig in {rig.rig_dir}")
-            if hint:
-                print(hint)
-            return 0
+            return _run_init_cli(args, rig)
 
         if args.command == "traps":
             return run_traps_command(args, rig.rig_dir)
@@ -622,6 +719,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 raise RuntimeError(f"Not inside a git repository: {ws_cwd}")
         if missing_dbs := [n for n, p in (("queue.db", rig.queue_db_path), ("audit.db", rig.audit_db_path)) if not p.is_file()]:
             raise FileNotFoundError(f"Uninitialized StigmeRig directory {rig.rig_dir} (missing {', '.join(missing_dbs)}); run 'stigmerig init'")
+        if args.command == "plan" and getattr(args, "subcommand", None) == "advance":
+            from stigmerig.plan import run_plan_command
+
+            return run_plan_command(args, rig)
         if args.command == "worktree" and args.subcommand == "prune":
             payload = json.dumps(_prune_worktrees(rig, repo_root, args.delete_branches, args.dry_run), indent=2)
             if args.output is not None:
@@ -810,48 +911,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 return 0
 
         if args.command == "telemetry":
-            from stigmerig.telemetry import TelemetryExporter
-            exporter = TelemetryExporter(rig)
-            if args.subcommand == "sequence":
-                diag = exporter.generate_mermaid_sequence(task_id=args.task)
-                if args.output is not None:
-                    _write_output(args.output, diag, rig.rig_dir)
-                    print(f"Wrote sequence diagram to {args.output}")
-                else:
-                    print(diag)
-                return 0
-            if args.subcommand == "metrics":
-                if getattr(args, "json", False):
-                    payload = json.dumps(exporter.export_metrics_json(), indent=2)
-                    if args.output is not None:
-                        _write_output(args.output, payload + "\n", rig.rig_dir)
-                        print(f"Wrote metrics JSON to {args.output}")
-                    else:
-                        print(payload)
-                    return 0
-                tbl = exporter.generate_metrics_markdown()
-                if args.output is not None:
-                    _write_output(args.output, tbl, rig.rig_dir)
-                    print(f"Wrote metrics table to {args.output}")
-                else:
-                    print(tbl)
-                return 0
-            if args.subcommand == "bands":
-                if getattr(args, "json", False):
-                    payload = json.dumps(exporter.evaluate_control_bands(), indent=2)
-                    if args.output is not None:
-                        _write_output(args.output, payload + "\n", rig.rig_dir)
-                        print(f"Wrote control bands JSON to {args.output}")
-                    else:
-                        print(payload)
-                    return 0
-                tbl = exporter.generate_bands_markdown()
-                if args.output is not None:
-                    _write_output(args.output, tbl, rig.rig_dir)
-                    print(f"Wrote control bands markdown to {args.output}")
-                else:
-                    print(tbl)
-                return 0
+            return _run_telemetry_cli(args, rig)
 
         return 0
     except (

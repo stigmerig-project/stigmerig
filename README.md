@@ -20,8 +20,8 @@ Engineering leaders gain tamper-evident verification receipts and measurable gov
 Install StigmeRig from GitHub with `pip` or `uv`:
 
 ```bash
-pip install "git+https://github.com/stigmerig-project/stigmerig.git@v0.1.10"
-uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v0.1.10"
+pip install "git+https://github.com/stigmerig-project/stigmerig.git@v0.1.11"
+uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v0.1.11"
 stigmerig --help
 ```
 
@@ -72,7 +72,7 @@ StigmeRig coordinates cooperative local agents inside a shared repository. It is
 - **Target Scale (`1-5` Engineers)**: Built for small teams and under `50` active tasks on the Python standard library (`dependencies = []`) with zero background daemons.
 - **Excluded Overhead**: Per-task file allowlists (`--allowed-globs`), local HMAC key rotation, lockfile re-hashing, issue-polling mirrors, and embedded vector stores stay external to protect velocity.
 
-## Security and Concurrency Invariants (v0.1.10)
+## Security and Concurrency Invariants (v0.1.11)
 
 StigmeRig enforces operational security and concurrency invariants across all workflows:
 
@@ -237,6 +237,7 @@ results = runner.run_wave(
 - **Worktree Test Diff Audits**: Logs `vacuous_test_warn` on net-new tautological test assertions and `scope_hygiene_warn` upon builder assertion deletions.
 - **Test-Suite Immutability Lock (`lock-tests`)**: Rejects non-`unit_tester` edits to `tests/` or `test_*` paths across `WaveRunner` worktrees and CLI `review`, `approve`, or `done` transitions. Blocked attempts log `test_lock_blocked` to `audit.db`. Seed `unit_tester` first to land failing tests, then run builders with `lock-tests`.
 - **Polyglot Code Health & Topology Ratchets (`stigmerig health`)**: Audits Python, TypeScript/JS, Rust, and Go diffs against unit size, complexity, parameter, and near-clone limits. Runs stdlib cycle and fan-in checks without external packages.
+- **Native Operational Hygiene (`secrets`, `worktree recover`, `checkpoint`, `plan`)**: Scans staged paths for leaks and clears stale git locks. Manages gated checkpoints, phase tasks, and `AGENTS.md` L0 budgets.
 
 ## Deterministic Telemetry and Trap Tracking
 
@@ -335,7 +336,7 @@ Pass `--rig-dir <path>` before any subcommand to target an isolated `.stigmerig`
 
 | Command | Purpose | Key Flags |
 | :--- | :--- | :--- |
-| `stigmerig init` | Initialize SQLite databases, `Task_Board.md`, and check or sync bounded `AGENTS.md` markers. | `--path <dir>`, `--no-icm`, `--check`, `--sync-icm` |
+| `stigmerig init` | Initialize SQLite databases, `Task_Board.md`, and check or sync bounded `AGENTS.md` markers. | `--path <dir>`, `--no-icm`, `--check`, `--sync-icm`, `--max-lines`, `--max-tokens` |
 | `stigmerig task create` | Register a task in `queue.db` and scaffold its Markdown context. | `--id`, `--title`, `--parent`, `--archetype`, `--priority`, `--tags`, `--author` |
 | `stigmerig task list` | Query tasks ordered by priority and creation timestamp. | `--status <todo\|working\|review\|done\|blocked>`, `--parent <id>` |
 | `stigmerig task get` | Inspect full JSON metadata for a single task. | `--id` |
@@ -351,6 +352,10 @@ Pass `--rig-dir <path>` before any subcommand to target an isolated `.stigmerig`
 | `stigmerig telemetry metrics` | Export task durations, Anti-DMV ratios, wave shapes, subtractive `diff_metrics`, and recurring traps. | `--json`, `--output <file>` |
 | `stigmerig traps` | Seed, register, promote, dismiss, verify, scan traps, and check annotation freshness. | `scan`, `freshness`, `verify`, `seed`, `register`, `promote`, `dismiss`, `--registry`, `--baseline`, `--write-baseline`, `--targets-json`, `--stale-days`, `--fail-on-expired`, `--pack`, `--json` |
 | `stigmerig health` | Run Core-4 polyglot unit size/CC/clone ratchets and dependency cycle topology checks. | `diff`, `scan`, `topology`, `--root`, `--base`, `--fail-on-cycles`, `--max-fan-in`, `--include-lazy-imports`, `--json` |
+| `stigmerig secrets` | Scan repository files, staged changes, or commit history for credential leaks. | `scan`, `--root`, `--staged`, `--paths`, `--git-history`, `--json` |
+| `stigmerig worktree` | Manage isolated task worktrees or recover stale git lock files safely. | `prune`, `recover`, `--delete-branches`, `--all-locks`, `--dry-run`, `--force` |
+| `stigmerig checkpoint` | Create pre-wave checkpoint tags or restore checkpoints under safety gates. | `create`, `restore`, `--tag`, `--epic-id`, `--dry-run`, `--confirm-destructive`, `--json` |
+| `stigmerig plan` | Inspect Markdown plan phases and advance unseeded phases into `queue.db`. | `phases`, `advance`, `--plan`, `--epic`, `--phase`, `--dry-run`, `--json` |
 
 Environment variables configure default runtime resolution:
 

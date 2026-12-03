@@ -1,0 +1,360 @@
+"""Zero-dependency secret and credential leak scanner for StigmeRig."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from typing import Any, Optional, Sequence
+
+from stigmerig.traps import DEFAULT_PRUNED_DIRS
+
+
+SCANNABLE_EXTENSIONS: frozenset[str] = frozenset({
+    ".py",
+    ".pyi",
+    ".js",
+    ".jsx",
+    ".ts",
+    ".tsx",
+    ".mjs",
+    ".cjs",
+    ".md",
+    ".json",
+    ".txt",
+    ".ps1",
+    ".sh",
+    ".bash",
+    ".yml",
+    ".yaml",
+    ".toml",
+    ".cfg",
+    ".ini",
+    ".sql",
+    ".rs",
+    ".go",
+})
+
+# Hex escapes prevent self-referential pattern matches when scanning leaks.py.
+DEFAULT_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"__Secure-1PSID\x3d[\w-]{30,}"), "YouTube __Secure-1PSID Cookie"),
+    (re.compile(r"SAPISID\x3d[\w-]{20,}"), "YouTube SAPISID Cookie"),
+    (re.compile(r"\x23 Netscape HTTP Cookie File"), "Netscape Cookie File Header"),
+    (re.compile(r"Authorization:\s*Bearer\s+[A-Za-z0-9_\-\.]{30,}"), "Bearer Token"),
+    (re.compile(r"sk-[a-zA-Z0-9]{20,}"), "OpenAI/Anthropic API Key"),
+    (re.compile(r"AIza[0-9A-Za-z-_]{35}"), "Google API Key"),
+    (re.compile(r"gh[pousr]_[A-Za-z0-9_]{36,}"), "GitHub Personal/App Token"),
+    (re.compile(r"AKIA[0-9A-Z]{16}"), "AWS Access Key ID"),
+    (
+        re.compile(r"(?:SESSION_SECRET|JWT_SECRET|APP_SECRET)\s*\x3d\s*['\"][A-Za-z0-9_\-]{16,}['\"]"),
+        "Hardcoded Session/JWT Secret",
+    ),
+    (re.compile(r"\x2d{5}BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY\x2d{5}"), "PEM Private Key Header"),
+)
+
+_MAX_FILE_BYTES: int = 2 * 1024 * 1024
+
+
+def _rel_posix(filepath: Path, root: Path) -> str:
+    """Return a clean POSIX path relative to root when possible."""
+    try:
+        return filepath.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return filepath.as_posix()
+
+
+def _dir_has_sentinel(dirpath: Path, sentinel_files: set[str]) -> bool:
+    """Return True if any sentinel marker file exists directly inside dirpath."""
+    if not sentinel_files:
+        return False
+    return any((dirpath / marker).exists() for marker in sentinel_files)
+
+
+def _is_scannable_file(filepath: Path, ignore_files: set[str]) -> bool:
+    """Check extension, ignore list, symlink guard, and size limit for scanning."""
+    if filepath.name in ignore_files or filepath.is_symlink() or not filepath.is_file():
+        return False
+    if filepath.suffix.lower() not in SCANNABLE_EXTENSIONS:
+        return False
+    try:
+        return filepath.stat().st_size <= _MAX_FILE_BYTES
+    except OSError:
+        return False
+
+
+def _collect_staged_paths(root: Path) -> list[Path]:
+    """Return existing staged workspace file paths from git index."""
+    res = subprocess.run(
+        ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"],
+        cwd=str(root),
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        stderr_txt = res.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git diff --cached failed in {root}: {stderr_txt}")
+    items: list[Path] = []
+    for raw in res.stdout.decode("utf-8", errors="replace").split("\x00"):
+        if not raw:
+            continue
+        candidate = (root / raw).resolve()
+        if candidate.is_file():
+            items.append(candidate)
+    return items
+
+
+def _walk_scannable_files(
+    root: Path,
+    pruned_dirs: set[str],
+    sentinel_files: set[str],
+    ignore_files: set[str],
+) -> tuple[list[Path], list[dict[str, str]]]:
+    """Walk root tree recursively while pruning ignored or sentinel directories."""
+    files: list[Path] = []
+    warnings: list[dict[str, str]] = []
+    for cur_dir, dirs, filenames in os.walk(root):
+        cur_path = Path(cur_dir)
+        kept_dirs: list[str] = []
+        for d in sorted(dirs):
+            d_path = cur_path / d
+            if d in pruned_dirs or d_path.is_symlink() or _dir_has_sentinel(d_path, sentinel_files):
+                continue
+            kept_dirs.append(d)
+        dirs[:] = kept_dirs
+        for fname in sorted(filenames):
+            fpath = cur_path / fname
+            if fname == ".env":
+                warnings.append({
+                    "type": "env_file",
+                    "path": _rel_posix(fpath, root),
+                    "message": "Plaintext .env file present; ensure it remains gitignored.",
+                })
+                continue
+            if _is_scannable_file(fpath, ignore_files):
+                files.append(fpath)
+    return files, warnings
+
+
+def _filter_explicit_paths(
+    root: Path,
+    raw_paths: Sequence[str | Path],
+    pruned_dirs: set[str],
+    sentinel_files: set[str],
+    ignore_files: set[str],
+) -> tuple[list[Path], list[dict[str, str]]]:
+    """Expand explicit file or directory paths into scannable files."""
+    files: list[Path] = []
+    warnings: list[dict[str, str]] = []
+    seen: set[Path] = set()
+    for raw in raw_paths:
+        p = Path(raw)
+        target = p if p.is_absolute() else (root / p)
+        if not target.exists():
+            continue
+        if target.is_dir():
+            sub_files, sub_warns = _walk_scannable_files(target, pruned_dirs, sentinel_files, ignore_files)
+            for item in sub_files:
+                if item not in seen:
+                    seen.add(item)
+                    files.append(item)
+            warnings.extend(sub_warns)
+        elif target not in seen and not _path_in_pruned_parts(target, root, pruned_dirs):
+            seen.add(target)
+            if target.name == ".env":
+                warnings.append({
+                    "type": "env_file",
+                    "path": _rel_posix(target, root),
+                    "message": "Plaintext .env file present; ensure it remains gitignored.",
+                })
+            elif _is_scannable_file(target, ignore_files):
+                files.append(target)
+    return files, warnings
+
+
+def _path_in_pruned_parts(filepath: Path, root: Path, pruned_dirs: set[str]) -> bool:
+    """Return True if any relative path component sits inside pruned_dirs."""
+    try:
+        parts = filepath.resolve().relative_to(root.resolve()).parts[:-1]
+    except ValueError:
+        parts = filepath.parts[:-1]
+    return bool(set(parts) & pruned_dirs)
+
+
+def scan_file_for_secrets(
+    filepath: Path,
+    patterns: Sequence[tuple[re.Pattern[str], str]] = DEFAULT_SECRET_PATTERNS,
+    root: Optional[Path] = None,
+) -> list[dict[str, Any]]:
+    """Scan a single file line-by-line and return structured secret findings."""
+    try:
+        content = filepath.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return []
+    rel = _rel_posix(filepath, root) if root is not None else filepath.as_posix()
+    findings: list[dict[str, Any]] = []
+    for line_no, line_text in enumerate(content.splitlines(), start=1):
+        for pattern, description in patterns:
+            if pattern.search(line_text):
+                findings.append({"path": rel, "line": line_no, "description": description})
+                break
+    return findings
+
+
+def _parse_git_diff_path(
+    line: str,
+    pruned_dirs: set[str],
+    ignore_files: set[str],
+) -> tuple[Optional[str], bool]:
+    """Parse target relative path and skip flag from a git diff header line."""
+    parts = line.split()
+    if len(parts) < 4:
+        return None, False
+    b_path = parts[3][2:] if parts[3].startswith("b/") else parts[3]
+    p = Path(b_path)
+    skip = (p.name in ignore_files) or bool(set(p.parts) & pruned_dirs)
+    return b_path, skip
+
+
+def scan_git_history_for_secrets(
+    repo_root: Path,
+    commits_count: int,
+    patterns: Sequence[tuple[re.Pattern[str], str]] = DEFAULT_SECRET_PATTERNS,
+    pruned_dirs: Sequence[str] = (),
+    ignore_files: Sequence[str] = (),
+) -> list[dict[str, Any]]:
+    """Scan added lines in the last N git commits for secret pattern matches."""
+    if commits_count <= 0:
+        return []
+    res = subprocess.run(
+        ["git", "log", "-p", f"-n{int(commits_count)}"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="ignore",
+        check=False,
+    )
+    if res.returncode != 0:
+        return []
+    pruned_set = set(DEFAULT_PRUNED_DIRS) | set(pruned_dirs)
+    ignore_set = set(ignore_files)
+    findings: list[dict[str, Any]] = []
+    cur_path: Optional[str] = None
+    skip = False
+    for line in res.stdout.splitlines():
+        if line.startswith("diff --git "):
+            cur_path, skip = _parse_git_diff_path(line, pruned_set, ignore_set)
+            continue
+        if skip or not cur_path or not line.startswith("+") or line.startswith("+++"):
+            continue
+        added = line[1:]
+        for pattern, description in patterns:
+            if pattern.search(added):
+                findings.append({"path": cur_path, "description": description, "source": "git_history"})
+                break
+    return findings
+
+
+def run_secret_scan(root: str | Path, **options: Any) -> dict[str, Any]:
+    """Execute configurable secret scan across paths, staged files, or git history."""
+    root_path = Path(root).resolve()
+    pruned = set(DEFAULT_PRUNED_DIRS) | set(options.get("extra_pruned_dirs", ()))
+    sentinels = set(options.get("sentinel_files", ()))
+    ignores = set(options.get("ignore_files", ()))
+    patterns = tuple(options.get("patterns") or (*DEFAULT_SECRET_PATTERNS, *options.get("extra_patterns", ())))
+    paths = options.get("paths")
+    staged_only = bool(options.get("staged_only", False))
+    git_history = int(options.get("git_history", 0))
+
+    raw_targets: Sequence[str | Path] | None = paths
+    if staged_only:
+        staged = _collect_staged_paths(root_path)
+        raw_targets = staged if paths is None else [p for p in staged if p in {Path(root_path / x).resolve() for x in paths}]
+    if raw_targets is not None:
+        files, warnings = _filter_explicit_paths(root_path, raw_targets, pruned, sentinels, ignores)
+    else:
+        files, warnings = _walk_scannable_files(root_path, pruned, sentinels, ignores)
+
+    findings: list[dict[str, Any]] = []
+    for fpath in files:
+        findings.extend(scan_file_for_secrets(fpath, patterns=patterns, root=root_path))
+    if git_history > 0:
+        findings.extend(
+            scan_git_history_for_secrets(
+                root_path,
+                git_history,
+                patterns=patterns,
+                pruned_dirs=tuple(pruned),
+                ignore_files=tuple(ignores),
+            )
+        )
+    return {"ok": len(findings) == 0, "scanned_files": len(files), "findings": findings, "warnings": warnings}
+
+
+def scan_secrets_in_paths(
+    root: str | Path,
+    paths: Optional[Sequence[str | Path]] = None,
+    staged_only: bool = False,
+    git_history: int = 0,
+    extra_pruned_dirs: Sequence[str] = (),
+    sentinel_files: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Scan workspace or repository paths for secret and credential leaks."""
+    return run_secret_scan(
+        root,
+        paths=paths,
+        staged_only=staged_only,
+        git_history=git_history,
+        extra_pruned_dirs=extra_pruned_dirs,
+        sentinel_files=sentinel_files,
+    )
+
+
+def add_secrets_parser(subparsers: Any) -> argparse.ArgumentParser:
+    """Register `stigmerig secrets scan` CLI parser."""
+    p_sec = subparsers.add_parser("secrets", help="Scan files and staged diffs for credential leaks")
+    sec_sub = p_sec.add_subparsers(dest="subcommand", required=True)
+    p_scan = sec_sub.add_parser("scan", help="Scan directory, staged files, or explicit paths")
+    p_scan.add_argument("--root", default=".", help="Repository or directory root to scan")
+    p_scan.add_argument("--staged", action="store_true", help="Scan only git staged files")
+    p_scan.add_argument("--paths", nargs="+", default=None, help="Explicit file or directory paths")
+    p_scan.add_argument("--git-history", type=int, default=0, help="Scan last N commits in git history")
+    p_scan.add_argument("--json", action="store_true", help="Emit structured JSON output")
+    return p_sec
+
+
+def _print_secrets_text(res: dict[str, Any]) -> None:
+    """Emit concise human-readable secret scan summary."""
+    for warn in res.get("warnings", []):
+        print(f"[WARN] {warn['path']}: {warn['message']}")
+    for item in res.get("findings", []):
+        loc = f":{item['line']}" if "line" in item else ""
+        print(f"[FAIL] {item['description']} found in {item['path']}{loc}")
+    status = "PASS" if res["ok"] else "FAIL"
+    print(f"[{status}] Scanned {res['scanned_files']} file(s), {len(res['findings'])} finding(s).")
+
+
+def run_secrets_command(args: argparse.Namespace) -> int:
+    """Validate flags and run `stigmerig secrets scan`."""
+    if getattr(args, "git_history", 0) < 0:
+        print("[ERROR] --git-history must be >= 0", file=sys.stderr)
+        return 1
+    root_path = Path(args.root).resolve()
+    if not root_path.exists():
+        print(f"[ERROR] Scan root does not exist: {root_path}", file=sys.stderr)
+        return 1
+    res = scan_secrets_in_paths(
+        root=root_path,
+        paths=getattr(args, "paths", None),
+        staged_only=bool(getattr(args, "staged", False)),
+        git_history=int(getattr(args, "git_history", 0)),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=2))
+    else:
+        _print_secrets_text(res)
+    return 0 if res["ok"] else 1

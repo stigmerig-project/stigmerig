@@ -536,6 +536,58 @@ def _escape_md_cell(value: Any) -> str:
     return text.replace("|", r"\|")
 
 
+def estimate_text_tokens(text: str) -> Dict[str, Any]:
+    """Estimate subword/token counts using three stdlib heuristics and their average."""
+    char_count = len(text)
+    word_count = len(re.findall(r"\b\w+\b", text))
+    regex_token_count = len(re.findall(r"\w+|[^\w\s]", text))
+    heur_char = round(char_count / 4.0, 1)
+    heur_word_bpe = round(word_count * 1.33, 1)
+    heur_regex = float(regex_token_count)
+    composite_avg = round((heur_char + heur_word_bpe + heur_regex) / 3.0)
+    return {
+        "char_count": char_count,
+        "word_count": word_count,
+        "heuristics": {
+            "heuristic_a_chars": heur_char,
+            "heuristic_b_bpe_subword": heur_word_bpe,
+            "heuristic_c_regex_tokens": heur_regex,
+        },
+        "estimated_tokens_composite": composite_avg,
+    }
+
+
+def measure_agents_l0_budget(
+    agents_path: str | Path,
+    max_lines: int = 80,
+    max_tokens: int = 1200,
+) -> Dict[str, Any]:
+    """Measure AGENTS.md line count and composite token budget safely."""
+    if max_lines <= 0 or max_tokens <= 0:
+        raise ValueError("max_lines and max_tokens must be positive integers")
+    target = Path(agents_path)
+    if _is_link_or_junction(target):
+        raise ValueError(f"Refusing symlink or junction for L0 budget check: {target}")
+    if not target.is_file():
+        raise FileNotFoundError(f"AGENTS budget target not found: {target}")
+    text = target.read_text(encoding="utf-8", errors="replace")
+    line_count = len(text.splitlines())
+    token_stats = estimate_text_tokens(text)
+    lines_ok = line_count <= max_lines
+    tokens_ok = token_stats["estimated_tokens_composite"] <= max_tokens
+    return {
+        "ok": lines_ok and tokens_ok,
+        "path": str(target.resolve()),
+        "line_count": line_count,
+        "max_lines": max_lines,
+        "lines_ok": lines_ok,
+        "estimated_tokens_composite": token_stats["estimated_tokens_composite"],
+        "max_tokens": max_tokens,
+        "tokens_ok": tokens_ok,
+        "token_stats": token_stats,
+    }
+
+
 def resolve_rig_dir(override: Optional[Path | str] = None) -> Path:
     """Resolve the StigmeRig state directory.
 
