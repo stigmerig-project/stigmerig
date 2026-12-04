@@ -9,12 +9,15 @@ Instead of passing fragile prompt chains, agents share task state in SQLite and 
 
 ![StigmeRig: Multi-Agent Coordination and Orchestration Engine](assets/stigmerig-social-preview.png)
 
+## Why It Exists
+
+Unconstrained AI coding teams create three operational risks: self-approved changes, missing audit trails, and review bottlenecks.
+StigmeRig enforces deterministic governance locally on SQLite and git worktrees without cloud brokers or background daemons.
+Engineering leaders gain tamper-evident verification receipts and measurable governance ratios before adopting multi-agent workflows.
+
 ## In Plain English: How StigmeRig Works
 
-Running several AI coding agents at once creates three common problems.
-Agents overwrite each other's files, approve their own work, and bloat chat prompts with long instruction manuals.
-
-StigmeRig solves this locally on the Python 3.10+ standard library with zero cloud servers or background daemons:
+StigmeRig runs locally on the Python 3.10+ standard library so multiple AI coding agents can share one repository without overwriting files or bloating chat prompts:
 
 1. **Initialize once (`stigmerig init`)**: Creates `.stigmerig/`, `AGENTS.md`, and `CONTEXT.md` in your repository.
 2. **Install AI skills (`stigmerig install --pack all --apply`)**: Installs `/stigmerig`, `/stigmerig-plan-review`, `/stigmerig-sprint-batch`, and `/stigmerig-retro` for Claude Code and Antigravity.
