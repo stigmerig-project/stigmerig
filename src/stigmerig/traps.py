@@ -475,9 +475,15 @@ def resolve_traps_registry_path(registry_path: Optional[Path | str] = None) -> P
 def discover_repo_trap_registries(repo_root: Optional[Path], rig_dir: Path) -> List[Path]:
     """Discover tracked team policy registries plus local rig traps.json in merge order."""
     candidates: List[Path] = []
-    if repo_root is not None:
-        candidates.append(repo_root / "stigmerig.traps.json")
-        candidates.append(repo_root / ".github" / "traps.json")
+    trust_repo_traps = os.environ.get("STIGMERIG_TRUST_REPO_TRAPS", "1") != "0"
+    repo_resolved = repo_root.resolve() if repo_root is not None else None
+    if repo_root is not None and trust_repo_traps:
+        for repo_cand in (repo_root / "stigmerig.traps.json", repo_root / ".github" / "traps.json"):
+            try:
+                if repo_resolved is not None and repo_cand.resolve().is_relative_to(repo_resolved):
+                    candidates.append(repo_cand)
+            except OSError:
+                continue
     candidates.append(rig_dir / "traps.json")
 
     found: List[Path] = []
@@ -553,29 +559,48 @@ def trap_file_lock(
             pass
 
 
+def _scan_glob_bracket(pat: str, i: int) -> Tuple[str, int]:
+    """Translate one glob character-class expression `[...]` starting at index `i`."""
+    n = len(pat)
+    j = i + 1
+    if j < n and pat[j] in ("!", "^"):
+        j += 1
+    if j < n and pat[j] == "]":
+        j += 1
+    while j < n and pat[j] != "]":
+        j += 1
+    if j >= n:
+        return re.escape("["), i + 1
+    inner = pat[i + 1 : j]
+    if inner.startswith("!"):
+        inner = "^" + inner[1:]
+    return f"[{inner.replace(chr(92), chr(92) * 2)}]", j + 1
+
+
 @lru_cache(maxsize=512)
 def compile_glob_regex(glob_pat: str) -> re.Pattern[str]:
-    """Compile a POSIX glob pattern into a segment-aware regular expression."""
+    """Compile a POSIX glob pattern into a non-ambiguous segment-aware regular expression."""
     pat = glob_pat.strip().replace("\\", "/")
     while pat.startswith("./"):
         pat = pat[2:]
-
     if pat == "**":
         return re.compile(r"\A.*\Z")
 
     parts: List[str] = [r"\A"]
-    i = 0
-    n = len(pat)
+    i, n = 0, len(pat)
     while i < n:
         if pat.startswith("**/", i):
-            parts.append(r"(?:.+/)?")
-            i += 3
+            while pat.startswith("**/", i):
+                i += 3
+            parts.append(r"(?:[^/]+/)*")
         elif pat.startswith("/**", i) and i + 3 == n:
             parts.append(r"(?:/.*)?")
             i += 3
         elif pat.startswith("/**", i) and i + 3 < n and pat[i + 3] == "/":
-            parts.append(r"/(?:.+/)?")
             i += 4
+            while pat.startswith("**/", i):
+                i += 3
+            parts.append(r"/(?:[^/]+/)*")
         elif pat.startswith("**", i):
             parts.append(r".*")
             i += 2
@@ -586,23 +611,8 @@ def compile_glob_regex(glob_pat: str) -> re.Pattern[str]:
             parts.append(r"[^/]")
             i += 1
         elif pat[i] == "[":
-            j = i + 1
-            if j < n and pat[j] in ("!", "^"):
-                j += 1
-            if j < n and pat[j] == "]":
-                j += 1
-            while j < n and pat[j] != "]":
-                j += 1
-            if j < n:
-                inner = pat[i + 1 : j]
-                if inner.startswith("!"):
-                    inner = "^" + inner[1:]
-                inner_escaped = inner.replace("\\", "\\\\")
-                parts.append(f"[{inner_escaped}]")
-                i = j + 1
-            else:
-                parts.append(re.escape("["))
-                i += 1
+            token, i = _scan_glob_bracket(pat, i)
+            parts.append(token)
         else:
             parts.append(re.escape(pat[i]))
             i += 1
@@ -1512,13 +1522,72 @@ def is_prescriptive_remediation(text: str) -> bool:
     return True
 
 
+def _is_quoted_literal_seq(items: Any, parser_mod: Any) -> bool:
+    """Return True when items form a symmetric literal-delimited lexer token such as `"..."`."""
+    return (
+        len(items) >= 3
+        and items[0][0] == parser_mod.LITERAL
+        and items[-1][0] == parser_mod.LITERAL
+        and items[0][1] == items[-1][1]
+    )
+
+
+def _ast_has_nested_repeat(items: Any, inside_repeat: bool, depth: int, parser_mod: Any) -> bool:
+    """Walk parsed regex AST nodes and detect nested unbounded quantifiers or excess depth."""
+    if depth > 16:
+        return True
+    effective_inside = inside_repeat and not _is_quoted_literal_seq(items, parser_mod)
+    for op, av in items:
+        if op in (parser_mod.MAX_REPEAT, parser_mod.MIN_REPEAT):
+            is_multi = av[1] == parser_mod.MAXREPEAT or av[1] > 1
+            if (effective_inside and is_multi) or _ast_has_nested_repeat(
+                av[2], effective_inside or is_multi, depth + 1, parser_mod
+            ):
+                return True
+        elif op == parser_mod.SUBPATTERN and _ast_has_nested_repeat(
+            av[3], effective_inside, depth + 1, parser_mod
+        ):
+            return True
+        elif op == parser_mod.BRANCH and any(
+            _ast_has_nested_repeat(b, effective_inside, depth + 1, parser_mod) for b in av[1]
+        ):
+            return True
+    return False
+
+
+def _has_nested_quantifier_redos(pattern: str) -> bool:
+    """Return True if regex pattern exceeds length bounds or contains nested quantifier hazards."""
+    if len(pattern) > MAX_PATTERN_LENGTH:
+        return True
+    try:
+        import re._parser as _re_parser  # type: ignore[import-not-found]
+    except ImportError:  # pragma: no cover
+        import sre_parse as _re_parser  # type: ignore[no-redef]
+    try:
+        parsed = _re_parser.parse(pattern)
+    except Exception:
+        return False
+    return _ast_has_nested_repeat(parsed, False, 0, _re_parser)
+
+
+def _safe_compile_trap_regex(pattern: str, match_mode: str) -> Optional[re.Pattern[str]]:
+    """Compile a trap regex only when ReDoS complexity bounds hold."""
+    if not pattern or _has_nested_quantifier_redos(pattern):
+        return None
+    flags = re.MULTILINE if match_mode == "multiline" else 0
+    try:
+        return re.compile(pattern, flags)
+    except re.error:
+        return None
+
+
 def validate_trap_payload(
     pattern: str,
     pos_fixture: str,
     neg_fixture: str,
     match_mode: str = "line",
 ) -> Tuple[bool, str]:
-    """Validate trigger regex length, compilation, and positive/negative fixtures."""
+    """Validate trigger regex length, complexity, compilation, and positive/negative fixtures."""
     if match_mode not in ("line", "multiline"):
         return False, f"Invalid match_mode: '{match_mode}'. Must be 'line' or 'multiline'."
 
@@ -1530,6 +1599,9 @@ def validate_trap_payload(
             False,
             f"Trigger pattern length ({len(pattern)}) exceeds maximum of {MAX_PATTERN_LENGTH} characters.",
         )
+
+    if _has_nested_quantifier_redos(pattern):
+        return False, "Trigger pattern rejected: nested quantifier ReDoS complexity hazard."
 
     try:
         flags = re.MULTILINE if match_mode == "multiline" else 0
@@ -1657,7 +1729,10 @@ def load_promoted_traps(
         return []
 
     raw_traps = [t for t in data["traps"] if isinstance(t, dict)]
-    selected = raw_traps if include_candidates else [t for t in raw_traps if t.get("status") == "promoted"]
+    selected = [
+        t for t in (raw_traps if include_candidates else [t for t in raw_traps if t.get("status") == "promoted"])
+        if not _has_nested_quantifier_redos(str(t.get("trigger_pattern") or ""))
+    ]
 
     return [normalize_trap_record(t) for t in selected]
 
@@ -2017,14 +2092,9 @@ def audit_content_for_traps(
             continue
 
         pattern = str(trap.get("trigger_pattern") or "")
-        if not pattern:
-            continue
-
         match_mode = str(trap.get("match_mode") or "line")
-        try:
-            flags = re.MULTILINE if match_mode == "multiline" else 0
-            compiled = re.compile(pattern, flags)
-        except re.error:
+        compiled = _safe_compile_trap_regex(pattern, match_mode)
+        if compiled is None:
             continue
 
         is_rust_target = (

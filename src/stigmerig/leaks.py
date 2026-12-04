@@ -74,9 +74,37 @@ def _dir_has_sentinel(dirpath: Path, sentinel_files: set[str]) -> bool:
     return any((dirpath / marker).exists() for marker in sentinel_files)
 
 
+def _is_link_or_junction(path: Path) -> bool:
+    """Return True if path is a POSIX/Windows symlink or NTFS reparse junction."""
+    try:
+        return path.is_symlink() or (hasattr(path, "is_junction") and bool(path.is_junction()))
+    except OSError:
+        return True
+
+
+def _has_ancestor_sentinel(target: Path, root: Path, sentinel_files: set[str]) -> bool:
+    """Check whether `target` or any ancestor directory up to `root` holds a sentinel file."""
+    if not sentinel_files:
+        return False
+    cur = target if target.is_dir() else target.parent
+    root_res = root.resolve()
+    while True:
+        if _dir_has_sentinel(cur, sentinel_files):
+            return True
+        try:
+            if cur == root or cur.resolve() == root_res:
+                return False
+        except OSError:
+            return False
+        parent = cur.parent
+        if parent == cur:
+            return False
+        cur = parent
+
+
 def _is_scannable_file(filepath: Path, ignore_files: set[str]) -> bool:
-    """Check extension, ignore list, symlink guard, and size limit for scanning."""
-    if filepath.name in ignore_files or filepath.is_symlink() or not filepath.is_file():
+    """Check extension, ignore list, symlink/junction guard, and size limit for scanning."""
+    if filepath.name in ignore_files or _is_link_or_junction(filepath) or not filepath.is_file():
         return False
     if filepath.suffix.lower() not in SCANNABLE_EXTENSIONS:
         return False
@@ -87,7 +115,7 @@ def _is_scannable_file(filepath: Path, ignore_files: set[str]) -> bool:
 
 
 def _collect_staged_paths(root: Path) -> list[Path]:
-    """Return existing staged workspace file paths from git index."""
+    """Return existing staged workspace file paths within `root`, skipping symlink/junction escapes."""
     res = subprocess.run(
         ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"],
         cwd=str(root),
@@ -97,13 +125,21 @@ def _collect_staged_paths(root: Path) -> list[Path]:
     if res.returncode != 0:
         stderr_txt = res.stderr.decode("utf-8", errors="replace").strip()
         raise RuntimeError(f"git diff --cached failed in {root}: {stderr_txt}")
+    root_res = root.resolve()
     items: list[Path] = []
     for raw in res.stdout.decode("utf-8", errors="replace").split("\x00"):
         if not raw:
             continue
-        candidate = (root / raw).resolve()
-        if candidate.is_file():
-            items.append(candidate)
+        raw_path = root / raw
+        if _is_link_or_junction(raw_path):
+            continue
+        try:
+            resolved = raw_path.resolve()
+        except OSError:
+            continue
+        if not resolved.is_relative_to(root_res) or not resolved.is_file():
+            continue
+        items.append(resolved)
     return items
 
 
@@ -113,7 +149,9 @@ def _walk_scannable_files(
     sentinel_files: set[str],
     ignore_files: set[str],
 ) -> tuple[list[Path], list[dict[str, str]]]:
-    """Walk root tree recursively while pruning ignored or sentinel directories."""
+    """Walk root tree recursively while pruning ignored, link/junction, or sentinel directories."""
+    if _is_link_or_junction(root) or _dir_has_sentinel(root, sentinel_files):
+        return [], []
     files: list[Path] = []
     warnings: list[dict[str, str]] = []
     for cur_dir, dirs, filenames in os.walk(root):
@@ -121,7 +159,7 @@ def _walk_scannable_files(
         kept_dirs: list[str] = []
         for d in sorted(dirs):
             d_path = cur_path / d
-            if d in pruned_dirs or d_path.is_symlink() or _dir_has_sentinel(d_path, sentinel_files):
+            if d in pruned_dirs or _is_link_or_junction(d_path) or _dir_has_sentinel(d_path, sentinel_files):
                 continue
             kept_dirs.append(d)
         dirs[:] = kept_dirs
@@ -146,14 +184,14 @@ def _filter_explicit_paths(
     sentinel_files: set[str],
     ignore_files: set[str],
 ) -> tuple[list[Path], list[dict[str, str]]]:
-    """Expand explicit file or directory paths into scannable files."""
+    """Expand explicit file or directory paths into scannable files respecting sentinel ancestors."""
     files: list[Path] = []
     warnings: list[dict[str, str]] = []
     seen: set[Path] = set()
     for raw in raw_paths:
         p = Path(raw)
         target = p if p.is_absolute() else (root / p)
-        if not target.exists():
+        if not target.exists() or _is_link_or_junction(target) or _has_ancestor_sentinel(target, root, sentinel_files):
             continue
         if target.is_dir():
             sub_files, sub_warns = _walk_scannable_files(target, pruned_dirs, sentinel_files, ignore_files)
