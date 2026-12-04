@@ -44,6 +44,14 @@ stigmerig = "stigmerig.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+stigmerig = ["skills/**/*.md", "skills/**/*.yaml"]
+
+# For parallel runs, cap workers to avoid barrier starvation: pytest -n 2
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
+timeout = 120
+markers = [
+    "serial: concurrency stress tests sensitive to high xdist worker contention (run with -n 2 or -n 0)",
+]

@@ -241,7 +241,7 @@ _AGENTS_MANAGED_BODY = """## Autonomous Operation Invariants
 
 ## Workflow
 
-1. Query available tasks via `stigmerig task list --status todo`.
+1. Run `stigmerig guide --tier L1` (or load the `stigmerig` skill) for CLI & `rig.json` discovery, then list tasks via `stigmerig task list --status todo`.
 2. Claim a task with lease TTL via `stigmerig task claim --id <id> --agent <agent>`.
 3. Scan traps via `stigmerig traps scan` and complete verification via `stigmerig task done --id <id> --agent <agent> --verifier <verifier> --evidence <path>` (pass `--model <model>` or `STIGMERIG_MODEL` for lineage)."""
 
@@ -604,6 +604,307 @@ def resolve_rig_dir(override: Optional[Path | str] = None) -> Path:
     return (Path.cwd() / ".stigmerig").resolve()
 
 
+_PLAN_REVIEW_INDEPENDENCE_MODES: frozenset[str] = frozenset({"zero_episode", "cross_model", "advisory"})
+
+
+def _validate_printable_str(raw_val: Any, field: str) -> str:
+    """Validate a non-empty printable string field in rig.json."""
+    if not isinstance(raw_val, str) or not raw_val.strip() or not raw_val.isprintable():
+        raise ValueError(f"Invalid {field} in rig.json: must be a non-empty printable string")
+    return raw_val.strip()
+
+
+def _validate_str_list(raw_val: Any, field: str, *, posix_norm: bool = False) -> Tuple[str, ...]:
+    """Validate a list of non-empty printable strings from rig.json."""
+    if not isinstance(raw_val, list):
+        raise ValueError(f"Invalid {field} in rig.json: must be a list of non-empty printable strings")
+    items: List[str] = []
+    for item in raw_val:
+        text = _validate_printable_str(item, field)
+        items.append(text.replace("\\", "/") if posix_norm else text)
+    return tuple(items)
+
+
+def _validate_non_neg_int(val: Any, field: str, minimum: int) -> int:
+    """Validate an integer field >= minimum, rejecting booleans."""
+    if isinstance(val, bool) or not isinstance(val, int) or val < minimum:
+        raise ValueError(f"Invalid {field} in rig.json: {val!r}")
+    return val
+
+
+def _parse_rig_governance_scalars(raw: Dict[str, Any], defaults: Dict[str, Any]) -> None:
+    """Validate optional boolean and integer governance limits in rig.json."""
+    if raw.get("max_pending_review") is not None:
+        defaults["max_pending_review"] = _validate_non_neg_int(
+            raw["max_pending_review"], "max_pending_review", 0
+        )
+    for bool_key in ("enforce_test_lock", "enforce_code_health"):
+        raw_flag = raw.get(bool_key)
+        if raw_flag is not None:
+            if not isinstance(raw_flag, bool):
+                raise ValueError(f"Invalid {bool_key} in rig.json: {raw_flag!r}")
+            defaults[bool_key] = raw_flag
+    if raw.get("max_diff_lines") is not None:
+        defaults["max_diff_lines"] = _validate_non_neg_int(
+            raw["max_diff_lines"], "max_diff_lines", 1
+        )
+
+
+def _parse_rig_friction_fields(raw: Dict[str, Any], defaults: Dict[str, Any]) -> None:
+    """Validate optional high-friction tags, globs, and frontier tokens from rig.json."""
+    raw_tags = raw.get("high_friction_tags")
+    if raw_tags is not None:
+        if not isinstance(raw_tags, list) or any(not isinstance(t, str) or not t.strip() for t in raw_tags):
+            raise ValueError("Invalid high_friction_tags in rig.json: must be a list of non-empty strings")
+        defaults["high_friction_tags"] = frozenset(t.strip().lower() for t in raw_tags)
+
+    raw_globs = raw.get("high_friction_globs")
+    if raw_globs is not None:
+        if not isinstance(raw_globs, list) or any(not isinstance(g, str) or not g.strip() for g in raw_globs):
+            raise ValueError("Invalid high_friction_globs in rig.json: must be a list of non-empty strings")
+        defaults["high_friction_globs"] = tuple(g.strip().replace("\\", "/") for g in raw_globs)
+
+    raw_tokens = raw.get("frontier_model_tokens")
+    if raw_tokens is not None:
+        defaults["frontier_model_tokens"] = tuple(
+            t.lower() for t in _validate_str_list(raw_tokens, "frontier_model_tokens")
+        )
+
+
+def _parse_rig_model_mappings(raw: Dict[str, Any], defaults: Dict[str, Any]) -> None:
+    """Validate optional archetype_models and platform_targets maps from rig.json."""
+    raw_models = raw.get("archetype_models")
+    if raw_models is not None:
+        if not isinstance(raw_models, dict):
+            raise ValueError("Invalid archetype_models in rig.json: must be an object")
+        norm_models: Dict[str, str] = {}
+        for k, v in raw_models.items():
+            norm_models[_validate_printable_str(k, "archetype_models key").lower()] = _validate_model_string(
+                v, "archetype_models value"
+            )
+        defaults["archetype_models"] = norm_models
+
+    raw_targets = raw.get("platform_targets")
+    if raw_targets is not None:
+        if not isinstance(raw_targets, dict):
+            raise ValueError("Invalid platform_targets in rig.json: must be an object")
+        norm_targets: Dict[str, str] = {}
+        for k, v in raw_targets.items():
+            norm_targets[_validate_printable_str(k, "platform_targets key").lower()] = _validate_printable_str(
+                v, "platform_targets value"
+            )
+        defaults["platform_targets"] = norm_targets
+
+
+def _parse_freshness_rig_config(raw_freshness: Any, base_freshness: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate optional freshness threshold and protected glob config from rig.json."""
+    if not isinstance(raw_freshness, dict):
+        raise ValueError("Invalid freshness in rig.json: must be an object")
+    freshness_cfg = dict(base_freshness)
+    stale_days = raw_freshness.get("stale_threshold_days")
+    if stale_days is not None:
+        freshness_cfg["stale_threshold_days"] = _validate_non_neg_int(
+            stale_days, "freshness.stale_threshold_days", 1
+        )
+    protected_globs = raw_freshness.get("protected_globs")
+    if protected_globs is not None:
+        freshness_cfg["protected_globs"] = _validate_str_list(
+            protected_globs, "freshness.protected_globs", posix_norm=True
+        )
+    return freshness_cfg
+
+
+def _validate_band_bounds(metric: str, window: Any, min_samples: Any) -> None:
+    """Validate window and min_samples bounds for a control_bands metric."""
+    if isinstance(window, bool) or not isinstance(window, int) or window < 5:
+        raise ValueError(f"Invalid control_bands[{metric!r}].window in rig.json: {window!r}")
+    if isinstance(min_samples, bool) or not isinstance(min_samples, int) or min_samples < 5 or min_samples > window:
+        raise ValueError(f"Invalid control_bands[{metric!r}].min_samples in rig.json: {min_samples!r}")
+
+
+def _validate_single_control_band(metric: str, m_cfg: Any, cb_defaults: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate a single metric entry inside rig.json control_bands."""
+    if not isinstance(m_cfg, dict):
+        raise ValueError(f"Invalid control_bands[{metric!r}] in rig.json: must be an object")
+    unknown_keys = set(m_cfg.keys()) - frozenset(cb_defaults)
+    if unknown_keys:
+        raise ValueError(f"Invalid control_bands[{metric!r}] keys in rig.json: {sorted(unknown_keys)!r}")
+    merged = {**cb_defaults, **m_cfg}
+    _validate_band_bounds(metric, merged["window"], merged["min_samples"])
+    direction = merged["direction"]
+    if not isinstance(direction, str) or direction not in {"upper", "both"}:
+        raise ValueError(f"Invalid control_bands[{metric!r}].direction in rig.json: {direction!r}")
+    rules = merged["rules"]
+    if not isinstance(rules, str) or rules not in {"western_electric", "sigma"}:
+        raise ValueError(f"Invalid control_bands[{metric!r}].rules in rig.json: {rules!r}")
+    return merged
+
+
+def _parse_control_bands_rig_config(raw_cb: Any) -> Dict[str, Dict[str, Any]]:
+    """Validate optional SPC control_bands overrides from rig.json."""
+    if not isinstance(raw_cb, dict):
+        raise ValueError("Invalid control_bands in rig.json: must be an object")
+    cb_defaults: Dict[str, Any] = {
+        "window": 20,
+        "min_samples": 8,
+        "direction": "upper",
+        "rules": "western_electric",
+    }
+    norm_cb: Dict[str, Dict[str, Any]] = {}
+    for metric, m_cfg in raw_cb.items():
+        if metric not in BAND_METRICS:
+            raise ValueError(f"Invalid control_bands metric in rig.json: {metric!r}")
+        norm_cb[metric] = _validate_single_control_band(metric, m_cfg, cb_defaults)
+    return norm_cb
+
+
+def _merge_legacy_rig_config(raw: Dict[str, Any], defaults: Dict[str, Any]) -> Dict[str, Any]:
+    """Parse and merge core governance, friction, model, freshness, and SPC fields from rig.json."""
+    _parse_rig_governance_scalars(raw, defaults)
+    _parse_rig_friction_fields(raw, defaults)
+    _parse_rig_model_mappings(raw, defaults)
+    if raw.get("freshness") is not None:
+        defaults["freshness"] = _parse_freshness_rig_config(raw["freshness"], defaults["freshness"])
+    if raw.get("control_bands") is not None:
+        defaults["control_bands"] = _parse_control_bands_rig_config(raw["control_bands"])
+    return defaults
+
+
+def _parse_plan_review_rig_config(raw_pr: Any, base_pr: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate optional plan_review configuration from rig.json."""
+    if not isinstance(raw_pr, dict):
+        raise ValueError("Invalid plan_review in rig.json: must be an object")
+    pr_cfg = dict(base_pr)
+    mode = raw_pr.get("independence_mode")
+    if mode is not None:
+        if not isinstance(mode, str) or mode not in _PLAN_REVIEW_INDEPENDENCE_MODES:
+            raise ValueError(f"Invalid plan_review.independence_mode in rig.json: {mode!r}")
+        pr_cfg["independence_mode"] = mode
+    return pr_cfg
+
+
+def _parse_scan_rig_config(raw_scan: Any, base_scan: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate optional scan exclusion and target lists from rig.json."""
+    if not isinstance(raw_scan, dict):
+        raise ValueError("Invalid scan in rig.json: must be an object")
+    scan_cfg = dict(base_scan)
+    scan_fields = (
+        ("exclude_dirs", False),
+        ("exclude_rel_prefixes", True),
+        ("sentinel_files", False),
+        ("ignore_files", False),
+        ("default_targets", True),
+    )
+    for key, posix_norm in scan_fields:
+        if key in raw_scan and raw_scan[key] is not None:
+            scan_cfg[key] = _validate_str_list(raw_scan[key], f"scan.{key}", posix_norm=posix_norm)
+    return scan_cfg
+
+
+def _parse_secrets_rig_config(raw_secrets: Any) -> Tuple[Tuple[re.Pattern[str], str], ...]:
+    """Validate and compile secrets.extra_patterns entries from rig.json."""
+    if not isinstance(raw_secrets, dict):
+        raise ValueError("Invalid secrets in rig.json: must be an object")
+    raw_patterns = raw_secrets.get("extra_patterns")
+    if raw_patterns is None:
+        return ()
+    if not isinstance(raw_patterns, list):
+        raise ValueError("Invalid secrets.extra_patterns in rig.json: must be a list")
+    compiled: List[Tuple[re.Pattern[str], str]] = []
+    for idx, entry in enumerate(raw_patterns):
+        if not isinstance(entry, dict):
+            raise ValueError(f"Invalid secrets.extra_patterns[{idx}] in rig.json: must be an object")
+        pat = entry.get("pattern")
+        desc = entry.get("description")
+        if not isinstance(pat, str) or not pat.strip():
+            raise ValueError(f"Invalid secrets.extra_patterns[{idx}].pattern in rig.json")
+        if not isinstance(desc, str) or not desc.strip():
+            raise ValueError(f"Invalid secrets.extra_patterns[{idx}].description in rig.json")
+        try:
+            compiled.append((re.compile(pat), desc.strip()))
+        except re.error as exc:
+            raise ValueError(f"Invalid regex in secrets.extra_patterns[{idx}].pattern: {exc}") from exc
+    return tuple(compiled)
+
+
+def _parse_workflow_and_scan_rig_config(raw: Dict[str, Any], defaults: Dict[str, Any]) -> None:
+    """Parse optional workflow, plan-review, trap, scan, and secret patterns from rig.json."""
+    for key in ("plans_dir", "retros_dir"):
+        if raw.get(key) is not None:
+            defaults[key] = _validate_printable_str(raw[key], key)
+
+    if raw.get("plan_review") is not None:
+        defaults["plan_review"] = _parse_plan_review_rig_config(raw["plan_review"], defaults["plan_review"])
+
+    raw_traps = raw.get("traps")
+    if raw_traps is not None:
+        if not isinstance(raw_traps, dict):
+            raise ValueError("Invalid traps in rig.json: must be an object")
+        traps_cfg = dict(defaults["traps"])
+        if raw_traps.get("registry_path") is not None:
+            traps_cfg["registry_path"] = _validate_printable_str(raw_traps["registry_path"], "traps.registry_path")
+        defaults["traps"] = traps_cfg
+
+    if raw.get("scan") is not None:
+        defaults["scan"] = _parse_scan_rig_config(raw["scan"], defaults["scan"])
+
+    if raw.get("secrets") is not None:
+        defaults["secrets"] = {"extra_patterns": _parse_secrets_rig_config(raw["secrets"])}
+
+
+def _default_rig_config() -> Dict[str, Any]:
+    """Return default StigmeRig rig.json configuration values."""
+    return {
+        "max_pending_review": None,
+        "high_friction_tags": frozenset(),
+        "high_friction_globs": (),
+        "archetype_models": {},
+        "frontier_model_tokens": DEFAULT_FRONTIER_MODEL_TOKENS,
+        "platform_targets": {},
+        "freshness": {
+            "stale_threshold_days": 180,
+            "protected_globs": ("**/migrations/**", "**/contracts/**"),
+        },
+        "enforce_test_lock": False,
+        "enforce_code_health": False,
+        "max_diff_lines": 400,
+        "control_bands": {},
+        "plans_dir": "docs/plans",
+        "retros_dir": ".stigmerig/retros",
+        "plan_review": {"independence_mode": "zero_episode"},
+        "traps": {"registry_path": None},
+        "scan": {
+            "exclude_dirs": (),
+            "exclude_rel_prefixes": (),
+            "sentinel_files": (),
+            "ignore_files": (),
+            "default_targets": (),
+        },
+        "secrets": {"extra_patterns": ()},
+    }
+
+
+def load_rig_config(rig_dir: Optional[Path | str] = None) -> Dict[str, Any]:
+    """Load and validate rig.json from rig_dir without creating any directory or database."""
+    resolved_dir = resolve_rig_dir(rig_dir)
+    defaults = _default_rig_config()
+    rig_json = resolved_dir / "rig.json"
+    if not rig_json.is_file():
+        return defaults
+
+    try:
+        raw = json.loads(rig_json.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid rig.json at {rig_json}: {exc}") from exc
+
+    if not isinstance(raw, dict):
+        raise ValueError(f"Invalid rig.json at {rig_json}: root must be a JSON object")
+
+    _merge_legacy_rig_config(raw, defaults)
+    _parse_workflow_and_scan_rig_config(raw, defaults)
+    return defaults
+
+
 class StigmeRigDB:
     """Manages SQLite WAL queue, WORM audit chain, and markdown task files."""
 
@@ -636,159 +937,7 @@ class StigmeRigDB:
 
     def _load_rig_config(self) -> Dict[str, Any]:
         """Parse optional review backpressure and intentional friction settings from rig.json."""
-        defaults: Dict[str, Any] = {
-            "max_pending_review": None,
-            "high_friction_tags": frozenset(),
-            "high_friction_globs": (),
-            "archetype_models": {},
-            "frontier_model_tokens": DEFAULT_FRONTIER_MODEL_TOKENS,
-            "platform_targets": {},
-            "freshness": {
-                "stale_threshold_days": 180,
-                "protected_globs": ("**/migrations/**", "**/contracts/**"),
-            },
-            "enforce_test_lock": False,
-            "enforce_code_health": False,
-            "max_diff_lines": 400,
-            "control_bands": {},
-        }
-        rig_json = self.rig_dir / "rig.json"
-        if not rig_json.is_file():
-            return defaults
-
-        try:
-            raw = json.loads(rig_json.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise ValueError(f"Invalid rig.json at {rig_json}: {exc}") from exc
-
-        if not isinstance(raw, dict):
-            raise ValueError(f"Invalid rig.json at {rig_json}: root must be a JSON object")
-
-        max_pending = raw.get("max_pending_review")
-        if max_pending is not None:
-            if isinstance(max_pending, bool) or not isinstance(max_pending, int) or max_pending < 0:
-                raise ValueError(f"Invalid max_pending_review in rig.json: {max_pending!r}")
-            defaults["max_pending_review"] = max_pending
-
-        raw_tags = raw.get("high_friction_tags")
-        if raw_tags is not None:
-            if not isinstance(raw_tags, list) or any(not isinstance(t, str) or not t.strip() for t in raw_tags):
-                raise ValueError("Invalid high_friction_tags in rig.json: must be a list of non-empty strings")
-            defaults["high_friction_tags"] = frozenset(t.strip().lower() for t in raw_tags)
-
-        raw_globs = raw.get("high_friction_globs")
-        if raw_globs is not None:
-            if not isinstance(raw_globs, list) or any(not isinstance(g, str) or not g.strip() for g in raw_globs):
-                raise ValueError("Invalid high_friction_globs in rig.json: must be a list of non-empty strings")
-            defaults["high_friction_globs"] = tuple(g.strip().replace("\\", "/") for g in raw_globs)
-
-        raw_models = raw.get("archetype_models")
-        if raw_models is not None:
-            if not isinstance(raw_models, dict):
-                raise ValueError("Invalid archetype_models in rig.json: must be an object")
-            norm_models: Dict[str, str] = {}
-            for k, v in raw_models.items():
-                if not isinstance(k, str) or not k.strip() or not k.isprintable():
-                    raise ValueError("Invalid archetype_models key in rig.json")
-                norm_models[k.strip().lower()] = _validate_model_string(v, "archetype_models value")
-            defaults["archetype_models"] = norm_models
-
-        raw_tokens = raw.get("frontier_model_tokens")
-        if raw_tokens is not None:
-            if not isinstance(raw_tokens, list) or any(
-                not isinstance(t, str) or not t.strip() or not t.isprintable() for t in raw_tokens
-            ):
-                raise ValueError("Invalid frontier_model_tokens in rig.json: must be a list of non-empty strings")
-            defaults["frontier_model_tokens"] = tuple(t.strip().lower() for t in raw_tokens)
-
-        raw_targets = raw.get("platform_targets")
-        if raw_targets is not None:
-            if not isinstance(raw_targets, dict):
-                raise ValueError("Invalid platform_targets in rig.json: must be an object")
-            norm_targets: Dict[str, str] = {}
-            for k, v in raw_targets.items():
-                if not isinstance(k, str) or not k.strip() or not k.isprintable():
-                    raise ValueError("Invalid platform_targets key in rig.json")
-                if not isinstance(v, str) or not v.strip() or not v.isprintable():
-                    raise ValueError("Invalid platform_targets value in rig.json")
-                norm_targets[k.strip().lower()] = v.strip()
-            defaults["platform_targets"] = norm_targets
-
-        raw_freshness = raw.get("freshness")
-        if raw_freshness is not None:
-            if not isinstance(raw_freshness, dict):
-                raise ValueError("Invalid freshness in rig.json: must be an object")
-            freshness_cfg = dict(defaults["freshness"])
-            stale_days = raw_freshness.get("stale_threshold_days")
-            if stale_days is not None:
-                if isinstance(stale_days, bool) or not isinstance(stale_days, int) or stale_days < 1:
-                    raise ValueError(f"Invalid freshness.stale_threshold_days in rig.json: {stale_days!r}")
-                freshness_cfg["stale_threshold_days"] = stale_days
-            protected_globs = raw_freshness.get("protected_globs")
-            if protected_globs is not None:
-                if not isinstance(protected_globs, list) or any(
-                    not isinstance(g, str) or not g.strip() or not g.isprintable()
-                    for g in protected_globs
-                ):
-                    raise ValueError("Invalid freshness.protected_globs in rig.json: must be a list of non-empty printable strings")
-                freshness_cfg["protected_globs"] = tuple(g.strip().replace("\\", "/") for g in protected_globs)
-            defaults["freshness"] = freshness_cfg
-
-        raw_etl = raw.get("enforce_test_lock")
-        if raw_etl is not None:
-            if not isinstance(raw_etl, bool):
-                raise ValueError(f"Invalid enforce_test_lock in rig.json: {raw_etl!r}")
-            defaults["enforce_test_lock"] = raw_etl
-
-        raw_ech = raw.get("enforce_code_health")
-        if raw_ech is not None:
-            if not isinstance(raw_ech, bool):
-                raise ValueError(f"Invalid enforce_code_health in rig.json: {raw_ech!r}")
-            defaults["enforce_code_health"] = raw_ech
-
-        raw_mdl = raw.get("max_diff_lines")
-        if raw_mdl is not None:
-            if isinstance(raw_mdl, bool) or not isinstance(raw_mdl, int) or raw_mdl < 1:
-                raise ValueError(f"Invalid max_diff_lines in rig.json: {raw_mdl!r}")
-            defaults["max_diff_lines"] = raw_mdl
-
-        raw_cb = raw.get("control_bands")
-        if raw_cb is not None:
-            if not isinstance(raw_cb, dict):
-                raise ValueError("Invalid control_bands in rig.json: must be an object")
-            cb_defaults: Dict[str, Any] = {
-                "window": 20,
-                "min_samples": 8,
-                "direction": "upper",
-                "rules": "western_electric",
-            }
-            allowed_cb_keys = frozenset(cb_defaults)
-            norm_cb: Dict[str, Dict[str, Any]] = {}
-            for metric, m_cfg in raw_cb.items():
-                if metric not in BAND_METRICS:
-                    raise ValueError(f"Invalid control_bands metric in rig.json: {metric!r}")
-                if not isinstance(m_cfg, dict):
-                    raise ValueError(f"Invalid control_bands[{metric!r}] in rig.json: must be an object")
-                unknown_keys = set(m_cfg.keys()) - allowed_cb_keys
-                if unknown_keys:
-                    raise ValueError(f"Invalid control_bands[{metric!r}] keys in rig.json: {sorted(unknown_keys)!r}")
-                merged = {**cb_defaults, **m_cfg}
-                window = merged["window"]
-                if isinstance(window, bool) or not isinstance(window, int) or window < 5:
-                    raise ValueError(f"Invalid control_bands[{metric!r}].window in rig.json: {window!r}")
-                min_samples = merged["min_samples"]
-                if isinstance(min_samples, bool) or not isinstance(min_samples, int) or min_samples < 5 or min_samples > window:
-                    raise ValueError(f"Invalid control_bands[{metric!r}].min_samples in rig.json: {min_samples!r}")
-                direction = merged["direction"]
-                if not isinstance(direction, str) or direction not in {"upper", "both"}:
-                    raise ValueError(f"Invalid control_bands[{metric!r}].direction in rig.json: {direction!r}")
-                rules = merged["rules"]
-                if not isinstance(rules, str) or rules not in {"western_electric", "sigma"}:
-                    raise ValueError(f"Invalid control_bands[{metric!r}].rules in rig.json: {rules!r}")
-                norm_cb[metric] = merged
-            defaults["control_bands"] = norm_cb
-
-        return defaults
+        return load_rig_config(self.rig_dir)
 
     def resolve_task_model(
         self,

@@ -1,0 +1,70 @@
+---
+name: stigmerig-sprint-batch
+description: >
+  Automated translation of approved plans into StigmeRig rolling waves,
+  worktree execution, separation-of-duties review gates, and telemetry
+  closure. Use when orchestrating multi-task sprint execution.
+version: 1.0.0
+scope: procedure
+evidence_type: empirical_evaluation
+confidence: high
+status: active
+provenance:
+  upstream:
+    - repo: stigmerig-project/stigmerig
+      url: https://github.com/stigmerig-project/stigmerig
+      author: StigmeRig Contributors
+      license: MIT
+    - repo: t3dotgg/tstack
+      url: https://github.com/t3dotgg/tstack
+      author: Theo Browne
+      license: MIT
+  adapted_by: StigmeRig
+  adaptation_date: 2026-12-04
+tags: [orchestration, subagents, agile, batch-execution, stigmergy, stigmerig]
+wiki_concept: "sprint-batch-standards"
+---
+
+# StigmeRig Sprint-Batch Execution Playbook
+
+This skill coordinates rolling multi-agent execution from an approved plan using StigmeRig CLI gates and SQLite state.
+
+## 1. Intent Declaration & Overlay Hook
+
+Declare: `[skill: stigmerig-sprint-batch | engine: stigmerig | mode: stigmergic-handoff | wave-ceiling: 5]`
+
+1. **Local Overlay Hook:** If `.stigmerig/overlays/stigmerig-sprint-batch.md` exists, read and apply its repository-specific queue tools, model routing, and isolation rules before creating tasks.
+2. **CLI Reference:** Run `stigmerig guide --topic task` or `--topic plan` whenever exact flags are needed.
+
+## 2. Input Resolution & Pre-Flight Gates
+
+1. **Resolve Plan:** Use explicit argument, active session plan, or most recent active file in configured `plans_dir` (`stigmerig guide --json`, default `docs/plans`, excluding `completed/` and `deferred/`).
+2. **Approval Check:** Inspect `## Revision Log` for `APPROVED FOR SPRINT-BATCH` (or surface a prominent notice if provisional). Reject batching if unescaped `\[UNVERIFIED\]` tags remain.
+3. **Phase Inspection:** Run `stigmerig plan phases --plan <path> --json` to verify disjoint waves (`<= 5` tasks per wave).
+
+## 3. Five-Stage Execution Pipeline
+
+### Stage 1: Task Seeding & Pre-Batch Checkpoint
+1. Seed the first phase (`stigmerig plan advance --epic <id> --plan <path> --phase 1`, or overlay queue tool).
+2. Create a safe pre-batch tag: `stigmerig checkpoint create <epic-id>` (rollback via `stigmerig checkpoint restore --epic-id <id> --dry-run`; clear stale git locks via `stigmerig worktree recover`).
+
+### Stage 2: Rolling Wave Concurrency (3-5 Ceiling)
+- Keep 3 to 5 active tasks in flight per wave. Await wave completion before advancing to the next phase.
+
+### Stage 3: Separation of Duties & Diff-Shrink Rework
+- Implementers acquire CAS leases (`stigmerig task claim --id <id> --agent <agent>`).
+- Never self-approve tasks; route verification to independent verifiers or leaf subagents.
+- Use `--lock-tests` during builder waves so test files stay immutable after `unit_tester` lands failing tests.
+- **Diff-Shrink Rework Rule:** Cap rework at 2 rounds (`3` total dispatches); pass only failing criteria, stderr, and file diffs. Escalate after round 2 via `stigmerig task fail`.
+
+### Stage 4: Pre-Commit Quality Gates & Handoff
+Before committing on the current target branch:
+1. `stigmerig secrets scan --staged`
+2. `stigmerig traps scan`
+3. `stigmerig health diff`
+4. Transition via `stigmerig task review` + `stigmerig task approve` (or `stigmerig task done --verifier <v> --evidence <path>`), passing repeatable `--follow-up "<title>"` flags for non-blocking `DEFER` items.
+5. Commit modified task files cleanly (`git add <explicit-paths> && git commit -m "<type>(<id>): <summary>"`).
+
+### Stage 5: Wave Retro, Swarm Traps, & Plan Archiving
+1. Run `stigmerig telemetry metrics --json` after each wave to inspect `dmv_alert` (`verify_only_ratio <= 0.30`), `review_bottleneck_alert`, `oversized_diff_tasks`, and auto-harvested blocker traps in `traps.json`.
+2. When the final wave closes, run `stigmerig audit verify`, update plan frontmatter to `status: completed`, and move the plan file into `<plans_dir>/completed/`.

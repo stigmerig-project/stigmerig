@@ -4,16 +4,23 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue)](https://www.python.org/downloads/)
 
-StigmeRig is a sovereign, local-first control plane for autonomous coding agents.
-It replaces fragile prompt chains with auditable state transitions, separation of duties, and bounded concurrency.
+StigmeRig is a local CLI tool that coordinates multiple AI coding agents inside one git repository.
+Instead of passing fragile prompt chains, agents share task state in SQLite and edit files in isolated git worktrees.
 
 ![StigmeRig: Multi-Agent Coordination and Orchestration Engine](assets/stigmerig-social-preview.png)
 
-## Why It Exists
+## In Plain English: How StigmeRig Works
 
-Unconstrained AI coding teams create three operational risks: self-approved changes, missing audit trails, and review bottlenecks.
-StigmeRig enforces deterministic governance locally on SQLite and git worktrees without cloud brokers or background daemons.
-Engineering leaders gain tamper-evident verification receipts and measurable governance ratios before adopting multi-agent workflows.
+Running several AI coding agents at once creates three common problems.
+Agents overwrite each other's files, approve their own work, and bloat chat prompts with long instruction manuals.
+
+StigmeRig solves this locally on the Python 3.10+ standard library with zero cloud servers or background daemons:
+
+1. **Initialize once (`stigmerig init`)**: Creates `.stigmerig/`, `AGENTS.md`, and `CONTEXT.md` in your repository.
+2. **Install AI skills (`stigmerig install --pack all --apply`)**: Installs `/stigmerig`, `/stigmerig-plan-review`, `/stigmerig-sprint-batch`, and `/stigmerig-retro` for Claude Code and Antigravity.
+3. **Discover rules on demand (`stigmerig guide --tier L1`)**: Gives agents a compact (`<= 300` token) command router instead of loading huge startup files.
+4. **Build in isolated branches**: Agents claim tasks with expiring SQLite leases, edit inside `.worktrees/<ID>`, and run secret, trap, and code-health checks.
+5. **Require independent sign-off**: A second verifier reviews and closes changes with SHA-256 file receipts logged to an append-only SQLite hash chain.
 
 ## Quick Install
 
@@ -33,15 +40,15 @@ See [docs/ARCHITECTURE_LINEAGE.md](docs/ARCHITECTURE_LINEAGE.md) for architectur
 
 ## Control Plane Architecture
 
-StigmeRig structures autonomous work across a five-stage deterministic pipeline backed by SQLite WAL state and git worktrees.
+StigmeRig runs work across five stages backed by SQLite WAL state and isolated git worktrees.
 
 ![StigmeRig Control Plane Architecture](assets/stigmerig-architecture.png)
 
-1. **ICM and Atomic Queue (`.stigmerig/queue.db`)**: Scaffolds orientation files and coordinates claims with Compare-And-Swap leases and review-queue backpressure.
-2. **Worktree Waves (`stigmerig.wave`)**: Bounds concurrent execution to 3 to 5 tasks inside isolated `.worktrees/<ID>` git branches.
-3. **Asynchronous Review State (`task review`)**: Transitions completed work to review status, clears leases, and records SHA-256 evidence.
-4. **Separation of Duties (`task approve`)**: Blocks self-approvals, enforces Intentional Friction policies, and records independent verifier signatures.
-5. **Append-Only Audit and Telemetry (`audit.db` and `traps.json`)**: Enforces trigger-protected SHA-256 hash chains, bottleneck metrics, and deduplicated blocker traps.
+1. **ICM and Atomic Queue (`.stigmerig/queue.db`)**: Scaffolds startup files and coordinates task claims with Compare-And-Swap leases and review backpressure.
+2. **Worktree Waves (`stigmerig.wave`)**: Bounds parallel work to 3 to 5 tasks inside isolated `.worktrees/<ID>` git branches.
+3. **Asynchronous Review State (`task review`)**: Moves finished work to `review`, clears the worker lease, and binds SHA-256 evidence files.
+4. **Separation of Duties (`task approve`)**: Blocks self-approvals, enforces Intentional Friction rules, and records independent verifier receipts.
+5. **Append-Only Audit and Telemetry (`audit.db` and `traps.json`)**: Writes trigger-protected SHA-256 hash chains, wave metrics, and deduplicated blocker traps.
 
 ## Swarm Failure Modes and Architectural Defenses
 
@@ -100,10 +107,14 @@ StigmeRig enforces operational security and concurrency invariants across all wo
 - **Subtractive Evergreen Telemetry and Freshness**: Tracks `@remove-when` expiration (`TRAP-EVG-001`), stale files, `net_loc_delta_total`, and `subtractive_task_count`.
 - **Config-Driven Model Lineage and Tier Telemetry**: Maps archetype models via `rig.json` `archetype_models`, adds `WaveRunner` `Model:` trailers, and tracks `tier_overprovisioned_alert`.
 - **Brownfield Baseline Ratchets**: Suppresses legacy violations using multiset fingerprints while catching net-new regressions.
-- **Verification Trap Pack**: Catches skipped tests, blanket linter suppressions, and unverified documentation stubs.
+- **Verification Trap Pack**: Catches skipped tests, blanket linter suppressions, ReDoS-prone regex patterns, and unverified documentation stubs.
 - **Diff-Scoped Vacuous Test Guard**: Flags net-new tautological test assertions across worktree diffs and records vacuous_test_warn audit entries.
 - **Rust Never-Crash Trap Pack**: Enforces `TRAP-RS-003` and `TRAP-RS-004` on production Rust code with lazy inline `#[cfg(test)]` masking.
 - **Normalized Blocker Trap Harvesting**: Deduplicates recurring failure signatures in `.stigmerig/traps.json` and promotes persistent traps at three occurrences.
+- **On-Demand Capability Discovery (`stigmerig guide`)**: Renders token-bounded L1 overviews (`<= 300` tokens) and L2/L3 topic references from live `rig.json` policy across 13 command groups.
+- **Bundled Workflow Skills & Client Installer (`stigmerig install`)**: Installs SHA-256 stamped clean-room skills for Antigravity and Claude with `.stigmerig/overlays/<skill>.md` customization hooks.
+- **Stateless ICM Sync (`init --sync-icm`)**: Updates bounded `AGENTS.md` markers on existing `.stigmerig/` setups without opening legacy `audit.db` files or creating new tables.
+- **Staged & Sentinel Secret Scanning (`stigmerig secrets scan`)**: Scans working trees, `--staged` changes, and git history while honoring `rig.json` exclusions and sentinel markers.
 - **Zero Runtime Cloud Dependencies**: Built purely on the Python 3.10+ standard library (`sqlite3`, `argparse`, `hashlib`, `subprocess`).
 
 ## Quick Start: The Coordination Cycle
@@ -118,7 +129,7 @@ stigmerig init
 
 This generates `.stigmerig/rig.json`, initializes SQLite databases, and scaffolds `AGENTS.md` and `CONTEXT.md` onboarding files.
 If `AGENTS.md` already exists, it writes `.stigmerig/AGENTS.stigmerig.md` sidecar instructions to prevent overwriting your existing directives.
-Check bounded `AGENTS.md` SHA-256 markers without SQLite writes, or sync them while preserving surrounding user rules:
+Check bounded `AGENTS.md` SHA-256 markers without SQLite writes, or sync them on existing rigs without opening legacy `audit.db` or creating tables:
 
 ```bash
 stigmerig init --check
@@ -267,7 +278,7 @@ Generate Mermaid sequence diagrams of agent handoffs with `stigmerig telemetry s
 | **Evidence & Tiers** | `unverified_completion_rate`, `tier_overprovisioned_count`, `tier_overprovisioned_alert` | Audits SHA-256 verification receipts and frontier model overprovisioning. |
 | **Subtractive Deltas** | `subtractive_task_count`, `net_loc_delta_total`, `lines_added_total`, `lines_deleted_total`, `files_deleted_total` | Measures net code reduction across completed worktree diffs. |
 | **Control Bands & Diff Guard** | `control_bands`, `max_diff_lines`, `max_task_diff_lines`, `oversized_diff_tasks` | Tracks Western Electric drift tiers (`1sigma`–`3sigma`) and flags oversized task diffs (`> 400` lines by default). |
-| **Epic Wave Topology** | `phase_depth`, `max_wave_width`, `topology_class` | Classifies parent epics (`single`, `concurrent`, `linear`, `hybrid_dag`) and wave concurrency. |
+| **Epic Wave Topology** | `phase_depth`, `max_wave_width`, `topology_class` | Uses claim timestamps and Doc-Lock anchoring to classify epics (`single`, `concurrent`, `linear`, `hybrid_dag`) and wave width. |
 
 ### Deduplicated Blocker Traps
 
@@ -337,6 +348,8 @@ Pass `--rig-dir <path>` before any subcommand to target an isolated `.stigmerig`
 | Command | Purpose | Key Flags |
 | :--- | :--- | :--- |
 | `stigmerig init` | Initialize SQLite databases, `Task_Board.md`, and check or sync bounded `AGENTS.md` markers. | `--path <dir>`, `--no-icm`, `--check`, `--sync-icm`, `--max-lines`, `--max-tokens` |
+| `stigmerig guide` | Emit L1 capability overviews (`<= 300` tokens) or L2/L3 topic details with `rig.json` policy. | `--tier L1`, `--topic <group>`, `--json` |
+| `stigmerig install` | Scan client surfaces and install, sync, verify, or remove bundled skills. | `--pack`, `--harness`, `--scope`, `--dry-run`, `--apply`, `--sync`, `--check`, `--uninstall`, `--force`, `--json` |
 | `stigmerig task create` | Register a task in `queue.db` and scaffold its Markdown context. | `--id`, `--title`, `--parent`, `--archetype`, `--priority`, `--tags`, `--author` |
 | `stigmerig task list` | Query tasks ordered by priority and creation timestamp. | `--status <todo\|working\|review\|done\|blocked>`, `--parent <id>` |
 | `stigmerig task get` | Inspect full JSON metadata for a single task. | `--id` |
@@ -400,12 +413,49 @@ Optional routing and evergreen freshness keys configure model lineage, tier aler
 }
 ```
 
+Workflow, scanner, and review settings also live in `.stigmerig/rig.json`:
+
+- **`plans_dir` and `retros_dir`**: Set workspace directories for active plans (`docs/plans`) and retrospectives (`.stigmerig/retros`).
+- **`plan_review.independence_mode`**: Select `zero_episode` (default zero-history auditor subagent), `cross_model` (independent round-2 model family), or `advisory`.
+- **`traps.registry_path`**: Point trap scans to a custom registry path instead of `.stigmerig/traps.json`.
+- **`scan` (`exclude_dirs`, `sentinel_filenames`, `ignore_files`) and `secrets.extra_patterns`**: Configure excluded directories, sentinel skip markers, ignored file paths, and extra secret regex rules.
+
+Query live CLI capabilities and active `rig.json` policy on demand without initializing databases:
+
+```bash
+stigmerig guide --tier L1
+stigmerig guide --topic task --json
+```
+
+`stigmerig guide --tier L1` bounds output to `<= 300` tokens. Pass `--topic <group>` for flags, exit codes, and JSON keys.
+
 ## Agent Runtime Integration and Sub-Project Isolation
 
 Any coding runtime integrates with StigmeRig through CLI commands without proprietary plugins:
 
 - **Instruction Files (`CLAUDE.md`, `.cursorrules`, `.windsurfrules`)**: Direct agents to inspect `stigmerig task list --status todo`, claim tasks via `stigmerig task claim --id <ID> --agent <name>`, and close work via `task review` or `task done --verifier <name>`.
 - **Shell & Branch Workflows**: Headless subagents and CLI tools (such as Aider) invoke `stigmerig` commands over subprocess calls across isolated branches or worktrees.
+
+### Bundled Skills and Client Installer (`stigmerig install`)
+
+StigmeRig bundles four clean-room skills across two packs:
+
+- **`core` (`stigmerig`)**: Provides an on-demand CLI router backed by `stigmerig guide`.
+- **`workflows` (`stigmerig-plan-review`, `stigmerig-sprint-batch`, `stigmerig-retro`)**: Drives peer review, rolling-wave execution, and telemetry retrospectives.
+
+`stigmerig-plan-review` defaults to `zero_episode` mode, requiring a zero-history auditor subagent or fresh session. Set `plan_review.independence_mode` to `cross_model` to require an independent model family in round two. Create `.stigmerig/overlays/<skill>.md` to layer local workspace rules onto any bundled skill without editing stamped files.
+
+Scan client directories and manage bundled skills with `stigmerig install`:
+
+```bash
+stigmerig install --pack all --harness auto --scope project --dry-run
+stigmerig install --pack all --harness all --apply
+stigmerig install --check --json
+```
+
+- **Targets**: Pass `--harness auto|antigravity|claude|all` to install into Antigravity (`.agents/skills/`) and Claude (`.claude/skills/`). Auto mode detects installed clients and emits pointer-only suggestions for Cursor and Copilot.
+- **Packs & Scope**: Choose `--pack core|workflows|all` at `--scope project|user`.
+- **Lifecycle Modes**: Preview with `--dry-run`, write with `--apply`, upgrade with `--sync`, verify with `--check`, or remove with `--uninstall`. Pass `--force` to overwrite locally modified files and `--json` for machine output.
 
 Isolate sub-project sandboxes from parent workspace boards with `--rig-dir` or `STIGMERIG_ROOT`:
 
@@ -416,3 +466,17 @@ STIGMERIG_ROOT=./subproject/.stigmerig stigmerig board sync
 
 Isolated rigs maintain local `queue.db`, `<rig_dir>/Task_Board.md`, and `<rig_dir>/traps.json` separately without clobbering parent boards.
 StigmeRig reads flat `tasks/<ID>.md` files or nested `tasks/<ID>/context.md` layouts and normalizes task event schemas and hash-chain formats automatically.
+
+## Development and Contributor Testing
+
+Install editable development dependencies (`pytest`, `pytest-cov`, `pytest-xdist`, `pytest-timeout`) and run the verification suite before submitting changes:
+
+```bash
+pip install -e ".[dev]"
+pytest tests -n 2 --timeout=120 -q
+python -m stigmerig secrets scan --staged
+python -m stigmerig traps scan .
+python -m stigmerig health diff
+```
+
+Use `-n 2` for parallel test runs so `@pytest.mark.serial` concurrency stress tests avoid barrier contention.

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from stigmerig.db import BAND_METRICS, DEFAULT_FRONTIER_MODEL_TOKENS, StigmeRigDB, _escape_md_cell, _is_self_approval, _validate_diff_metrics
+from stigmerig.plan import is_doc_lock_task
 
 
 VERIFY_ONLY_ARCHETYPES: frozenset[str] = frozenset({
@@ -222,6 +223,46 @@ def _has_force_claimed_marker(raw: Any) -> bool:
     else:
         return False
     return any(isinstance(v, str) and "Force-claimed" in v for v in vals)
+
+
+def _child_interval(
+    child: Mapping[str, Any],
+    created_ts_by_task: Mapping[str, datetime.datetime],
+    claimed_ts_by_task: Mapping[str, Sequence[datetime.datetime]],
+    completed_ts_by_task: Mapping[str, datetime.datetime],
+    multi_child: bool,
+    now_dt: datetime.datetime,
+) -> Tuple[datetime.datetime, datetime.datetime, str]:
+    """Compute a normalized (start_dt, end_dt, task_id) interval for one epic child."""
+    cid = str(child["id"])
+    created_dt = _try_parse_iso(child.get("created_at")) or created_ts_by_task.get(cid)
+    claims = [ts for ts in claimed_ts_by_task.get(cid, ()) if created_dt is None or ts >= created_dt]
+    comp_dt = completed_ts_by_task.get(cid)
+    raw_upd_dt = _try_parse_iso(child.get("updated_at"))
+    if not claims and multi_child and is_doc_lock_task(child):
+        end_dt = comp_dt or raw_upd_dt or created_dt or now_dt
+        return (end_dt, end_dt, cid)
+    start_dt = min(claims) if claims else (created_dt or now_dt)
+    upd_dt = raw_upd_dt or start_dt
+    end_dt = comp_dt if (comp_dt is not None and comp_dt >= start_dt) else upd_dt
+    return (start_dt, max(end_dt, start_dt), cid)
+
+
+def _build_epic_wave_intervals(
+    children: Sequence[Mapping[str, Any]],
+    created_ts_by_task: Mapping[str, datetime.datetime],
+    claimed_ts_by_task: Mapping[str, Sequence[datetime.datetime]],
+    completed_ts_by_task: Mapping[str, datetime.datetime],
+) -> List[Tuple[datetime.datetime, datetime.datetime, str]]:
+    """Build sorted (start_dt, end_dt, task_id) intervals for epic wave grouping."""
+    now_dt = datetime.datetime.now(datetime.timezone.utc)
+    multi_child = len(children) > 1
+    intervals = [
+        _child_interval(c, created_ts_by_task, claimed_ts_by_task, completed_ts_by_task, multi_child, now_dt)
+        for c in children
+    ]
+    intervals.sort(key=lambda item: (item[0], item[1], item[2]))
+    return intervals
 
 
 class TelemetryExporter:
@@ -576,20 +617,9 @@ class TelemetryExporter:
 
         epics_summary: Dict[str, Dict[str, Any]] = {}
         for parent_id, children in sorted(grouped_by_epic.items()):
-            intervals: List[Tuple[datetime.datetime, datetime.datetime, str]] = []
-            for child in children:
-                cid = str(child["id"])
-                created_dt = _try_parse_iso(child.get("created_at")) or created_ts_by_task.get(cid)
-                claims = [ts for ts in claimed_ts_by_task.get(cid, ()) if created_dt is None or ts >= created_dt]
-                start_dt = min(claims) if claims else (created_dt or datetime.datetime.now(datetime.timezone.utc))
-                comp_dt = completed_ts_by_task.get(cid)
-                upd_dt = _try_parse_iso(child.get("updated_at")) or start_dt
-                end_dt = comp_dt if (comp_dt is not None and comp_dt >= start_dt) else upd_dt
-                if end_dt < start_dt:
-                    end_dt = start_dt
-                intervals.append((start_dt, end_dt, cid))
-
-            intervals.sort(key=lambda item: (item[0], item[1], item[2]))
+            intervals = _build_epic_wave_intervals(
+                children, created_ts_by_task, claimed_ts_by_task, completed_ts_by_task
+            )
 
             wave_sizes: List[int] = []
             current_wave_min_start: Optional[datetime.datetime] = None

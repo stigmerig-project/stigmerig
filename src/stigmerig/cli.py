@@ -400,11 +400,13 @@ def _add_init_parser(subparsers: Any) -> None:
 
 
 def _add_extension_parsers(subparsers: Any) -> None:
-    """Register telemetry, worktree, traps, health, secrets, gitops, and plan subparsers."""
+    """Register telemetry, worktree, traps, health, secrets, gitops, plan, guide, and install subparsers."""
     from stigmerig.gitops import add_gitops_parsers
+    from stigmerig.guide import add_guide_parser
     from stigmerig.health import add_health_parser
     from stigmerig.leaks import add_secrets_parser
     from stigmerig.plan import add_plan_parser
+    from stigmerig.skills_installer import add_install_parser
 
     _add_telemetry_parser(subparsers)
     wt_sub = subparsers.add_parser("worktree", help="Manage isolated git worktrees").add_subparsers(dest="subcommand", required=True)
@@ -417,6 +419,8 @@ def _add_extension_parsers(subparsers: Any) -> None:
     add_secrets_parser(subparsers)
     add_gitops_parsers(subparsers, wt_sub)
     add_plan_parser(subparsers)
+    add_guide_parser(subparsers)
+    add_install_parser(subparsers)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -605,7 +609,26 @@ def _dispatch_stateless_cli(args: argparse.Namespace, parser: argparse.ArgumentP
         from stigmerig.plan import run_plan_command
 
         return run_plan_command(args)
+    if args.command == "guide":
+        from stigmerig.guide import run_guide_command
+
+        _validate_cli_args(args)
+        return run_guide_command(args)
+    if args.command == "install":
+        from stigmerig.skills_installer import run_install_command
+
+        _validate_cli_args(args)
+        return run_install_command(args)
     return None
+
+
+def _sync_existing_rig_icm(rig: StigmeRigDB) -> int:
+    """Sync ICM markers for an initialized or legacy rig directory without opening audit.db."""
+    hint = rig.scaffold_icm(sync_icm=True)
+    print(f"Synchronized StigmeRig ICM in {rig.rig_dir}")
+    if hint:
+        print(hint)
+    return 0
 
 
 def _run_init_cli(args: argparse.Namespace, rig: StigmeRigDB) -> int:
@@ -639,6 +662,8 @@ def _run_init_cli(args: argparse.Namespace, rig: StigmeRigDB) -> int:
                 return 1
             print(f"L0 budget OK ({target.name}): {budget['line_count']} lines, ~{budget['estimated_tokens_composite']} tokens")
         return 0
+    if getattr(args, "sync_icm", False) and rig.rig_dir.exists():
+        return _sync_existing_rig_icm(rig)
     hint = rig.init_rig(scaffold_icm=not getattr(args, "no_icm", False), sync_icm=getattr(args, "sync_icm", False))
     print(f"Initialized StigmeRig in {rig.rig_dir}")
     if hint:

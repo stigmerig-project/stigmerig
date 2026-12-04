@@ -340,8 +340,13 @@ def scan_secrets_in_paths(
     git_history: int = 0,
     extra_pruned_dirs: Sequence[str] = (),
     sentinel_files: Sequence[str] = (),
+    **kwargs: Any,
 ) -> dict[str, Any]:
     """Scan workspace or repository paths for secret and credential leaks."""
+    _ALLOWED = {"ignore_files", "extra_patterns"}
+    unexpected = set(kwargs) - _ALLOWED
+    if unexpected:
+        raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(unexpected))}")
     return run_secret_scan(
         root,
         paths=paths,
@@ -349,6 +354,8 @@ def scan_secrets_in_paths(
         git_history=git_history,
         extra_pruned_dirs=extra_pruned_dirs,
         sentinel_files=sentinel_files,
+        ignore_files=kwargs.get("ignore_files", ()),
+        extra_patterns=kwargs.get("extra_patterns", ()),
     )
 
 
@@ -376,6 +383,25 @@ def _print_secrets_text(res: dict[str, Any]) -> None:
     print(f"[{status}] Scanned {res['scanned_files']} file(s), {len(res['findings'])} finding(s).")
 
 
+def _load_leaks_rig_defaults(args: argparse.Namespace, root_path: Path) -> dict[str, Any]:
+    """Load scan exclusions, sentinels, ignores, and custom secret patterns from rig config."""
+    from stigmerig.db import load_rig_config, resolve_rig_dir
+
+    explicit_rig = getattr(args, "rig_dir", None) or os.environ.get("STIGMERIG_ROOT")
+    if explicit_rig:
+        rig_dir = resolve_rig_dir(explicit_rig)
+    else:
+        cand = root_path / ".stigmerig"
+        rig_dir = cand if (cand / "rig.json").is_file() else resolve_rig_dir(None)
+    cfg = load_rig_config(rig_dir)
+    return {
+        "exclude_dirs": cfg["scan"]["exclude_dirs"],
+        "sentinel_files": cfg["scan"]["sentinel_files"],
+        "ignore_files": cfg["scan"]["ignore_files"],
+        "extra_patterns": cfg["secrets"]["extra_patterns"],
+    }
+
+
 def run_secrets_command(args: argparse.Namespace) -> int:
     """Validate flags and run `stigmerig secrets scan`."""
     if getattr(args, "git_history", 0) < 0:
@@ -385,11 +411,16 @@ def run_secrets_command(args: argparse.Namespace) -> int:
     if not root_path.exists():
         print(f"[ERROR] Scan root does not exist: {root_path}", file=sys.stderr)
         return 1
+    defaults = _load_leaks_rig_defaults(args, root_path)
     res = scan_secrets_in_paths(
         root=root_path,
         paths=getattr(args, "paths", None),
         staged_only=bool(getattr(args, "staged", False)),
         git_history=int(getattr(args, "git_history", 0)),
+        extra_pruned_dirs=defaults["exclude_dirs"],
+        sentinel_files=defaults["sentinel_files"],
+        ignore_files=defaults["ignore_files"],
+        extra_patterns=defaults["extra_patterns"],
     )
     if getattr(args, "json", False):
         print(json.dumps(res, indent=2))

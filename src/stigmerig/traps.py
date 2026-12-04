@@ -2843,9 +2843,41 @@ def _resolve_validated_registry_path(
     return resolved
 
 
+def _load_traps_rig_defaults(rig_dir: Optional[Path]) -> Dict[str, Any]:
+    """Load traps.registry_path and scan defaults from rig.json without circular imports."""
+    try:
+        from stigmerig.db import load_rig_config
+    except ImportError:
+        return {"registry_path": None, "scan": {}}
+    cfg = load_rig_config(rig_dir)
+    raw_reg = cfg.get("traps", {}).get("registry_path")
+    resolved_reg: Optional[Path] = None
+    if raw_reg is not None:
+        cand = Path(raw_reg)
+        if not cand.is_absolute():
+            base_dir = Path(rig_dir).parent if rig_dir is not None else Path.cwd()
+            cand = base_dir / cand
+        resolved_reg = _resolve_validated_registry_path(cand, rig_dir)
+    return {"registry_path": resolved_reg, "scan": cfg.get("scan", {})}
+
+
+def _resolve_default_registry_path(
+    args: argparse.Namespace,
+    rig_dir: Optional[Path],
+) -> Path:
+    """Resolve explicit --registry or fall back to rig.json traps.registry_path / default."""
+    raw_registry = getattr(args, "registry", None)
+    if raw_registry is not None:
+        return _resolve_validated_registry_path(raw_registry, rig_dir)
+    defaults = _load_traps_rig_defaults(rig_dir)
+    if defaults["registry_path"] is not None:
+        return defaults["registry_path"]
+    return _resolve_validated_registry_path(None, rig_dir)
+
+
 def validate_traps_cli_args(args: argparse.Namespace, rig_dir: Optional[Path] = None) -> Path:
     """Validate `stigmerig traps` CLI arguments before touching disk or state."""
-    reg_path = _resolve_validated_registry_path(getattr(args, "registry", None), rig_dir)
+    reg_path = _resolve_default_registry_path(args, rig_dir)
 
     for text_field in (
         "pattern",
@@ -3303,6 +3335,155 @@ def _load_traps_baseline(baseline_path: Path) -> Dict[Tuple[str, str, str], int]
     return counts
 
 
+def _resolve_ws_root(rig_dir: Optional[Path]) -> Optional[Path]:
+    """Return resolved workspace root (rig_dir.parent) when available."""
+    if rig_dir is None:
+        return None
+    try:
+        if rig_dir.parent.exists():
+            return rig_dir.parent.resolve()
+    except OSError:
+        return None
+    return None
+
+
+def _resolve_existing_default_targets(
+    rig_scan: Mapping[str, Any],
+    ws_root: Optional[Path],
+) -> List[str]:
+    """Resolve existing rig.json scan.default_targets relative to ws_root or cwd."""
+    default_targets = rig_scan.get("default_targets") or ()
+    if not default_targets:
+        return []
+    anchor = ws_root if ws_root is not None else Path.cwd()
+    existing: List[str] = []
+    for raw_t in default_targets:
+        cand = Path(raw_t)
+        if not cand.is_absolute():
+            cand = anchor / cand
+        if cand.exists():
+            existing.append(str(cand))
+    return existing
+
+
+def _load_merged_traps(
+    discovered_regs: Sequence[Path],
+    include_candidates: bool,
+) -> List[Dict[str, Any]]:
+    """Load traps across registries in order, deduplicating by trap ID."""
+    merged_by_id: Dict[str, Dict[str, Any]] = {}
+    ordered_traps: List[Dict[str, Any]] = []
+    for r_path in discovered_regs:
+        _read_registry_unlocked(r_path)
+        for item in load_promoted_traps(r_path, include_candidates=include_candidates):
+            tid = str(item.get("trap_id") or item.get("id") or "")
+            if tid and tid in merged_by_id:
+                idx = ordered_traps.index(merged_by_id[tid])
+                ordered_traps[idx] = item
+                merged_by_id[tid] = item
+            else:
+                if tid:
+                    merged_by_id[tid] = item
+                ordered_traps.append(item)
+    return ordered_traps
+
+
+def _resolve_scan_eff_root(target_p: Path, ws_root: Optional[Path]) -> Optional[Path]:
+    """Determine repo_root anchor for a single scan target path."""
+    try:
+        resolved_p = target_p.resolve()
+    except OSError:
+        resolved_p = target_p
+    if ws_root is not None and resolved_p.is_relative_to(ws_root):
+        return ws_root
+    if target_p.is_dir():
+        return resolved_p
+    return None
+
+
+def _run_traps_scan_with_rig(
+    args: argparse.Namespace,
+    rig_dir: Path,
+    reg_path: Path,
+    rig_defaults: Mapping[str, Any],
+    excluded_scan_paths: Tuple[Path, ...] = (),
+) -> Tuple[
+    List[Path],
+    List[Dict[str, Any]],
+    int,
+    List[Dict[str, Any]],
+    List[Tuple[Dict[str, Any], Tuple[str, str, str]]],
+]:
+    """Execute trap discovery and file scanning using rig.json defaults."""
+    ws_root = _resolve_ws_root(rig_dir)
+    reg_override = rig_defaults.get("registry_path")
+    if args.registry is not None:
+        if not reg_path.exists():
+            raise FileNotFoundError(f"Registry not found: {reg_path}")
+        discovered_regs = [reg_path]
+    elif reg_override is not None and reg_override.exists():
+        discovered_regs = [reg_override]
+    else:
+        discovered_regs = discover_repo_trap_registries(ws_root, rig_dir)
+
+    traps = _load_merged_traps(discovered_regs, bool(args.include_candidates))
+    rig_scan = rig_defaults.get("scan", {})
+    raw_targets: Sequence[str] = (
+        args.paths
+        if args.paths
+        else (_resolve_existing_default_targets(rig_scan, ws_root) or ["."])
+    )
+    total_scanned = 0
+    all_violations: List[Dict[str, Any]] = []
+    fingerprinted_violations: List[Tuple[Dict[str, Any], Tuple[str, str, str]]] = []
+    for raw_target in raw_targets:
+        target_p = Path(raw_target)
+        if not target_p.exists():
+            raise FileNotFoundError(f"Scan path not found: {raw_target}")
+        eff_root = _resolve_scan_eff_root(target_p, ws_root)
+        scanned_n, viols = scan_paths(
+            [target_p],
+            traps,
+            repo_root=eff_root,
+            extra_pruned_dirs=rig_scan.get("exclude_dirs", ()),
+            extra_pruned_rel_prefixes=rig_scan.get("exclude_rel_prefixes", ()),
+            sentinel_files=rig_scan.get("sentinel_files", ()),
+            excluded_paths=excluded_scan_paths,
+        )
+        total_scanned += scanned_n
+        all_violations.extend(viols)
+        for viol in viols:
+            fingerprinted_violations.append((viol, _violation_fingerprint(viol, eff_root)))
+
+    return discovered_regs, traps, total_scanned, all_violations, fingerprinted_violations
+
+
+def _run_freshness_with_rig(
+    args: argparse.Namespace,
+    rig_dir: Path,
+    targets_json_path: Optional[Path],
+) -> Dict[str, Any]:
+    """Execute freshness scan applying rig.json scan exclusions and default targets."""
+    rig_defaults = _load_traps_rig_defaults(rig_dir)
+    rig_scan = rig_defaults.get("scan", {})
+    raw_paths = getattr(args, "paths", None)
+    ws_root = _resolve_ws_root(rig_dir)
+    eff_paths: Optional[Sequence[Path | str]] = (
+        raw_paths
+        if raw_paths
+        else (_resolve_existing_default_targets(rig_scan, ws_root) or None)
+    )
+    return run_freshness_scan(
+        eff_paths,
+        rig_dir=rig_dir,
+        targets_json=targets_json_path,
+        stale_days=getattr(args, "stale_days", None),
+        extra_pruned_dirs=rig_scan.get("exclude_dirs", ()),
+        extra_pruned_rel_prefixes=rig_scan.get("exclude_rel_prefixes", ()),
+        sentinel_files=rig_scan.get("sentinel_files", ()),
+    )
+
+
 def run_traps_command(args: argparse.Namespace, rig_dir: Path) -> int:
     """Execute a `stigmerig traps` subcommand and return an exit status code."""
     reg_path = validate_traps_cli_args(args, rig_dir)
@@ -3341,68 +3522,18 @@ def run_traps_command(args: argparse.Namespace, rig_dir: Path) -> int:
                     print(f"[ERROR] {msg}", file=sys.stderr)
                 return 1
 
-        ws_root: Optional[Path] = None
-        try:
-            if rig_dir.parent.exists():
-                ws_root = rig_dir.parent.resolve()
-        except OSError:
-            ws_root = None
-
-        if args.registry is not None:
-            if not reg_path.exists():
-                raise FileNotFoundError(f"Registry not found: {reg_path}")
-            discovered_regs = [reg_path]
-        else:
-            discovered_regs = discover_repo_trap_registries(ws_root, rig_dir)
-
-        merged_by_id: Dict[str, Dict[str, Any]] = {}
-        ordered_traps: List[Dict[str, Any]] = []
-        for r_path in discovered_regs:
-            _read_registry_unlocked(r_path)
-            loaded = load_promoted_traps(r_path, include_candidates=bool(args.include_candidates))
-            for item in loaded:
-                tid = str(item.get("trap_id") or item.get("id") or "")
-                if tid and tid in merged_by_id:
-                    idx = ordered_traps.index(merged_by_id[tid])
-                    ordered_traps[idx] = item
-                    merged_by_id[tid] = item
-                else:
-                    if tid:
-                        merged_by_id[tid] = item
-                    ordered_traps.append(item)
-        traps = ordered_traps
-
-        raw_targets = args.paths if args.paths else ["."]
         active_baseline = write_baseline_path or baseline_path
         excluded_scan_paths: Tuple[Path, ...] = (active_baseline,) if active_baseline is not None else ()
-
-        total_scanned = 0
-        all_violations: List[Dict[str, Any]] = []
-        fingerprinted_violations: List[Tuple[Dict[str, Any], Tuple[str, str, str]]] = []
-        for raw_target in raw_targets:
-            target_p = Path(raw_target)
-            if not target_p.exists():
-                raise FileNotFoundError(f"Scan path not found: {raw_target}")
-            try:
-                resolved_p = target_p.resolve()
-            except OSError:
-                resolved_p = target_p
-            if ws_root is not None and resolved_p.is_relative_to(ws_root):
-                eff_root: Optional[Path] = ws_root
-            elif target_p.is_dir():
-                eff_root = resolved_p
-            else:
-                eff_root = None
-            scanned_n, viols = scan_paths(
-                [target_p],
-                traps,
-                repo_root=eff_root,
-                excluded_paths=excluded_scan_paths,
+        rig_defaults = _load_traps_rig_defaults(rig_dir)
+        discovered_regs, traps, total_scanned, all_violations, fingerprinted_violations = (
+            _run_traps_scan_with_rig(
+                args,
+                rig_dir,
+                reg_path,
+                rig_defaults,
+                excluded_scan_paths=excluded_scan_paths,
             )
-            total_scanned += scanned_n
-            all_violations.extend(viols)
-            for viol in viols:
-                fingerprinted_violations.append((viol, _violation_fingerprint(viol, eff_root)))
+        )
 
         if write_baseline_path is not None:
             payload = _write_traps_baseline(write_baseline_path, fingerprinted_violations)
@@ -3602,12 +3733,7 @@ def run_traps_command(args: argparse.Namespace, rig_dir: Path) -> int:
             if raw_targets_json is not None
             else None
         )
-        report = run_freshness_scan(
-            getattr(args, "paths", None),
-            rig_dir=rig_dir,
-            targets_json=targets_json_path,
-            stale_days=getattr(args, "stale_days", None),
-        )
+        report = _run_freshness_with_rig(args, rig_dir, targets_json_path)
         fail_on_expired = bool(getattr(args, "fail_on_expired", False))
         failed = fail_on_expired and bool(report["expired_annotations"])
         if getattr(args, "json", False):

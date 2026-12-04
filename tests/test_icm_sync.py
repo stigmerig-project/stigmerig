@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -424,3 +426,47 @@ def test_symlink_and_junction_rejection_across_icm_paths(
     assert main(["--rig-dir", str(parent_rig), "init", "--check"]) == 1
     assert "[ERROR]" in capsys.readouterr().err
     assert not (real_parent / ".stigmerig").exists()
+
+
+def test_sync_icm_succeeds_on_existing_legacy_audit_db(tmp_path: Path) -> None:
+    """init --sync-icm succeeds when audit.db has a legacy schema missing entry_hash."""
+    rig_dir = tmp_path / ".stigmerig"
+    rig_dir.mkdir()
+    conn = sqlite3.connect(rig_dir / "audit.db")
+    try:
+        conn.execute("CREATE TABLE audit_log (id INTEGER PRIMARY KEY, task_id TEXT)")
+        conn.commit()
+    finally:
+        conn.close()
+
+    (tmp_path / "AGENTS.md").write_text(
+        "# Project\n\n"
+        "<!-- stigmerig:begin sha256=0000000000000000 -->\n"
+        "stale\n"
+        "<!-- stigmerig:end -->\n",
+        encoding="utf-8",
+    )
+
+    assert main(["--rig-dir", str(rig_dir), "init", "--sync-icm"]) == 0
+    assert StigmeRigDB(rig_dir).check_icm()[0] is True
+    assert not (rig_dir / "queue.db").exists()
+
+
+def test_sync_icm_succeeds_on_stateless_rig_json_only(tmp_path: Path) -> None:
+    """init --sync-icm succeeds on a stateless rig.json workspace without creating DBs."""
+    rig_dir = tmp_path / ".stigmerig"
+    rig_dir.mkdir()
+    (rig_dir / "rig.json").write_text(json.dumps({"plans_dir": "docs/plans"}), encoding="utf-8")
+
+    (tmp_path / "AGENTS.md").write_text(
+        "# Project\n\n"
+        "<!-- stigmerig:begin sha256=0000000000000000 -->\n"
+        "stale\n"
+        "<!-- stigmerig:end -->\n",
+        encoding="utf-8",
+    )
+
+    assert main(["--rig-dir", str(rig_dir), "init", "--sync-icm"]) == 0
+    assert StigmeRigDB(rig_dir).check_icm()[0] is True
+    assert not (rig_dir / "queue.db").exists()
+    assert not (rig_dir / "audit.db").exists()

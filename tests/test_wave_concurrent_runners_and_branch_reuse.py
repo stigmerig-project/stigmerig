@@ -50,6 +50,7 @@ def release_rig(tmp_path: Path) -> tuple[Path, str, StigmeRigDB, WorktreeManager
     return repo, main_sha, db, WorktreeManager(repo_root=repo, swarm_name="ReleaseSwarm")
 
 
+@pytest.mark.serial
 def test_dual_runners_race_on_release_branch_preserving_failed_worktree(release_rig: tuple[Path, str, StigmeRigDB, WorktreeManager]) -> None:
     repo, main_sha, db, wt_mgr = release_rig
     wt_m0 = wt_mgr.create_worktree("TSK-M0")

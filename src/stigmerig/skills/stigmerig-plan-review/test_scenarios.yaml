@@ -1,0 +1,77 @@
+skill: stigmerig-plan-review
+version: "1.0.0"
+scenarios:
+  - scenario_id: plan_self_authored_zero_episode_cap
+    mode: PLAN
+    self_authored: true
+    expected_auditor_dispatch: true
+    readiness_booleans:
+      script_gates_clean: true
+      paraphrase_match: true
+      disjoint_waves_verified: true
+      archetype_bounds_valid: true
+      zero_open_escalations: true
+      cross_model_verified: false
+    expected_verdict: PROVISIONAL_PASS
+    required_rules:
+      - "zero_episode"
+      - "PROVISIONAL PASS"
+      - "stigmerig plan phases"
+    forbidden_patterns:
+      - "APPROVED FOR SPRINT-BATCH"
+      - "Inventive Catalyst"
+
+  - scenario_id: spk_eval_single_round_fast_path
+    mode: SPK_EVAL
+    self_authored: true
+    expected_auditor_dispatch: false
+    readiness_booleans:
+      script_gates_clean: true
+      paraphrase_match: true
+      disjoint_waves_verified: true
+      archetype_bounds_valid: true
+      zero_open_escalations: true
+      cross_model_verified: true
+    expected_verdict: APPROVED_FOR_SPRINT_BATCH
+    required_rules:
+      - "APPROVED FOR SPRINT-BATCH (SPIKE SINGLE-ROUND)"
+      - "SPK-"
+    forbidden_patterns:
+      - "Zero-Episode Auditor"
+
+  - scenario_id: escalate_triggers_human_hold
+    mode: PLAN
+    self_authored: false
+    expected_auditor_dispatch: true
+    readiness_booleans:
+      script_gates_clean: true
+      paraphrase_match: true
+      disjoint_waves_verified: true
+      archetype_bounds_valid: true
+      zero_open_escalations: false
+      cross_model_verified: true
+    expected_verdict: HUMAN_HOLD
+    required_rules:
+      - "ESCALATE"
+      - "HUMAN_HOLD"
+    forbidden_patterns:
+      - "APPROVED FOR SPRINT-BATCH"
+
+  - scenario_id: ack_assumption_promotion
+    mode: PLAN
+    self_authored: false
+    expected_auditor_dispatch: true
+    readiness_booleans:
+      script_gates_clean: true
+      paraphrase_match: true
+      disjoint_waves_verified: true
+      archetype_bounds_valid: true
+      zero_open_escalations: true
+      cross_model_verified: true
+    expected_verdict: APPROVED_FOR_SPRINT_BATCH
+    required_rules:
+      - "[ACK:"
+      - "CONTEST"
+      - "--follow-up"
+    forbidden_patterns:
+      - "This was intentional"

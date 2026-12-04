@@ -129,3 +129,38 @@ def test_markdown_single_scan_get_events_trim_and_tier_a_normalization(tmp_path:
     assert exp.generate_metrics_markdown(events=dur_seen[0]) == md and len(scans) == 1
     md_empty = exp.generate_metrics_markdown(events=[])
     assert len(scans) == 1 and "| `T-CMP` |" not in md_empty and "4 / 5 completed (6 total records)" in md_empty
+
+
+def test_topology_doc_lock_unclaimed_task_preserves_multi_wave_depth(tmp_path: Path) -> None:
+    rig = StigmeRigDB(tmp_path / ".stigmerig")
+    rig.init_rig()
+    tasks = [
+        ("EPIC-1", "Epic 1", "2026-03-01T10:00:00Z", "2026-03-01T10:40:00Z", None, "stigmerig_coordinator"),
+        ("T1", "Task 1", "2026-03-01T10:00:00Z", "2026-03-01T10:10:00Z", "EPIC-1", "diff_synthesizer"),
+        ("T2", "Task 2", "2026-03-01T10:20:00Z", "2026-03-01T10:30:00Z", "EPIC-1", "unit_tester"),
+        ("T3", "Doc-Lock / State Sync", "2026-03-01T10:00:00Z", "2026-03-01T10:40:00Z", "EPIC-1", "prose_auditor"),
+    ]
+    evs = [
+        ("T1", "created", "2026-03-01T10:00:00Z"),
+        ("T1", "claimed", "2026-03-01T10:01:00Z"),
+        ("T1", "completed", "2026-03-01T10:10:00Z"),
+        ("T2", "created", "2026-03-01T10:20:00Z"),
+        ("T2", "claimed", "2026-03-01T10:21:00Z"),
+        ("T2", "completed", "2026-03-01T10:30:00Z"),
+        ("T3", "created", "2026-03-01T10:00:00Z"),
+        ("T3", "completed", "2026-03-01T10:40:00Z"),
+    ]
+    with rig.get_queue_conn() as conn:
+        conn.executemany(
+            "INSERT INTO tasks (id, title, status, priority, created_at, updated_at, parent_id, archetype) "
+            "VALUES (?, ?, 'done', 10, ?, ?, ?, ?)",
+            tasks,
+        )
+        conn.executemany(
+            "INSERT INTO task_events (task_id, event_type, agent, payload, timestamp) VALUES (?, ?, 'W1', '{}', ?)",
+            evs,
+        )
+        conn.commit()
+    epics = TelemetryExporter(rig).compute_topology_and_dmv_metrics()["epics"]
+    assert epics["EPIC-1"]["phase_depth"] >= 2
+    assert epics["EPIC-1"]["topology_class"] != "concurrent"
