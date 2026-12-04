@@ -30,8 +30,8 @@ StigmeRig runs locally on the Python 3.10+ standard library so multiple AI codin
 Install StigmeRig from GitHub with `pip` or `uv`:
 
 ```bash
-pip install "git+https://github.com/stigmerig-project/stigmerig.git@v0.1.11"
-uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v0.1.11"
+pip install "git+https://github.com/stigmerig-project/stigmerig.git@v0.2.0"
+uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v0.2.0"
 stigmerig --help
 ```
 
@@ -82,7 +82,7 @@ StigmeRig coordinates cooperative local agents inside a shared repository. It is
 - **Target Scale (`1-5` Engineers)**: Built for small teams and under `50` active tasks on the Python standard library (`dependencies = []`) with zero background daemons.
 - **Excluded Overhead**: Per-task file allowlists (`--allowed-globs`), local HMAC key rotation, lockfile re-hashing, issue-polling mirrors, and embedded vector stores stay external to protect velocity.
 
-## Security and Concurrency Invariants (v0.1.11)
+## Security and Concurrency Invariants (v0.2.0)
 
 StigmeRig enforces operational security and concurrency invariants across all workflows:
 
