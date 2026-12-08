@@ -11,7 +11,7 @@ GUIDE_TOPICS: Dict[str, Dict[str, Any]] = {
     "init": {
         "summary": "Initialize state, AGENTS.md markers, and rig.json.",
         "commands": ["stigmerig init", "stigmerig init --check", "stigmerig init --sync-icm"],
-        "flags": ["--path", "--no-icm", "--check", "--sync-icm", "--max-lines", "--max-tokens"],
+        "flags": ["--path", "--no-icm", "--check", "--sync-icm", "--max-lines", "--max-tokens", "--skills-dir", "--max-skill-bytes"],
         "exit_codes": {"0": "Initialized or ICM check passed", "1": "Drift or budget breach"},
         "json_keys": [],
     },
@@ -32,7 +32,7 @@ GUIDE_TOPICS: Dict[str, Dict[str, Any]] = {
     "task": {
         "summary": "Create, list, claim, review, approve, or close tasks.",
         "commands": ["stigmerig task create", "stigmerig task list", "stigmerig task claim", "stigmerig task review", "stigmerig task approve", "stigmerig task done", "stigmerig task fail"],
-        "flags": ["--id", "--title", "--archetype", "--agent", "--verifier", "--ttl", "--evidence", "--follow-up", "--reason", "--json"],
+        "flags": ["--id", "--title", "--archetype", "--agent", "--verifier", "--ttl", "--evidence", "--follow-up", "--friction", "--reason", "--json"],
         "exit_codes": {"0": "Transition committed", "1": "Lease, backpressure, self-approval, or friction error"},
         "json_keys": ["id", "status", "version", "next_workflow_step"],
     },
@@ -52,8 +52,8 @@ GUIDE_TOPICS: Dict[str, Dict[str, Any]] = {
     },
     "telemetry": {
         "summary": "Export handoff diagrams, Anti-DMV metrics, and bands.",
-        "commands": ["stigmerig telemetry sequence", "stigmerig telemetry metrics --json", "stigmerig telemetry bands --json"],
-        "flags": ["--task", "--output", "--json"],
+        "commands": ["stigmerig telemetry sequence", "stigmerig telemetry metrics --json", "stigmerig telemetry bands --json", "stigmerig telemetry friction --json"],
+        "flags": ["--task", "--limit", "--archive", "--output", "--json"],
         "exit_codes": {"0": "Telemetry exported", "1": "Database error"},
         "json_keys": ["verify_only_ratio", "dmv_alert", "rework_rate", "control_bands"],
     },

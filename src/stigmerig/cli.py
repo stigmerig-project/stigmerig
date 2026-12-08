@@ -136,10 +136,27 @@ def _validate_cli_args(args: argparse.Namespace) -> None:
     priority = getattr(args, "priority", None)
     if priority is not None and (isinstance(priority, bool) or not isinstance(priority, int) or not (-(1 << 63) <= priority <= (1 << 63) - 1)):
         raise ValueError("--priority must be a 64-bit signed integer")
-    for field in ("title", "agent", "reason", "action", "status", "parent", "author", "archetype", "verifier", "session_id", "model", "output", "summary", "verification_cmd", "diffstat"):
+    for field in ("title", "agent", "reason", "action", "status", "parent", "author", "archetype", "verifier", "session_id", "model", "output", "summary", "verification_cmd", "diffstat", "skills_dir"):
         val = getattr(args, field, None)
         if val is not None and not str(os.fspath(val) if isinstance(val, os.PathLike) else val).strip():
             raise ValueError(f"--{field.replace('_', '-')} must not be empty or whitespace")
+    friction_notes = getattr(args, "friction_notes", None)
+    if friction_notes is not None:
+        if not isinstance(friction_notes, (list, tuple)) or not friction_notes:
+            raise ValueError("--friction must be a non-empty list of notes")
+        if len(friction_notes) > 10:
+            raise ValueError("--friction supports at most 10 items per invocation")
+        for note in friction_notes:
+            if not isinstance(note, str) or not note.strip() or _has_ctrl(note, allow_ws=False):
+                raise ValueError("--friction notes must be non-empty single-line printable strings")
+            if len(note.strip()) > 500:
+                raise ValueError("--friction notes must not exceed 500 characters")
+    limit_val = getattr(args, "limit", None)
+    if limit_val is not None and (isinstance(limit_val, bool) or not isinstance(limit_val, int) or limit_val <= 0):
+        raise ValueError("--limit must be a positive integer (> 0)")
+    max_skill_bytes = getattr(args, "max_skill_bytes", None)
+    if max_skill_bytes is not None and (isinstance(max_skill_bytes, bool) or not isinstance(max_skill_bytes, int) or max_skill_bytes <= 0):
+        raise ValueError("--max-skill-bytes must be a positive integer (> 0)")
     if getattr(args, "command", None) == "task" and getattr(args, "subcommand", None) == "done":
         if getattr(args, "diffstat", None) is not None:
             parse_diffstat_metrics(args.diffstat)
@@ -386,6 +403,11 @@ def _add_telemetry_parser(subparsers: Any) -> None:
     p_tband = telem_sub.add_parser("bands", help="Evaluate Western Electric statistical control bands")
     p_tband.add_argument("--output", default=None, help="Output file path")
     p_tband.add_argument("--json", action="store_true", help="Emit structured JSON control bands instead of markdown")
+    p_tfric = telem_sub.add_parser("friction", help="Export or archive post-ship agent friction notes")
+    p_tfric.add_argument("--limit", type=int, default=100, help="Maximum recent active entries to display (default: 100)")
+    p_tfric.add_argument("--archive", action="store_true", help="Rotate active entries to friction.archived.jsonl after export")
+    p_tfric.add_argument("--output", default=None, help="Output file path")
+    p_tfric.add_argument("--json", action="store_true", help="Emit structured JSON friction report instead of markdown")
 
 
 def _add_init_parser(subparsers: Any) -> None:
@@ -397,6 +419,8 @@ def _add_init_parser(subparsers: Any) -> None:
     p_init.add_argument("--sync-icm", action="store_true", help="Synchronize bounded ICM directive block")
     p_init.add_argument("--max-lines", type=int, default=None, help="Optional AGENTS.md max line budget when combined with --check")
     p_init.add_argument("--max-tokens", type=int, default=None, help="Optional AGENTS.md max composite token budget when combined with --check")
+    p_init.add_argument("--skills-dir", type=str, default=None, help="Optional skills directory to check when combined with --check")
+    p_init.add_argument("--max-skill-bytes", type=int, default=None, help="Optional max SKILL.md byte budget when combined with --check")
 
 
 def _add_extension_parsers(subparsers: Any) -> None:
@@ -509,6 +533,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Enforce monotonic code-health diff ratchet",
     )
+    p_tdone.add_argument(
+        "--friction",
+        action="append",
+        default=None,
+        dest="friction_notes",
+        help="Repeatable post-ship tooling or workflow friction note",
+    )
 
     p_trev = task_sub.add_parser("review", help="Submit a working task for review")
     p_trev.add_argument("--id", required=True, help="Task ID to submit for review")
@@ -530,6 +561,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Enforce monotonic code-health diff ratchet",
+    )
+    p_trev.add_argument(
+        "--friction",
+        action="append",
+        default=None,
+        dest="friction_notes",
+        help="Repeatable post-ship tooling or workflow friction note",
     )
 
     p_tapp = task_sub.add_parser("approve", help="Approve a task in review")
@@ -563,6 +601,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_tfail.add_argument("--id", required=True, help="Task ID")
     p_tfail.add_argument("--agent", required=True, help="Reporting agent")
     p_tfail.add_argument("--reason", required=True, help="Blocker reason description")
+    p_tfail.add_argument(
+        "--friction",
+        action="append",
+        default=None,
+        dest="friction_notes",
+        help="Repeatable post-ship tooling or workflow friction note",
+    )
 
     # audit
     p_audit = subparsers.add_parser("audit", help="Manage WORM hash-chain audit log")
@@ -632,11 +677,18 @@ def _sync_existing_rig_icm(rig: StigmeRigDB) -> int:
 
 
 def _run_init_cli(args: argparse.Namespace, rig: StigmeRigDB) -> int:
-    """Execute `stigmerig init` including optional L0 AGENTS.md line/token budget checks."""
+    """Execute `stigmerig init` including optional L0 AGENTS.md and SKILL.md budget checks."""
     max_lines = getattr(args, "max_lines", None)
     max_tokens = getattr(args, "max_tokens", None)
-    if (max_lines is not None or max_tokens is not None) and not getattr(args, "check", False):
-        raise ValueError("--max-lines and --max-tokens require --check")
+    skills_dir = getattr(args, "skills_dir", None)
+    max_skill_bytes = getattr(args, "max_skill_bytes", None)
+    if (
+        max_lines is not None
+        or max_tokens is not None
+        or skills_dir is not None
+        or max_skill_bytes is not None
+    ) and not getattr(args, "check", False):
+        raise ValueError("--max-lines, --max-tokens, --skills-dir, and --max-skill-bytes require --check")
     if getattr(args, "check", False):
         ok, msg = rig.check_icm()
         if not ok:
@@ -661,6 +713,22 @@ def _run_init_cli(args: argparse.Namespace, rig: StigmeRigDB) -> int:
                 )
                 return 1
             print(f"L0 budget OK ({target.name}): {budget['line_count']} lines, ~{budget['estimated_tokens_composite']} tokens")
+        if skills_dir is not None or max_skill_bytes is not None:
+            from stigmerig.db import measure_skills_budget
+
+            target_skills_dir = Path(skills_dir) if skills_dir is not None else (rig.rig_dir.parent / ".agents" / "skills")
+            skill_budget = measure_skills_budget(
+                target_skills_dir,
+                max_skill_bytes=max_skill_bytes if max_skill_bytes is not None else 12000,
+            )
+            if not skill_budget["ok"]:
+                bad = ", ".join(f"{v['name']} ({v['byte_size']}B)" for v in skill_budget["violations"])
+                print(
+                    f"[ERROR] Skill byte budget exceeded (max {skill_budget['max_skill_bytes']}B): {bad}",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"Skills budget OK ({skill_budget['skills_checked']} skills <= {skill_budget['max_skill_bytes']}B)")
         return 0
     if getattr(args, "sync_icm", False) and rig.rig_dir.exists():
         return _sync_existing_rig_icm(rig)
@@ -698,6 +766,23 @@ def _run_telemetry_cli(args: argparse.Namespace, rig: StigmeRigDB) -> int:
     if args.subcommand == "bands":
         body = json.dumps(exporter.evaluate_control_bands(), indent=2) if as_json else exporter.generate_bands_markdown()
         label = "control bands JSON" if as_json else "control bands markdown"
+        return _emit_telemetry_output(body, label, args.output, rig.rig_dir)
+    if args.subcommand == "friction":
+        from stigmerig.telemetry import render_friction_report
+
+        limit = getattr(args, "limit", 100)
+        entries = rig.read_friction(limit=limit)
+        body = render_friction_report(entries, as_json=as_json)
+        if getattr(args, "archive", False):
+            arch = rig.archive_friction()
+            if as_json:
+                payload = json.loads(body)
+                payload["archived_count"] = arch["archived_count"]
+                payload["archive_path"] = arch["archive_path"]
+                body = json.dumps(payload, indent=2)
+            else:
+                body = body.rstrip() + f"\n\nArchived {arch['archived_count']} entries to `{arch['archive_path']}`.\n"
+        label = "friction report JSON" if as_json else "friction report"
         return _emit_telemetry_output(body, label, args.output, rig.rig_dir)
     return 0
 
@@ -830,6 +915,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     check_code_health=bool(getattr(args, "check_code_health", False)),
                 )
                 if ok:
+                    friction_notes = getattr(args, "friction_notes", None)
+                    friction_count = (
+                        rig.record_friction(args.id, args.agent, "done", friction_notes)
+                        if friction_notes
+                        else 0
+                    )
                     next_step = rig.get_next_workflow_step(args.id)
                     res: dict[str, Any] = {
                         "ok": True,
@@ -839,6 +930,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     }
                     if fu_ids:
                         res["follow_up_ids"] = fu_ids
+                    if friction_count:
+                        res["friction_recorded"] = friction_count
                     print(json.dumps(res, indent=2))
                     return 0
                 print(f"[ERROR] Failed to complete task {args.id}: {msg}", file=sys.stderr)
@@ -866,7 +959,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     check_code_health=bool(getattr(args, "check_code_health", False)),
                 )
                 if ok:
-                    print(json.dumps({"ok": True, "task_id": args.id, "message": msg}, indent=2))
+                    friction_notes = getattr(args, "friction_notes", None)
+                    friction_count = (
+                        rig.record_friction(args.id, args.agent, "review", friction_notes)
+                        if friction_notes
+                        else 0
+                    )
+                    rev_res: dict[str, Any] = {"ok": True, "task_id": args.id, "message": msg}
+                    if friction_count:
+                        rev_res["friction_recorded"] = friction_count
+                    print(json.dumps(rev_res, indent=2))
                     return 0
                 print(f"[ERROR] Failed to submit task {args.id} for review: {msg}", file=sys.stderr)
                 return 1
@@ -904,6 +1006,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if args.subcommand == "fail":
                 ok = rig.fail_task(task_id=args.id, agent=args.agent, reason=args.reason)
                 if ok:
+                    friction_notes = getattr(args, "friction_notes", None)
+                    if friction_notes:
+                        rig.record_friction(args.id, args.agent, "fail", friction_notes)
                     print(f"Task {args.id} marked blocked: {args.reason}")
                     return 0
                 print(f"[ERROR] Failed to mark task {args.id} blocked", file=sys.stderr)

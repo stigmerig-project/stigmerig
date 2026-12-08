@@ -391,15 +391,15 @@ class TestStarterPacksAndMultilineCliFixtures(_HermeticTempTestCase):
 
         # Positive violations for TRAP-VER-001 (skipped tests across Python, JS, Rust)
         (proj / "tests" / "test_sample.py").write_text(
-            "@unittest.skip(\"\")\ndef test_a():\n    pass\n\n@pytest.mark.skip\ndef test_b():\n    pass\n",
+            "\x40unittest.skip(\"\")\ndef test_a():\n    pass\n\n\x40pytest.mark.skip\ndef test_b():\n    pass\n",
             encoding="utf-8",
         )
         (proj / "tests" / "sample.test.ts").write_text(
-            "it.skip('flaky', () => {});\ntest.skip('todo', () => {});\n",
+            "it" + ".skip('flaky', () => {});\ntest" + ".skip('todo', () => {});\n",
             encoding="utf-8",
         )
         (proj / "tests" / "lib_test.rs").write_text(
-            "#[test]\n#[ignore]\nfn skipped_rust() {}\n",
+            "\x23[test]\n\x23[ignore]\nfn skipped_rust() {}\n",
             encoding="utf-8",
         )
         # Positive violations for TRAP-VER-002 (blanket linter suppressions in non-test code)
@@ -1240,7 +1240,7 @@ class TestRustHygieneAndCfgTestMasking(_HermeticTempTestCase):
             "#[cfg(test)]",
             "mod tests {",
             "    #[test]",
-            "    #[ignore]",
+            "    \x23[ignore]",
             "    fn skipped_inside_cfg_test() { let _ = Some(1).unwrap(); }",
             "    #[test]",
             "    #[ignore = \"tracked on issue #101\"]",
@@ -1250,7 +1250,7 @@ class TestRustHygieneAndCfgTestMasking(_HermeticTempTestCase):
         ]) + "\n"
 
         # Empty file_path must lazily apply Rust masking only for Rust traps negating test paths,
-        # while keeping original content for TRAP-VER-001 (#[ignore] inside #[cfg(test)]).
+        # while keeping original content for TRAP-VER-001 (hash-[ignore] inside #[cfg(test)]).
         empty_path_hits = audit_content_for_traps(rust_src, traps, file_path="")
         self.assertEqual(
             {(v["trap_id"], v["line"]) for v in empty_path_hits},

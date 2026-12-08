@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 from stigmerig.cli import main
 from stigmerig.db import StigmeRigDB
-from stigmerig.telemetry import TelemetryExporter
+from stigmerig.telemetry import TelemetryExporter, evaluate_western_electric_bands
 
 
 def test_get_events_missing_task_id_column_and_blank_rows(tmp_path: Path) -> None:
@@ -128,3 +128,37 @@ def test_300_event_batch_cli_metrics_json_roundtrip(tmp_path: Path, capsys: pyte
     assert len(evs) == 300 == len(exp.get_events()) and len(direct["durations"]) == 100
     assert main(["--rig-dir", str(db.rig_dir), "telemetry", "metrics", "--json"]) == 0 and json.loads(capsys.readouterr().out) == direct
     assert main(["--rig-dir", str(db.rig_dir), "telemetry", "metrics", "--json", "--output", str(out_file)]) == 0 and json.loads(out_file.read_text(encoding="utf-8")) == direct
+
+
+def test_inverted_timestamps_yield_none_and_do_not_poison_bands(tmp_path: Path) -> None:
+    db = StigmeRigDB(rig_dir=tmp_path / ".stigmerig")
+    db.init_rig(scaffold_icm=False)
+    evs = [ev for i in range(8) for ev in ((f"TSK-OK{i}", "created", "2026-03-01T10:00:00Z"), (f"TSK-OK{i}", "claimed", "2026-03-01T10:00:10Z"), (f"TSK-OK{i}", "completed", "2026-03-01T10:00:20Z"))]
+    evs += [("TSK-INV", "created", "2026-03-01T10:05:00Z"), ("TSK-INV", "claimed", "2026-03-01T10:03:00Z"), ("TSK-INV", "review", "2026-03-01T10:02:00Z"), ("TSK-INV", "completed", "2026-03-01T10:01:00Z")]
+    with db.get_queue_conn() as conn:
+        conn.executemany("INSERT INTO task_events (task_id, event_type, agent, payload, timestamp) VALUES (?, ?, 'W1', '{}', ?)", evs)
+        conn.commit()
+    exp = TelemetryExporter(db)
+    durations = exp.compute_duration_metrics()
+    by_id = {m["task_id"]: m for m in durations}
+    assert by_id["TSK-INV"] == {"task_id": "TSK-INV", "wait_seconds": None, "exec_seconds": None, "total_seconds": None}
+    bands = exp.evaluate_control_bands(durations=durations)
+    we = evaluate_western_electric_bands([m["exec_seconds"] for m in durations if m["exec_seconds"] is not None])
+    assert (bands["metrics"]["exec_seconds"]["sample_count"], bands["metrics"]["exec_seconds"]["mean"], bands["metrics"]["exec_seconds"]["tier"]) == (8, 10.0, "normal")
+    assert (we["sample_count"], we["mean"], we["tier"]) == (8, 10.0, "normal")
+
+
+def test_approve_review_counts_toward_verified_completions(tmp_path: Path) -> None:
+    db = StigmeRigDB(rig_dir=tmp_path / ".stigmerig")
+    db.init_rig(scaffold_icm=False)
+    db.create_task("TSK-APR", "Approved task", archetype="diff_synthesizer")
+    assert db.claim_task("TSK-APR", "impl-bot") is True
+    ok_sub, msg_sub = db.submit_for_review("TSK-APR", "impl-bot", summary="implemented")
+    assert ok_sub, msg_sub
+    ok_app, msg_app = db.approve_review("TSK-APR", verifier="rev-bot")
+    assert ok_app, msg_app
+    exp = TelemetryExporter(db)
+    completed_ev = [ev for ev in exp.get_events("TSK-APR") if ev["event_type"] == "completed"][-1]
+    gov = exp.compute_topology_and_dmv_metrics()
+    assert completed_ev["agent"] == "rev-bot" and json.loads(completed_ev["payload"])["implementer"] == "impl-bot"
+    assert (gov["completed_tasks"], gov["unverified_completion_rate"]) == (1, 0.0)

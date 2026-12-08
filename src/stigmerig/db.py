@@ -588,6 +588,63 @@ def measure_agents_l0_budget(
     }
 
 
+def measure_skills_budget(
+    skills_dir: str | Path,
+    max_skill_bytes: int = 12000,
+    max_lines: int = 250,
+) -> Dict[str, Any]:
+    """Measure SKILL.md byte size and line count ceilings across a skills directory."""
+    if (
+        isinstance(max_skill_bytes, bool)
+        or not isinstance(max_skill_bytes, int)
+        or max_skill_bytes <= 0
+        or isinstance(max_lines, bool)
+        or not isinstance(max_lines, int)
+        or max_lines <= 0
+    ):
+        raise ValueError("max_skill_bytes and max_lines must be positive integers")
+    root = Path(skills_dir)
+    if _is_link_or_junction(root):
+        raise ValueError(f"Refusing symlink or junction for skill budget check: {root}")
+    if not root.is_dir():
+        raise FileNotFoundError(f"Skills budget directory not found: {root}")
+
+    skills: List[Dict[str, Any]] = []
+    violations: List[Dict[str, Any]] = []
+    for skill_file in sorted(root.glob("*/SKILL.md")):
+        if _is_link_or_junction(skill_file.parent) or _is_link_or_junction(skill_file):
+            raise ValueError(f"Refusing symlink or junction in skill budget check: {skill_file}")
+        raw_bytes = skill_file.read_bytes()
+        byte_size = len(raw_bytes)
+        line_count = len(raw_bytes.decode("utf-8", errors="replace").splitlines())
+        bytes_ok = byte_size <= max_skill_bytes
+        lines_ok = line_count <= max_lines
+        entry = {
+            "name": skill_file.parent.name,
+            "path": str(skill_file.resolve()),
+            "byte_size": byte_size,
+            "max_skill_bytes": max_skill_bytes,
+            "bytes_ok": bytes_ok,
+            "line_count": line_count,
+            "max_lines": max_lines,
+            "lines_ok": lines_ok,
+            "ok": bytes_ok and lines_ok,
+        }
+        skills.append(entry)
+        if not entry["ok"]:
+            violations.append(entry)
+
+    return {
+        "ok": len(violations) == 0,
+        "skills_dir": str(root.resolve()),
+        "skills_checked": len(skills),
+        "max_skill_bytes": max_skill_bytes,
+        "max_lines": max_lines,
+        "violations": violations,
+        "skills": skills,
+    }
+
+
 def resolve_rig_dir(override: Optional[Path | str] = None) -> Path:
     """Resolve the StigmeRig state directory.
 
@@ -932,6 +989,8 @@ class StigmeRigDB:
         self.audit_db_path = self.rig_dir / "audit.db"
         self.tasks_dir = self.rig_dir / "tasks"
         self.board_path = self.rig_dir / "Task_Board.md"
+        self.friction_path = self.rig_dir / "friction.jsonl"
+        self.friction_archive_path = self.rig_dir / "friction.archived.jsonl"
         with _RIG_LOCKS_GUARD:
             self._lock = _RIG_LOCKS.setdefault(str(self.rig_dir), threading.RLock())
 
@@ -3013,3 +3072,103 @@ Add task details and acceptance criteria here.
 
         _atomic_write_text(self.board_path, "\n".join(content) + "\n")
         return self.board_path
+
+    def record_friction(
+        self,
+        task_id: str,
+        agent: str,
+        stage: str,
+        notes: Sequence[str],
+    ) -> int:
+        """Append sanitized post-ship friction notes to friction.jsonl under the rig lock."""
+        if stage not in ("done", "review", "fail"):
+            raise ValueError(f"Invalid friction stage '{stage}': must be done, review, or fail")
+        if not isinstance(notes, (list, tuple)) or not notes:
+            raise ValueError("notes must be a non-empty sequence of strings")
+        cleaned: List[str] = []
+        for raw_note in notes:
+            if not isinstance(raw_note, str):
+                raise ValueError("Friction notes must be strings")
+            stripped = raw_note.strip()
+            if (
+                not stripped
+                or len(stripped) > 500
+                or "\x00" in raw_note
+                or "\r" in raw_note
+                or "\n" in raw_note
+                or not stripped.isprintable()
+            ):
+                raise ValueError("Friction notes must be non-empty single-line printable strings (<= 500 chars)")
+            cleaned.append(stripped)
+
+        with self._lock:
+            if _is_link_or_junction(self.rig_dir) or _is_link_or_junction(self.friction_path):
+                raise ValueError(f"Refusing symlink or junction for friction log: {self.friction_path}")
+            self.rig_dir.mkdir(parents=True, exist_ok=True)
+            ts = utc_now_iso()
+            lines = [
+                json.dumps(
+                    {
+                        "ts": ts,
+                        "task_id": task_id,
+                        "agent": agent,
+                        "stage": stage,
+                        "note": note,
+                    },
+                    ensure_ascii=False,
+                )
+                for note in cleaned
+            ]
+            with self.friction_path.open("a", encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+            return len(cleaned)
+
+    def read_friction(self, limit: int = 100) -> List[Dict[str, Any]]:
+        """Read the latest active friction entries from friction.jsonl, skipping malformed lines."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise ValueError("limit must be a positive integer")
+        if _is_link_or_junction(self.friction_path):
+            raise ValueError(f"Refusing symlink or junction for friction log: {self.friction_path}")
+        if not self.friction_path.is_file():
+            return []
+        entries: List[Dict[str, Any]] = []
+        for raw_line in self.friction_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                parsed = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict):
+                entries.append(parsed)
+        return entries[-limit:]
+
+    def archive_friction(self) -> Dict[str, Any]:
+        """Rotate active friction entries to friction.archived.jsonl and clear friction.jsonl."""
+        with self._lock:
+            if _is_link_or_junction(self.friction_path) or _is_link_or_junction(self.friction_archive_path):
+                raise ValueError("Refusing symlink or junction during friction log archive")
+            if not self.friction_path.is_file():
+                return {"archived_count": 0, "archive_path": str(self.friction_archive_path)}
+            archived_at = utc_now_iso()
+            records: List[Dict[str, Any]] = []
+            for raw_line in self.friction_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    parsed = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(parsed, dict):
+                    item = dict(parsed)
+                    item["archived_at"] = archived_at
+                    records.append(item)
+            if records:
+                self.rig_dir.mkdir(parents=True, exist_ok=True)
+                payload = "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n"
+                with self.friction_archive_path.open("a", encoding="utf-8") as fh:
+                    fh.write(payload)
+            self.friction_path.unlink()
+            return {"archived_count": len(records), "archive_path": str(self.friction_archive_path)}

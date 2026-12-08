@@ -48,10 +48,11 @@ Never memorize flags or guess subcommand behavior. Query the live CLI for exact 
    - Submit work with `stigmerig task review --id <id> --agent <agent> --evidence <path>`.
    - Independent verifier closes with `stigmerig task approve --id <id> --verifier <verifier> --evidence <path>`.
    - Low-friction single-step close uses `stigmerig task done --id <id> --agent <agent> --verifier <verifier>`.
-5. **Follow-Ups & Failure:** Pass repeatable `--follow-up "<title>"` flags on `approve`/`done` for non-blocking items, or `stigmerig task fail` to record deduplicated blocker traps.
+5. **Follow-Ups, Friction, & Failure:** Pass repeatable `--follow-up "<title>"` flags on `approve`/`done` for non-blocking items. Pass repeatable `--friction "<note>"` flags on `review`/`done`/`fail` to record tooling papercuts in `.stigmerig/friction.jsonl`.
 
-## 3. Repository Configuration & Overlays
+## 3. Repository Configuration, Migrations, & Overlays
 
 - Configure repo paths and gates in `.stigmerig/rig.json`: `plans_dir`, `retros_dir`, `plan_review.independence_mode`, `traps.registry_path`, `scan`, `secrets.extra_patterns`, `max_pending_review`, `enforce_test_lock`, and `max_diff_lines`.
+- **Throwaway Migration Skills:** Pair one-off migration rules with `stigmerig traps --baseline`. Delete the temporary skill once baseline hits `0`.
 - If `.stigmerig/overlays/<skill-name>.md` exists, read and apply its local rules on top of any `stigmerig-*` skill.
 - Manage client skill installs with `stigmerig install` (dry-run scan), `--apply`, `--check`, `--sync`, and `--uninstall`.

@@ -393,6 +393,16 @@ class TelemetryExporter:
 
         return "\n".join(lines) + "\n"
 
+    @staticmethod
+    def _non_negative_delta(
+        end: Optional[datetime.datetime], start: Optional[datetime.datetime]
+    ) -> Optional[float]:
+        """Return non-negative elapsed seconds or None when clock order is inverted."""
+        if not end or not start:
+            return None
+        delta = (end - start).total_seconds()
+        return delta if delta >= 0.0 else None
+
     def compute_duration_metrics(self, events: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
         """Compute execution durations per task."""
         events = self.get_events() if events is None else events
@@ -426,10 +436,10 @@ class TelemetryExporter:
             t_review = data["review"]
             t_completed = data["completed"]
 
-            wait_sec = (t_claimed - t_created).total_seconds() if t_claimed and t_created else None
-            exec_sec = (t_completed - t_claimed).total_seconds() if t_completed and t_claimed else None
-            review_sec = (t_completed - t_review).total_seconds() if t_completed and t_review else None
-            total_sec = (t_completed - t_created).total_seconds() if t_completed and t_created else None
+            wait_sec = self._non_negative_delta(t_claimed, t_created)
+            exec_sec = self._non_negative_delta(t_completed, t_claimed)
+            review_sec = self._non_negative_delta(t_completed, t_review)
+            total_sec = self._non_negative_delta(t_completed, t_created)
 
             entry: Dict[str, Any] = {
                 "task_id": t_id,
@@ -442,6 +452,33 @@ class TelemetryExporter:
             metrics.append(entry)
 
         return metrics
+
+    @staticmethod
+    def _is_verified_completion(ev: Dict[str, Any]) -> bool:
+        """Return True when a completed event carries a distinct verifier."""
+        payload_d = _parse_payload_dict(ev.get("payload"))
+        verifier = str(payload_d.get("verifier") or "").strip()
+        implementer = str(payload_d.get("implementer") or "").strip() or str(ev.get("agent") or "").strip()
+        return bool(verifier and implementer and not _is_self_approval(implementer, verifier))
+
+    @staticmethod
+    def _collect_review_wait_pairs(
+        review_ts: Dict[str, datetime.datetime],
+        completed_ts: Dict[str, datetime.datetime],
+        created_ts: Dict[str, datetime.datetime],
+    ) -> list:
+        """Return non-negative (review_wait_sec, total_sec) pairs per completed task."""
+        pairs = []
+        for tid, r_ts in review_ts.items():
+            c_ts = completed_ts.get(tid)
+            cr_ts = created_ts.get(tid)
+            if not (c_ts and cr_ts):
+                continue
+            total_sec = (c_ts - cr_ts).total_seconds()
+            rev_sec = (c_ts - r_ts).total_seconds()
+            if total_sec > 0.0 and rev_sec >= 0.0:
+                pairs.append((rev_sec, total_sec))
+        return pairs
 
     def compute_topology_and_dmv_metrics(self, events: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
         """Compute wave topology shapes, verifier overhead ratios, and blocker trap summaries."""
@@ -558,27 +595,16 @@ class TelemetryExporter:
                     force_claimed_leaf_ids.add(tid)
             elif ev_type == "blocked":
                 blocked_leaf_ids.add(tid)
-            elif ev_type == "completed":
-                payload_d = _parse_payload_dict(ev.get("payload"))
-                verifier = str(payload_d.get("verifier") or "").strip()
-                implementer = str(payload_d.get("implementer") or ev.get("agent") or "").strip()
-                if verifier and not _is_self_approval(implementer, verifier) and not _is_self_approval(ev.get("agent"), verifier):
-                    verified_completed_ids.add(tid)
+            elif ev_type == "completed" and self._is_verified_completion(ev):
+                verified_completed_ids.add(tid)
         diff_metrics_by_task = self._collect_diff_metrics_by_task(events, leaf_ids=leaf_ids)
 
         pending_review_tasks = sum(
             1 for t in leaf_tasks if str(t.get("status") or "").strip().lower() == "review"
         )
-        review_wait_pairs = [
-            (
-                (completed_ts_by_task[tid] - review_ts_by_task[tid]).total_seconds(),
-                (completed_ts_by_task[tid] - created_ts_by_task[tid]).total_seconds(),
-            )
-            for tid in review_ts_by_task
-            if tid in completed_ts_by_task
-            and tid in created_ts_by_task
-            and (completed_ts_by_task[tid] - created_ts_by_task[tid]).total_seconds() > 0
-        ]
+        review_wait_pairs = self._collect_review_wait_pairs(
+            review_ts_by_task, completed_ts_by_task, created_ts_by_task
+        )
         review_wait_ratio = (
             round(sum(r for r, _ in review_wait_pairs) / sum(t for _, t in review_wait_pairs), 4)
             if review_wait_pairs
@@ -959,3 +985,59 @@ class TelemetryExporter:
                 )
 
         return "\n".join(lines) + "\n"
+
+
+def render_friction_report(
+    entries: Sequence[Dict[str, Any]],
+    as_json: bool = False,
+) -> str:
+    """Render active post-ship friction entries grouped by task and frequency as JSON or Markdown."""
+    by_task: Dict[str, int] = {}
+    note_counts: Dict[str, int] = {}
+    normalized_entries: List[Dict[str, Any]] = []
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
+        item = dict(entry)
+        normalized_entries.append(item)
+        tid = str(item.get("task_id") or "-")
+        by_task[tid] = by_task.get(tid, 0) + 1
+        note_text = str(item.get("note") or "")
+        if note_text:
+            note_counts[note_text] = note_counts.get(note_text, 0) + 1
+
+    by_note = [
+        {"note": note, "count": count}
+        for note, count in sorted(note_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+    if as_json:
+        return json.dumps(
+            {
+                "total_entries": len(normalized_entries),
+                "by_task": dict(sorted(by_task.items())),
+                "by_note": by_note,
+                "entries": normalized_entries,
+            },
+            indent=2,
+        )
+
+    if not normalized_entries:
+        return "# StigmeRig Agent Friction Log\n\n_No active friction entries recorded._\n"
+
+    lines = [
+        "# StigmeRig Agent Friction Log",
+        "",
+        f"Total active entries: **{len(normalized_entries)}**",
+        "",
+        "| Timestamp | Task | Agent | Stage | Note |",
+        "| :--- | :--- | :--- | :--- | :--- |",
+    ]
+    for item in normalized_entries:
+        lines.append(
+            f"| `{_escape_md_cell(str(item.get('ts') or '-'))}` | "
+            f"`{_escape_md_cell(str(item.get('task_id') or '-'))}` | "
+            f"{_escape_md_cell(str(item.get('agent') or '-'))} | "
+            f"`{_escape_md_cell(str(item.get('stage') or '-'))}` | "
+            f"{_escape_md_cell(str(item.get('note') or ''))} |"
+        )
+    return "\n".join(lines) + "\n"

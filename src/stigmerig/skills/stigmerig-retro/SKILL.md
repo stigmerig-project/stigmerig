@@ -47,15 +47,17 @@ Gather objective sprint signals before drafting findings:
 3. `stigmerig telemetry sequence` (handoff flow on multi-agent epics)
 4. `stigmerig health diff` (complexity, LOC, and near-clone deltas over sprint range)
 5. `stigmerig traps freshness` and `.stigmerig/traps.json` (`promotion_candidate` items at `occurrences >= 3`)
+6. `stigmerig telemetry friction --json` (active post-ship agent friction log entries)
 
 ## 4. Five Mandatory Lenses, Anti-DMV, & Trap Capture
 
 Evaluate all five lenses using [references/lenses-and-output-template.md](references/lenses-and-output-template.md):
 
 - **Anti-DMV Gate:** For every adjustment, state whether a deterministic check or deleted step replaces prompt prose.
-- **Runtime Trap Capture & Triage:**
+- **Runtime Trap & Friction Triage:**
   - Register new recurring failure patterns via `stigmerig traps register --title "<Title>" --pattern "<regex>" --positive-fixture "<Pass>" --negative-fixture "<Fail>" --forbidden "<Why>"`.
   - Triage `promotion_candidate` blocker traps via `stigmerig traps promote --id <id>` or `stigmerig traps dismiss --id <id>`.
+  - Convert recurring `--friction` papercuts into tasks or traps, then rotate triaged entries via `stigmerig telemetry friction --archive`.
 
 ## 5. Output Schema
 

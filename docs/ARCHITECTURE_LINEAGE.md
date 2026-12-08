@@ -22,6 +22,8 @@ Each decision trades distributed complexity for deterministic local execution an
 - **Locked Test Suites (`lock-tests`)**: `unit_tester` tasks land failing tests first. Builders cannot edit `tests/` files across waves or CLI transitions.
 - **Diff Hygiene Guards**: Automated checks flag deleted assertions (`scope_hygiene_warn`), tautological tests (`vacuous_test_warn`), and oversized diffs (`max_diff_lines`).
 - **Local Statistical Drift Bands**: `stigmerig telemetry bands` flags duration and diff-size outliers from SQLite without external telemetry servers.
+- **Post-Ship Friction Capture and Archival**: Repeatable `--friction` flags append workflow papercuts to `friction.jsonl`. `telemetry friction --archive` rotates triaged entries during retrospectives.
+- **Automated L0 and Skill Size Ceilings**: `stigmerig init --check` enforces line, token, and `SKILL.md` byte budgets (`--skills-dir`, `--max-skill-bytes`) before prompt bloat spreads.
 - **Archetype Model Tiering**: `rig.json` assigns stronger models to planning and flags overprovisioned leaf checks (`tier_overprovisioned_alert`).
 - **Scheduled Debt Eviction (`@remove-when`)**: `TRAP-EVG-001` tracks temporary shims and platform targets so obsolete compatibility code gets removed cleanly.
 
@@ -46,6 +48,7 @@ Each decision trades distributed complexity for deterministic local execution an
 - **OpenRig**: Marcus Schwarz ([mvschwarz/openrig](https://github.com/mvschwarz/openrig "repo")) inspired `--rig-dir` isolation, workflow rails, and verification overhead ratios.
 - **Verification Trap Baselines**: Cursor `pstack` ([SKILL.md](https://github.com/cursor/plugins/blob/main/pstack/skills/create-formal-verification-skill/SKILL.md "skill")) and [lacuna-research-mcp](https://github.com/tiptreesystems/lacuna-research-mcp "repo") informed trap baselines and normalized blocker harvesting.
 - **Deterministic Rails and Worktrees**: Anthropic ([Building Effective Agents](https://www.anthropic.com/research/building-effective-agents "essay")) and [affaan-m/ecc](https://github.com/affaan-m/ecc "repo") informed workflow rails and git worktree isolation.
+- **Friction Logs, L0 Ceilings, and Throwaway Migrations**: Kent C. Dodds (*Closing the Agentic Loop*) informed post-ship friction logs and L0 size caps. Justin Poehnelt (*Agent Migrations with ast-grep*) informed pairing throwaway migration skills with shrinking baselines.
 
 ## 3. Scope and Trust Boundary
 

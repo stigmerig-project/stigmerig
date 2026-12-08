@@ -30,8 +30,8 @@ StigmeRig runs locally on the Python 3.10+ standard library so multiple AI codin
 Install StigmeRig from GitHub with `pip` or `uv`:
 
 ```bash
-pip install "git+https://github.com/stigmerig-project/stigmerig.git@v0.2.0"
-uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v0.2.0"
+pip install "git+https://github.com/stigmerig-project/stigmerig.git@v0.2.2"
+uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v0.2.2"
 stigmerig --help
 ```
 
@@ -82,7 +82,7 @@ StigmeRig coordinates cooperative local agents inside a shared repository. It is
 - **Target Scale (`1-5` Engineers)**: Built for small teams and under `50` active tasks on the Python standard library (`dependencies = []`) with zero background daemons.
 - **Excluded Overhead**: Per-task file allowlists (`--allowed-globs`), local HMAC key rotation, lockfile re-hashing, issue-polling mirrors, and embedded vector stores stay external to protect velocity.
 
-## Security and Concurrency Invariants (v0.2.0)
+## Security and Concurrency Invariants (v0.2.2)
 
 StigmeRig enforces operational security and concurrency invariants across all workflows:
 
@@ -101,7 +101,8 @@ StigmeRig enforces operational security and concurrency invariants across all wo
 - **Append-Only Audit Log (SQLite Triggers + Unkeyed SHA-256 Chain)**: Protects `.stigmerig/audit.db` with SHA-256 hash chaining and SQLite `BEFORE UPDATE` and `BEFORE DELETE` triggers.
 - **Review-Queue Backpressure**: Atomic SQLite subqueries throttle builder claims when unreviewed tasks reach `max_pending_review`.
 - **Intentional Friction and 4-Axis PR Rubric**: Blocks self-approval, requires SHA-256 evidence, attaches `high_friction_rubric`, and logs `scope_hygiene_warn` on removed test assertions.
-- **ICM Startup Scaffolding and Sync**: Generates `AGENTS.md`, `CONTEXT.md`, and `.stigmerig/rig.json` with sidecar fallback. Verifies and syncs SHA-256 markers via `--check` and `--sync-icm`.
+- **ICM Startup Scaffolding and Sync**: Generates `AGENTS.md`, `CONTEXT.md`, and `.stigmerig/rig.json` with sidecar fallback. Verifies markers and `AGENTS.md` or `SKILL.md` size ceilings via `--check` (`--max-lines`, `--max-tokens`, `--skills-dir`, `--max-skill-bytes`).
+- **Post-Ship Agent Friction Log (`--friction` / `telemetry friction`)**: Captures tooling papercuts in `.stigmerig/friction.jsonl` on task close and rotates triaged entries via `--archive`.
 - **Composite Anti-Self-Approval Gate**: Blocks direct and aliased self-verification across `seat/agent`, `agent@host`, and `role:agent` identifiers.
 - **Non-Blocking Follow-Up Spawning**: Repeatable `--follow-up` flags on `task done` and `task approve` atomically spawn top-level `FU-` backlog tasks.
 - **Rolling Git Worktree Waves**: Executes 3 to 5 tasks per batch in `.worktrees/<ID>` with archetype commit attribution and `--no-ff` merges.
@@ -132,10 +133,10 @@ stigmerig init
 
 This generates `.stigmerig/rig.json`, initializes SQLite databases, and scaffolds `AGENTS.md` and `CONTEXT.md` onboarding files.
 If `AGENTS.md` already exists, it writes `.stigmerig/AGENTS.stigmerig.md` sidecar instructions to prevent overwriting your existing directives.
-Check bounded `AGENTS.md` SHA-256 markers without SQLite writes, or sync them on existing rigs without opening legacy `audit.db` or creating tables:
+Check bounded `AGENTS.md` markers, L0 limits, or `SKILL.md` byte budgets without SQLite writes. Sync markers via `--sync-icm`:
 
 ```bash
-stigmerig init --check
+stigmerig init --check --max-lines 110 --max-tokens 2000 --skills-dir .agents/skills --max-skill-bytes 12000
 stigmerig init --sync-icm
 ```
 
@@ -203,6 +204,12 @@ stigmerig task approve --id TASK-001 --verifier AgentBeta --follow-up "Add edge 
 
 Each flag atomically spawns a top-level `FU-<ORIGIN>-<SEQ>` `todo` task without blocking parent epic closure.
 
+Log workflow papercuts during `task review`, `task done`, or `task fail` with repeatable `--friction` flags:
+
+```bash
+stigmerig task review --id TASK-001 --agent AgentAlpha --summary "Done" --friction "Missing flag docs"
+```
+
 Verify append-only SHA-256 hash chain integrity:
 
 ```bash
@@ -268,7 +275,10 @@ Export structured metrics as JSON for automated CI gates or dashboards:
 ```bash
 stigmerig telemetry metrics --json
 stigmerig telemetry bands --json
+stigmerig telemetry friction --limit 50 --json
 ```
+
+Rotate triaged papercuts to `.stigmerig/friction.archived.jsonl` during retrospectives with `stigmerig telemetry friction --archive`.
 
 Generate Mermaid sequence diagrams of agent handoffs with `stigmerig telemetry sequence`, or inspect drift tiers with `stigmerig telemetry bands [--json] [--output <path>]`.
 
@@ -321,6 +331,8 @@ stigmerig traps scan . --write-baseline .stigmerig/traps-baseline.json
 stigmerig traps scan . --baseline .stigmerig/traps-baseline.json
 ```
 
+Pair one-off codebase migrations with a temporary migration skill and `--baseline` ratchets. Delete the temporary skill once baseline hits zero.
+
 Check expiring temporary annotations (`@remove-when`) and stale tracked files against configured runtime floors:
 
 ```bash
@@ -350,22 +362,24 @@ Pass `--rig-dir <path>` before any subcommand to target an isolated `.stigmerig`
 
 | Command | Purpose | Key Flags |
 | :--- | :--- | :--- |
-| `stigmerig init` | Initialize SQLite databases, `Task_Board.md`, and check or sync bounded `AGENTS.md` markers. | `--path <dir>`, `--no-icm`, `--check`, `--sync-icm`, `--max-lines`, `--max-tokens` |
+| `stigmerig init` | Initialize SQLite databases, `Task_Board.md`, and check or sync bounded `AGENTS.md` markers and skill budgets. | `--path <dir>`, `--no-icm`, `--check`, `--sync-icm`, `--max-lines`, `--max-tokens`, `--skills-dir`, `--max-skill-bytes` |
 | `stigmerig guide` | Emit L1 capability overviews (`<= 300` tokens) or L2/L3 topic details with `rig.json` policy. | `--tier L1`, `--topic <group>`, `--json` |
 | `stigmerig install` | Scan client surfaces and install, sync, verify, or remove bundled skills. | `--pack`, `--harness`, `--scope`, `--dry-run`, `--apply`, `--sync`, `--check`, `--uninstall`, `--force`, `--json` |
 | `stigmerig task create` | Register a task in `queue.db` and scaffold its Markdown context. | `--id`, `--title`, `--parent`, `--archetype`, `--priority`, `--tags`, `--author` |
 | `stigmerig task list` | Query tasks ordered by priority and creation timestamp. | `--status <todo\|working\|review\|done\|blocked>`, `--parent <id>` |
 | `stigmerig task get` | Inspect full JSON metadata for a single task. | `--id` |
 | `stigmerig task claim` | Acquire an atomic CAS task lease with expiration TTL. | `--id`, `--agent`, `--ttl <seconds>`, `--force-backpressure`, `--json` |
-| `stigmerig task review` | Submit a working task for review with receipts. | `--id`, `--agent`, `--summary`, `--verification-cmd`, `--diffstat`, `--evidence`, `--touched`, `--model`, `--check-code-health` |
+| `stigmerig task review` | Submit a working task for review with receipts and optional friction notes. | `--id`, `--agent`, `--summary`, `--verification-cmd`, `--diffstat`, `--evidence`, `--touched`, `--model`, `--friction`, `--check-code-health` |
 | `stigmerig task approve` | Approve a reviewed task with an independent verifier and optional follow-ups. | `--id`, `--verifier`, `--session-id`, `--evidence`, `--touched`, `--model`, `--follow-up`, `--check-code-health` |
-| `stigmerig task done` | Close a task after independent verification, spawn follow-ups, record advisory diff metrics, and compute next rail step. | `--id`, `--agent`, `--verifier`, `--session-id`, `--evidence`, `--touched`, `--model`, `--diffstat`, `--allow-self-approval`, `--follow-up`, `--check-code-health` |
-| `stigmerig task fail` | Mark a task blocked and deduplicate its blocker signature in `traps.json`. | `--id`, `--agent`, `--reason` |
+| `stigmerig task done` | Close a task after independent verification, spawn follow-ups, record friction or diff metrics, and compute next rail step. | `--id`, `--agent`, `--verifier`, `--session-id`, `--evidence`, `--touched`, `--model`, `--diffstat`, `--allow-self-approval`, `--follow-up`, `--friction`, `--check-code-health` |
+| `stigmerig task fail` | Mark a task blocked and deduplicate its blocker signature in `traps.json`. | `--id`, `--agent`, `--reason`, `--friction` |
 | `stigmerig audit log` | Append a custom SHA-256 hash-chained entry to `audit.db`. | `--task`, `--action`, `--agent`, `--status`, `--payload` |
 | `stigmerig audit verify` | Validate genesis continuity and SHA-256 digests across `audit_log`. | None |
 | `stigmerig board sync` | Regenerate `<rig_dir>/Task_Board.md` from `queue.db`. | None |
 | `stigmerig telemetry sequence` | Emit a Mermaid sequence diagram of recorded agent handoffs. | `--task <id>`, `--output <file>` |
 | `stigmerig telemetry metrics` | Export task durations, Anti-DMV ratios, wave shapes, subtractive `diff_metrics`, and recurring traps. | `--json`, `--output <file>` |
+| `stigmerig telemetry bands` | Evaluate Western Electric control bands across duration and diff metrics. | `--json`, `--output <file>` |
+| `stigmerig telemetry friction` | Export active post-ship friction notes or rotate triaged entries to archive. | `--limit <n>`, `--archive`, `--json`, `--output <file>` |
 | `stigmerig traps` | Seed, register, promote, dismiss, verify, scan traps, and check annotation freshness. | `scan`, `freshness`, `verify`, `seed`, `register`, `promote`, `dismiss`, `--registry`, `--baseline`, `--write-baseline`, `--targets-json`, `--stale-days`, `--fail-on-expired`, `--pack`, `--json` |
 | `stigmerig health` | Run Core-4 polyglot unit size/CC/clone ratchets and dependency cycle topology checks. | `diff`, `scan`, `topology`, `--root`, `--base`, `--fail-on-cycles`, `--max-fan-in`, `--include-lazy-imports`, `--json` |
 | `stigmerig secrets` | Scan repository files, staged changes, or commit history for credential leaks. | `scan`, `--root`, `--staged`, `--paths`, `--git-history`, `--json` |

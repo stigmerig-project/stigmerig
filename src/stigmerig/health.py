@@ -7,6 +7,7 @@ import ast
 from collections import defaultdict
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -564,9 +565,10 @@ def audit_git_diff(
     }
 
 
-def compute_git_churn(repo_root: str | Path, days: int = 14) -> dict[str, Any]:
+def compute_git_churn(repo_root: str | Path, days: int = 14, **options: Any) -> dict[str, Any]:
     """Summarize recent per-file git churn within the trailing day window."""
     root = Path(repo_root).resolve()
+    parts, prefs, sentinels = _build_filter_sets(options)
     res = _run_git(root, ["log", f"--since={int(days)}.days", "--numstat", "--pretty=format:COMMIT:%H"])
     files: dict[str, dict[str, Any]] = {}
     commits = 0
@@ -574,12 +576,14 @@ def compute_git_churn(repo_root: str | Path, days: int = 14) -> dict[str, Any]:
         if line.startswith("COMMIT:"):
             commits += 1
             continue
-        parts = line.split("\t")
-        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
-            rec = files.setdefault(parts[2], {"commits": 0, "added": 0, "deleted": 0})
+        parts_row = line.split("\t")
+        if len(parts_row) == 3 and parts_row[0].isdigit() and parts_row[1].isdigit():
+            if _path_blocked(root, parts_row[2].replace("\\", "/"), parts, prefs, sentinels):
+                continue
+            rec = files.setdefault(parts_row[2], {"commits": 0, "added": 0, "deleted": 0})
             rec["commits"] += 1
-            rec["added"] += int(parts[0])
-            rec["deleted"] += int(parts[1])
+            rec["added"] += int(parts_row[0])
+            rec["deleted"] += int(parts_row[1])
     top = sorted(files.items(), key=lambda kv: (kv[1]["commits"], kv[1]["added"] + kv[1]["deleted"]), reverse=True)[:15]
     return {"days": int(days), "commits_scanned": commits, "top_churn_files": [{"path": p, **m} for p, m in top]}
 
@@ -635,10 +639,50 @@ def validate_health_cli_args(args: argparse.Namespace, parser: argparse.Argument
         parser.error("health requires a subcommand: diff, scan, or topology")
 
 
+def _resolve_health_rig_dir(args: argparse.Namespace, root_path: Path) -> Path:
+    """Resolve .stigmerig directory from CLI, env, or target root ancestry."""
+    from stigmerig.db import resolve_rig_dir
+
+    explicit = getattr(args, "rig_dir", None) or os.environ.get("STIGMERIG_ROOT")
+    if explicit:
+        return resolve_rig_dir(explicit)
+    start = root_path if root_path.is_dir() else root_path.parent
+    for anc in (start, *start.parents):
+        if (anc / ".stigmerig" / "rig.json").is_file():
+            return anc / ".stigmerig"
+    return resolve_rig_dir(None)
+
+
+def _load_health_rig_defaults(args: argparse.Namespace, root_path: Path) -> tuple[dict[str, Any], Path]:
+    """Load rig scan exclusions and sentinel defaults for health subcommands."""
+    from stigmerig.db import load_rig_config
+
+    rig_dir = _resolve_health_rig_dir(args, root_path)
+    cfg = load_rig_config(rig_dir)
+    return (
+        {
+            "extra_pruned_dirs": (*cfg["scan"]["exclude_dirs"], *cfg["scan"]["exclude_rel_prefixes"]),
+            "sentinel_files": cfg["scan"]["sentinel_files"],
+        },
+        rig_dir.parent.resolve(),
+    )
+
+
+def _single_file_blocked(file_path: Path, base_root: Path, opts: dict[str, Any]) -> bool:
+    """Return True if a single target file is blocked by prune rules or sentinel files."""
+    parts, prefs, sentinels = _build_filter_sets(opts)
+    if file_path.is_relative_to(base_root):
+        return _path_blocked(base_root, file_path.relative_to(base_root).as_posix(), parts, prefs, sentinels)
+    return any(p.lower() in parts for p in file_path.parts[:-1]) or any(
+        (anc / s).is_file() for anc in file_path.parents for s in sentinels
+    )
+
+
 def run_health_command(args: argparse.Namespace) -> int:
     """Execute `stigmerig health` subcommand and return CLI exit code."""
     cmd = getattr(args, "health_command", "")
     if cmd == "diff":
+        defaults, _ = _load_health_rig_defaults(args, Path(args.root).resolve())
         res = audit_git_diff(
             args.root,
             base_ref=args.base,
@@ -647,6 +691,7 @@ def run_health_command(args: argparse.Namespace) -> int:
             max_cc=args.max_cc,
             max_params=args.max_params,
             min_clone_stmts=args.min_clone_stmts,
+            **defaults,
         )
         return _emit_result(res, bool(getattr(args, "json", False)))
     if cmd == "scan":
@@ -659,7 +704,12 @@ def run_health_command(args: argparse.Namespace) -> int:
 def _run_scan(args: argparse.Namespace) -> int:
     """Scan all source files under args.root against ceilings and cross-module clones."""
     root = Path(args.root).resolve()
-    files = [root] if root.is_file() else _collect_scan_files(root)
+    defaults, base_root = _load_health_rig_defaults(args, root)
+    files = (
+        ([] if _single_file_blocked(root, base_root, defaults) else [root])
+        if root.is_file()
+        else _collect_scan_files(root, defaults)
+    )
     violations: list[dict[str, Any]] = []
     max_cc, units_checked = 0, 0
     limits = {"max_loc": args.max_loc, "max_cc": args.max_cc, "max_params": args.max_params}
@@ -678,26 +728,32 @@ def _run_scan(args: argparse.Namespace) -> int:
         "max_unit_cc": max_cc,
     }
     if int(getattr(args, "churn_days", 0)) > 0:
-        payload["churn"] = compute_git_churn(root if root.is_dir() else root.parent, days=args.churn_days)
+        payload["churn"] = compute_git_churn(root if root.is_dir() else root.parent, days=args.churn_days, **defaults)
     return _emit_result(payload, bool(getattr(args, "json", False)))
 
 
-def _collect_scan_files(root: Path) -> list[Path]:
+def _collect_scan_files(root: Path, opts: dict[str, Any] | None = None) -> list[Path]:
     """Collect non-pruned Core-4 source files under root."""
-    pruned = {p.lower() for p in DEFAULT_PRUNED_DIRS}
+    parts, prefs, sentinels = _build_filter_sets(opts or {})
     files: list[Path] = []
     for p in sorted(root.rglob("*")):
         if not p.is_file() or p.suffix.lower() not in CODE_HEALTH_EXTENSIONS:
             continue
         rel = p.relative_to(root).as_posix()
-        if not _is_pruned(rel, pruned, ()):
+        if not _path_blocked(root, rel, parts, prefs, sentinels):
             files.append(p)
     return files
 
 
 def _run_topology(args: argparse.Namespace) -> int:
     """Run polyglot topology analysis and enforce optional cycle/fan-in gates."""
-    graph, _ = build_polyglot_topology(args.root, include_lazy_imports=bool(args.include_lazy_imports))
+    defaults, _ = _load_health_rig_defaults(args, Path(args.root).resolve())
+    graph, _ = build_polyglot_topology(
+        args.root,
+        include_lazy_imports=bool(args.include_lazy_imports),
+        extra_pruned_dirs=defaults["extra_pruned_dirs"],
+        sentinel_files=defaults["sentinel_files"],
+    )
     metrics = compute_topology_metrics(graph)
     max_fan = max(metrics["in_degree"].values(), default=0)
     cycle_fail = bool(args.fail_on_cycles) and len(metrics["cycles"]) > 0
