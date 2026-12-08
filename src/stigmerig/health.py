@@ -419,7 +419,7 @@ def _build_filter_sets(opts: dict[str, Any]) -> tuple[set[str], tuple[str, ...],
             prefs.append(norm)
         elif norm:
             parts.add(norm)
-    sentinels = {str(s).lower() for s in opts.get("sentinel_files", ()) if s}
+    sentinels = {str(s) for s in opts.get("sentinel_files", ()) if s}
     return parts, tuple(prefs), sentinels
 
 

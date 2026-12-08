@@ -204,3 +204,13 @@ def test_health_topology_excludes_cycles_in_rig_exclusions(
     assert payload["cycles"] == []
     assert payload["total_nodes"] == 2
     assert payload["total_edges"] == 1
+
+
+def test_build_filter_sets_preserves_sentinel_filename_case() -> None:
+    """Sentinel filenames preserve exact case so case-sensitive filesystems match markers."""
+    from stigmerig import health
+
+    _, _, sentinels = health._build_filter_sets(
+        {"sentinel_files": ["SKIP_SCAN.marker", "DO_NOT_READ_UNLESS_REQUESTED.md"]}
+    )
+    assert sentinels == {"SKIP_SCAN.marker", "DO_NOT_READ_UNLESS_REQUESTED.md"}
