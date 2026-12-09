@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
-from stigmerig.db import TASK_ID_PATTERN, StigmeRigDB, _atomic_write_text, _is_self_approval, parse_diffstat_metrics, resolve_rig_dir
+from stigmerig.db import TASK_ID_PATTERN, StigmeRigDB, _atomic_write_text, _is_self_approval, build_health_waiver_request, parse_diffstat_metrics, resolve_rig_dir
 from stigmerig.traps import add_traps_parser, run_traps_command, validate_traps_cli_args
 
 VALID_TASK_STATUSES = frozenset({"todo", "working", "review", "done", "blocked", "cancelled", "canceled", "archived"})
@@ -108,23 +108,59 @@ def _bad_part(part: str, *, out: bool = False) -> bool:
     return s == ".git" or (out and (s in {".worktrees", ".env"} or s.startswith(".env.")))
 
 
-def _validate_cli_args(args: argparse.Namespace) -> None:
-    """Validate CLI flag invariants before filesystem or database access."""
+def _validate_health_waiver_cli_args(args: argparse.Namespace) -> None:
+    """Validate --health-waiver flags on task review and reject them on task done."""
+    cmd, sub = getattr(args, "command", None), getattr(args, "subcommand", None)
+    if cmd != "task" or sub not in ("done", "review"):
+        return
+    hw = getattr(args, "health_waiver", None)
+    wr = getattr(args, "waiver_reason", None)
+    wp = getattr(args, "waiver_payback", None)
+    if hw is None and wr is None and wp is None:
+        return
+    if sub == "done" or getattr(args, "allow_self_approval", False):
+        raise ValueError("Health waivers are forbidden on 'task done' or with --allow-self-approval")
+    build_health_waiver_request(hw, wr, wp)
+
+
+def _validate_task_done_and_list_cli_args(args: argparse.Namespace) -> None:
+    """Validate task list status and task done anti-self-approval / waiver rules."""
+    cmd, sub = getattr(args, "command", None), getattr(args, "subcommand", None)
+    if cmd == "task" and sub == "list" and getattr(args, "status", None) is not None and args.status not in VALID_TASK_STATUSES:
+        raise ValueError(f"Invalid --status '{args.status}'; must be one of {sorted(VALID_TASK_STATUSES)}")
+    if cmd == "task" and sub == "done" and not getattr(args, "allow_self_approval", False):
+        if getattr(args, "verifier", None) is None:
+            raise ValueError("Independent --verifier is required unless --allow-self-approval is set")
+        if _is_self_approval(getattr(args, "agent", None), args.verifier):
+            raise ValueError(f"Self-approval forbidden: --verifier '{args.verifier}' matches --agent '{args.agent}'")
+    _validate_health_waiver_cli_args(args)
+
+
+_SCALAR_CLI_FIELDS: Tuple[str, ...] = (
+    "title", "agent", "reason", "action", "status", "parent", "author", "archetype",
+    "verifier", "session_id", "model", "output", "summary", "verification_cmd",
+    "diffstat", "skills_dir",
+)
+_CTRL_WS_FIELDS: frozenset[str] = frozenset({
+    "title", "reason", "payload", "positive_fixture", "negative_fixture",
+    "remediation", "forbidden", "summary", "verification_cmd", "diffstat",
+})
+
+
+def _validate_cli_char_invariants(args: argparse.Namespace) -> None:
+    """Reject NUL bytes and control characters across raw CLI string arguments."""
     for name, val in vars(args).items():
         for item in (val if isinstance(val, (list, tuple)) else (val,)):
             if isinstance(item, (str, os.PathLike)):
                 s_item = str(os.fspath(item))
                 if "\x00" in s_item:
                     raise ValueError(f"--{name.replace('_', '-')} must not contain embedded NUL bytes")
-                if name not in ("id", "task", "parent") and _has_ctrl(s_item, allow_ws=name in ("title", "reason", "payload", "positive_fixture", "negative_fixture", "remediation", "forbidden", "summary", "verification_cmd", "diffstat")):
+                if name not in ("id", "task", "parent") and _has_ctrl(s_item, allow_ws=name in _CTRL_WS_FIELDS):
                     raise ValueError(f"--{name.replace('_', '-')} must not contain control or non-printable Unicode characters")
-    dir_checks = [(f"--{f.replace('_', '-')}", getattr(args, f, None)) for f in ("rig_dir", "path")]
-    env_root = os.environ.get("STIGMERIG_ROOT") if dir_checks[0][1] is None and dir_checks[1][1] is None else None
-    if env_root is not None:
-        dir_checks.append(("STIGMERIG_ROOT", env_root))
-    for flag, raw_dir in dir_checks:
-        if raw_dir is not None and (not (raw_str := str(os.fspath(raw_dir))).strip() or _has_ctrl(raw_str)):
-            raise ValueError(f"{flag} must not be empty, whitespace, or contain control characters")
+
+
+def _validate_cli_numeric_and_scalar_fields(args: argparse.Namespace) -> None:
+    """Validate ttl, priority, limit, max_skill_bytes, diffstat, tags, and non-empty scalars."""
     ttl = getattr(args, "ttl", None)
     if ttl is not None:
         if isinstance(ttl, bool) or ttl <= 0:
@@ -136,21 +172,14 @@ def _validate_cli_args(args: argparse.Namespace) -> None:
     priority = getattr(args, "priority", None)
     if priority is not None and (isinstance(priority, bool) or not isinstance(priority, int) or not (-(1 << 63) <= priority <= (1 << 63) - 1)):
         raise ValueError("--priority must be a 64-bit signed integer")
-    for field in ("title", "agent", "reason", "action", "status", "parent", "author", "archetype", "verifier", "session_id", "model", "output", "summary", "verification_cmd", "diffstat", "skills_dir"):
+    for field in _SCALAR_CLI_FIELDS:
         val = getattr(args, field, None)
         if val is not None and not str(os.fspath(val) if isinstance(val, os.PathLike) else val).strip():
             raise ValueError(f"--{field.replace('_', '-')} must not be empty or whitespace")
-    friction_notes = getattr(args, "friction_notes", None)
-    if friction_notes is not None:
-        if not isinstance(friction_notes, (list, tuple)) or not friction_notes:
-            raise ValueError("--friction must be a non-empty list of notes")
-        if len(friction_notes) > 10:
-            raise ValueError("--friction supports at most 10 items per invocation")
-        for note in friction_notes:
-            if not isinstance(note, str) or not note.strip() or _has_ctrl(note, allow_ws=False):
-                raise ValueError("--friction notes must be non-empty single-line printable strings")
-            if len(note.strip()) > 500:
-                raise ValueError("--friction notes must not exceed 500 characters")
+
+
+def _validate_cli_limits_and_tags(args: argparse.Namespace) -> None:
+    """Validate limit, max_skill_bytes, done diffstat, and comma-separated tags."""
     limit_val = getattr(args, "limit", None)
     if limit_val is not None and (isinstance(limit_val, bool) or not isinstance(limit_val, int) or limit_val <= 0):
         raise ValueError("--limit must be a positive integer (> 0)")
@@ -163,6 +192,31 @@ def _validate_cli_args(args: argparse.Namespace) -> None:
     tags = getattr(args, "tags", None)
     if tags is not None and any(not part.strip() for part in tags.split(",")):
         raise ValueError("--tags must not be empty or contain whitespace-only entries")
+
+
+def _validate_note_string_list(notes: Any, flag: str, item_noun: str, max_len: int) -> None:
+    """Validate a bounded list of single-line printable note or title strings."""
+    if not isinstance(notes, (list, tuple)) or not notes:
+        raise ValueError(f"--{flag} must be a non-empty list of {item_noun}s")
+    if len(notes) > 10:
+        raise ValueError(f"--{flag} supports at most 10 items per invocation")
+    for item in notes:
+        if not isinstance(item, str) or not item.strip() or _has_ctrl(item, allow_ws=False):
+            raise ValueError(f"--{flag} {item_noun}s must be non-empty single-line printable strings")
+        if len(item.strip()) > max_len:
+            raise ValueError(f"--{flag} {item_noun}s must not exceed {max_len} characters")
+
+
+def _validate_cli_note_lists(args: argparse.Namespace) -> None:
+    """Validate --friction and --follow-up note lists."""
+    if (friction_notes := getattr(args, "friction_notes", None)) is not None:
+        _validate_note_string_list(friction_notes, "friction", "note", 500)
+    if (follow_ups := getattr(args, "follow_ups", None)) is not None:
+        _validate_note_string_list(follow_ups, "follow-up", "title", 240)
+
+
+def _validate_cli_path_lists(args: argparse.Namespace) -> list[str]:
+    """Validate raw --evidence and --touched path strings and return normalized evidence strings."""
     evidence = getattr(args, "evidence", None)
     ev_strs: list[str] = []
     if evidence is not None:
@@ -172,17 +226,6 @@ def _validate_cli_args(args: argparse.Namespace) -> None:
         ev_strs = [str(os.fspath(item)) for item in items]
         if any(_has_ctrl(s) for s in ev_strs):
             raise ValueError("--evidence must not contain CR/LF, control, or ANSI escape characters")
-    follow_ups = getattr(args, "follow_ups", None)
-    if follow_ups is not None:
-        if not isinstance(follow_ups, (list, tuple)) or not follow_ups:
-            raise ValueError("--follow-up must be a non-empty list of titles")
-        if len(follow_ups) > 10:
-            raise ValueError("--follow-up supports at most 10 items per invocation")
-        for item in follow_ups:
-            if not isinstance(item, str) or not item.strip() or _has_ctrl(item, allow_ws=False):
-                raise ValueError("--follow-up titles must be non-empty single-line printable strings")
-            if len(item.strip()) > 240:
-                raise ValueError("--follow-up titles must not exceed 240 characters")
     touched_paths = getattr(args, "touched_paths", None)
     if touched_paths is not None:
         if not isinstance(touched_paths, (list, tuple)) or not touched_paths or any(
@@ -192,81 +235,147 @@ def _validate_cli_args(args: argparse.Namespace) -> None:
             raise ValueError("--touched must not be empty or whitespace")
         if any(_has_ctrl(str(os.fspath(item))) for item in touched_paths):
             raise ValueError("--touched must not contain control or non-printable Unicode characters")
+    return ev_strs
+
+
+def _validate_cli_task_ids(args: argparse.Namespace) -> None:
+    """Validate --id, --task, and --parent identifier formats and non-self-parent."""
     for id_field in ("id", "task", "parent"):
         tid = getattr(args, id_field, None)
         if tid is not None and (not isinstance(tid, str) or _has_ctrl(tid) or not TASK_ID_PATTERN.fullmatch(tid)):
             raise ValueError(f"Invalid task_id '{tid}': must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$")
     if getattr(args, "parent", None) is not None and getattr(args, "parent", None) == getattr(args, "id", None):
         raise ValueError("--parent must not equal --id")
+
+
+def _validate_cli_init_flags(args: argparse.Namespace) -> None:
+    """Reject incompatible init CLI flag combinations."""
+    check_flag = bool(getattr(args, "check", False))
+    sync_flag = bool(getattr(args, "sync_icm", False))
+    no_icm_flag = bool(getattr(args, "no_icm", False))
+    if check_flag and sync_flag:
+        raise ValueError("Cannot combine --check with --sync-icm")
+    if no_icm_flag and (check_flag or sync_flag):
+        raise ValueError("Cannot combine --no-icm with --check or --sync-icm")
+
+
+def _validate_cli_command_flags(args: argparse.Namespace) -> None:
+    """Validate task IDs, init flag combinations, STIGMERIG_MODEL, and audit log fields."""
+    _validate_cli_task_ids(args)
     cmd, sub = getattr(args, "command", None), getattr(args, "subcommand", None)
     if cmd == "init":
-        check_flag = bool(getattr(args, "check", False))
-        sync_flag = bool(getattr(args, "sync_icm", False))
-        no_icm_flag = bool(getattr(args, "no_icm", False))
-        if check_flag and sync_flag:
-            raise ValueError("Cannot combine --check with --sync-icm")
-        if no_icm_flag and (check_flag or sync_flag):
-            raise ValueError("Cannot combine --no-icm with --check or --sync-icm")
+        _validate_cli_init_flags(args)
     if cmd == "task" and sub in ("done", "review", "approve") and getattr(args, "model", None) is None:
         if (env_m := os.environ.get("STIGMERIG_MODEL")) is not None and env_m != "" and (not env_m.strip() or _has_ctrl(env_m)):
             raise ValueError("STIGMERIG_MODEL must not be empty, whitespace, or contain control characters")
     if ":" in (getattr(args, "action", None) or "") or (cmd == "audit" and ":" in (getattr(args, "status", None) or "")):
         raise ValueError("audit log --action and --status must not contain ':'")
-    if cmd == "task" and sub == "list" and getattr(args, "status", None) is not None and args.status not in VALID_TASK_STATUSES:
-        raise ValueError(f"Invalid --status '{args.status}'; must be one of {sorted(VALID_TASK_STATUSES)}")
-    if cmd == "task" and sub == "done" and not getattr(args, "allow_self_approval", False):
-        if getattr(args, "verifier", None) is None:
-            raise ValueError("Independent --verifier is required unless --allow-self-approval is set")
-        if _is_self_approval(getattr(args, "agent", None), args.verifier):
-            raise ValueError(f"Self-approval forbidden: --verifier '{args.verifier}' matches --agent '{args.agent}'")
+
+
+def _collect_cli_dir_checks(args: argparse.Namespace) -> list[tuple[str, Any]]:
+    """Collect active rig/path/env directory inputs and enforce basic non-empty charset rules."""
+    dir_checks = [(f"--{f.replace('_', '-')}", getattr(args, f, None)) for f in ("rig_dir", "path")]
+    env_root = os.environ.get("STIGMERIG_ROOT") if dir_checks[0][1] is None and dir_checks[1][1] is None else None
+    if env_root is not None:
+        dir_checks.append(("STIGMERIG_ROOT", env_root))
+    for flag, raw_dir in dir_checks:
+        if raw_dir is not None and (not (raw_str := str(os.fspath(raw_dir))).strip() or _has_ctrl(raw_str)):
+            raise ValueError(f"{flag} must not be empty, whitespace, or contain control characters")
     if dir_checks[0][1] is None and dir_checks[1][1] is None and env_root is None:
         cwd_rig = str(Path.cwd() / ".stigmerig")
         if not cwd_rig.strip() or _has_ctrl(cwd_rig):
             raise ValueError(".stigmerig must not be empty, whitespace, or contain control characters")
         dir_checks.append((".stigmerig", cwd_rig))
+    return dir_checks
+
+
+def _validate_single_cli_dir(flag: str, raw_dir: Any) -> Path:
+    """Resolve one directory target and reject .git or non-directory traversals."""
+    raw_str = str(os.fspath(raw_dir))
+    dir_path, abs_dir = Path(raw_str), Path(os.path.abspath(raw_str))
+    res_dir, anc_res = dir_path.resolve(), tuple(a.resolve() for a in dir_path.parents)
+    if any(_bad_part(p) for c in (dir_path, abs_dir, res_dir, *anc_res) for p in c.parts):
+        raise ValueError(f"{flag} '{dir_path}' must not target or traverse inside '.git'")
+    if any((a.exists() or _is_link(a)) and not a.is_dir() for a in (dir_path, *dir_path.parents, abs_dir, *abs_dir.parents, res_dir, *res_dir.parents)):
+        raise ValueError(f"{flag} '{dir_path}' targets or traverses an existing non-directory file")
+    return res_dir
+
+
+def _resolve_and_check_cli_dirs(args: argparse.Namespace) -> Path:
+    """Resolve rig/path directories and reject .git or non-directory traversals."""
     res_dir: Optional[Path] = None
-    for flag, raw_dir in dir_checks:
+    for flag, raw_dir in _collect_cli_dir_checks(args):
         if raw_dir is not None:
-            raw_str = str(os.fspath(raw_dir))
-            dir_path, abs_dir = Path(raw_str), Path(os.path.abspath(raw_str))
-            res_dir, anc_res = dir_path.resolve(), tuple(a.resolve() for a in dir_path.parents)
-            if any(_bad_part(p) for c in (dir_path, abs_dir, res_dir, *anc_res) for p in c.parts):
-                raise ValueError(f"{flag} '{dir_path}' must not target or traverse inside '.git'")
-            if any((a.exists() or _is_link(a)) and not a.is_dir() for a in (dir_path, *dir_path.parents, abs_dir, *abs_dir.parents, res_dir, *res_dir.parents)):
-                raise ValueError(f"{flag} '{dir_path}' targets or traverses an existing non-directory file")
+            res_dir = _validate_single_cli_dir(flag, raw_dir)
     assert res_dir is not None
-    if ev_strs:
-        ws_root, ev_keys = res_dir.parent, []
-        ws_ancs = {ws_root, *ws_root.parents}
-        for raw_ev in ev_strs:
-            ev_p = Path(raw_ev)
-            cand = ev_p if ev_p.is_absolute() else ws_root / ev_p
-            abs_cand = Path(os.path.abspath(str(cand)))
-            if _is_link(cand) or _is_link(abs_cand) or any(_is_link(a) for a in (*cand.parents, *abs_cand.parents) if a not in ws_ancs):
-                raise ValueError(f"--evidence path '{raw_ev}' must not be or traverse a symlink or junction")
-            ev_res = cand.resolve()
-            anc_res: list[Path] = []
-            for a in cand.parents:
-                if a in ws_ancs:
-                    continue
-                r = a.resolve()
-                if ".." not in a.parts and r in ws_ancs:
-                    continue
-                anc_res.append(r)
-            if ev_res == ws_root or not ev_res.is_relative_to(ws_root) or (".." in ev_p.parts and any(not r.is_relative_to(ws_root) for r in anc_res)):
-                raise ValueError(f"--evidence path '{raw_ev}' escapes workspace root '{ws_root}'")
-            sub_ancs = [r for r in anc_res if r != ws_root and r.is_relative_to(ws_root)]
-            if ev_res.is_relative_to(res_dir) or any(a.is_relative_to(res_dir) for a in sub_ancs):
-                raise ValueError(f"--evidence path '{raw_ev}' must not target active rig '{res_dir}'")
-            rel_parts = (*(p for c in (ev_res, *sub_ancs) for p in c.relative_to(ws_root).parts), *(() if ev_p.is_absolute() else ev_p.parts))
-            if any(_bad_part(p, out=True) or (s := p.rstrip(". ").lower()) == ".stigmerig" or s.startswith(".env") for p in rel_parts) or ev_res.name.lower().startswith(("queue.db", "audit.db")):
-                raise ValueError(f"--evidence path '{raw_ev}' targets denied path ('.git', '.worktrees', '.env*', or rig state)")
-            ev_keys.append(os.path.normcase(str(ev_res)))
-        if len(set(ev_keys)) != len(ev_keys):
-            raise ValueError("Duplicate --evidence paths resolving to the same target are not allowed")
+    return res_dir
+
+
+def _collect_resolved_ancestors(cand: Path, ws_ancs: set[Path]) -> list[Path]:
+    """Resolve non-workspace ancestor directories of an evidence candidate."""
+    anc_res: list[Path] = []
+    for anc in cand.parents:
+        if anc in ws_ancs:
+            continue
+        resolved = anc.resolve()
+        if ".." not in anc.parts and resolved in ws_ancs:
+            continue
+        anc_res.append(resolved)
+    return anc_res
+
+
+def _check_evidence_target_scope(
+    raw_ev: str,
+    ev_p: Path,
+    ev_res: Path,
+    anc_res: list[Path],
+    res_dir: Path,
+    ws_root: Path,
+) -> str:
+    """Verify resolved evidence path stays inside workspace and outside denied locations."""
+    if ev_res == ws_root or not ev_res.is_relative_to(ws_root) or (".." in ev_p.parts and any(not r.is_relative_to(ws_root) for r in anc_res)):
+        raise ValueError(f"--evidence path '{raw_ev}' escapes workspace root '{ws_root}'")
+    sub_ancs = [r for r in anc_res if r != ws_root and r.is_relative_to(ws_root)]
+    if ev_res.is_relative_to(res_dir) or any(a.is_relative_to(res_dir) for a in sub_ancs):
+        raise ValueError(f"--evidence path '{raw_ev}' must not target active rig '{res_dir}'")
+    rel_parts = (*(p for c in (ev_res, *sub_ancs) for p in c.relative_to(ws_root).parts), *(() if ev_p.is_absolute() else ev_p.parts))
+    if any(_bad_part(p, out=True) or (s := p.rstrip(". ").lower()) == ".stigmerig" or s.startswith(".env") for p in rel_parts) or ev_res.name.lower().startswith(("queue.db", "audit.db")):
+        raise ValueError(f"--evidence path '{raw_ev}' targets denied path ('.git', '.worktrees', '.env*', or rig state)")
+    return os.path.normcase(str(ev_res))
+
+
+def _validate_cli_evidence_paths(ev_strs: list[str], res_dir: Path) -> None:
+    """Validate --evidence paths stay inside workspace root and outside denied/rig dirs."""
+    if not ev_strs:
+        return
+    ws_root, ev_keys = res_dir.parent, []
+    ws_ancs = {ws_root, *ws_root.parents}
+    for raw_ev in ev_strs:
+        ev_p = Path(raw_ev)
+        cand = ev_p if ev_p.is_absolute() else ws_root / ev_p
+        abs_cand = Path(os.path.abspath(str(cand)))
+        if _is_link(cand) or _is_link(abs_cand) or any(_is_link(a) for a in (*cand.parents, *abs_cand.parents) if a not in ws_ancs):
+            raise ValueError(f"--evidence path '{raw_ev}' must not be or traverse a symlink or junction")
+        anc_res = _collect_resolved_ancestors(cand, ws_ancs)
+        ev_keys.append(_check_evidence_target_scope(raw_ev, ev_p, cand.resolve(), anc_res, res_dir, ws_root))
+    if len(set(ev_keys)) != len(ev_keys):
+        raise ValueError("Duplicate --evidence paths resolving to the same target are not allowed")
+
+
+def _validate_cli_args(args: argparse.Namespace) -> None:
+    """Validate CLI flag invariants before filesystem or database access."""
+    _validate_cli_char_invariants(args)
+    _validate_cli_numeric_and_scalar_fields(args)
+    _validate_cli_limits_and_tags(args)
+    _validate_cli_note_lists(args)
+    ev_strs = _validate_cli_path_lists(args)
+    _validate_cli_command_flags(args)
+    _validate_task_done_and_list_cli_args(args)
+    res_dir = _resolve_and_check_cli_dirs(args)
+    _validate_cli_evidence_paths(ev_strs, res_dir)
     if getattr(args, "output", None) is not None:
         _write_output(args.output, None, res_dir)
-    if cmd == "traps":
+    if getattr(args, "command", None) == "traps":
         validate_traps_cli_args(args, res_dir)
 
 
@@ -302,91 +411,169 @@ def _claim_failure_reason(rig: StigmeRigDB, task_id: str, agent: str) -> str:
     return f"active lease held by '{h}' until {lu}" if h and h != agent and lu and lu >= datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") else "CAS version conflict"
 
 
+def _is_owned_worktree_admin(adm: Path, wt: Path, is_link_fn: Any) -> bool:
+    """Return True if gitdir admin folder belongs to worktree path wt."""
+    if not (adm.exists() or is_link_fn(adm)):
+        return False
+    gf = adm / "gitdir"
+    if not (gf.exists() or is_link_fn(gf)):
+        return True
+    try:
+        raw = gf.read_text(encoding="utf-8", errors="replace").strip() if gf.is_file() and not is_link_fn(gf) else ""
+        return bool(raw) and os.path.normcase(str((adm / raw).resolve())) == os.path.normcase(str((wt / ".git").resolve()))
+    except (OSError, ValueError):
+        return False
+
+
+def _parse_worktree_porcelain(porcelain: str) -> list[tuple[str, Path, str, bool, bool]]:
+    """Parse `git worktree list --porcelain` blocks into normalized rows."""
+    return [
+        (
+            os.path.normcase(str((p := Path(lns[0][9:])).resolve())),
+            p,
+            next((ln[7:] for ln in lns[1:] if ln.startswith("branch ")), ""),
+            any(ln == "locked" or ln.startswith("locked ") for ln in lns[1:]),
+            any(ln == "prunable" or ln.startswith("prunable ") for ln in lns[1:]),
+        )
+        for blk in porcelain.replace("\r\n", "\n").strip().split("\n\n")
+        if (lns := [ln for ln in blk.splitlines() if ln]) and lns[0].startswith("worktree ")
+    ]
+
+
+def _collect_task_worktree_gitdirs(wt_path: Path, adm_gd: Path, own_adm: bool) -> list[Path]:
+    """Return unique gitdir paths associated with a worktree candidate."""
+    from stigmerig.wave import _git_dir, _is_reparse_link
+
+    gds: list[Path] = [adm_gd] if own_adm else []
+    git_entry = wt_path / ".git"
+    if wt_path.is_dir() and not _is_reparse_link(wt_path) and not _is_reparse_link(git_entry) and git_entry.exists():
+        gd = _git_dir(wt_path)
+        if gd not in gds:
+            gds.append(gd)
+    return gds
+
+
+def _is_worktree_locked_or_busy(wt_key: str, locked_keys: set[str], gds: list[Path]) -> bool:
+    """Return True if a worktree candidate is locked or has an in-progress git operation."""
+    from stigmerig.wave import _in_progress_git_op, _is_reparse_link
+
+    if wt_key in locked_keys:
+        return True
+    return any((gd / "locked").exists() or _is_reparse_link(gd / "locked") or _in_progress_git_op(gd) for gd in gds)
+
+
+def _collect_prune_candidates(
+    tasks: Sequence[Mapping[str, Any]],
+    mgr: Any,
+    gd_wts: Path,
+    wt_rows: list[tuple[str, Path, str, bool, bool]],
+) -> tuple[list[tuple[str, str, Path, bool]], set[str]]:
+    """Collect terminal task worktree candidates safe to prune."""
+    from stigmerig.wave import TERMINAL_STATUSES, _is_reparse_link
+
+    protected = {tid.strip().upper() for t in tasks if isinstance(tid := t.get("id"), str) and t.get("status") not in TERMINAL_STATUSES}
+    wt_keys, locked_keys = {k for k, *_ in wt_rows}, {k for k, _, _, lck, _ in wt_rows if lck}
+    term_ids = dict.fromkeys(
+        tid for t in tasks
+        if isinstance(tid := t.get("id"), str) and TASK_ID_PATTERN.fullmatch(tid) and t.get("status") in TERMINAL_STATUSES and tid.upper() not in protected
+    )
+    candidates: list[tuple[str, str, Path, bool]] = []
+    pruned_keys: set[str] = set()
+    for tid in term_ids:
+        clean_id, wt_path = mgr._resolve_worktree_target(tid)
+        wt_key, adm_gd = os.path.normcase(str(wt_path)), gd_wts / clean_id
+        own_adm = _is_owned_worktree_admin(adm_gd, wt_path, _is_reparse_link)
+        gds = _collect_task_worktree_gitdirs(wt_path, adm_gd, own_adm)
+        if _is_worktree_locked_or_busy(wt_key, locked_keys, gds):
+            continue
+        has_wt = wt_path.exists() or _is_reparse_link(wt_path) or own_adm or wt_key in wt_keys
+        if has_wt:
+            pruned_keys.add(wt_key)
+        candidates.append((tid, clean_id, wt_path, has_wt))
+    return candidates, pruned_keys
+
+
+def _collect_active_worktree_refs(
+    mgr: Any,
+    wt_rows: list[tuple[str, Path, str, bool, bool]],
+    pruned_keys: set[str],
+) -> set[str]:
+    """Return branch refs currently checked out or rebased in remaining worktrees."""
+    from stigmerig.wave import _git_dir, _is_reparse_link, _symbolic_head
+
+    active_refs = {_symbolic_head(mgr.repo_root)} - {""}
+    for k, p, br, lck, prn in wt_rows:
+        if k not in pruned_keys and (not prn or lck):
+            if br:
+                active_refs.add(br)
+            if p.is_dir() and not _is_reparse_link(p) and not _is_reparse_link(p / ".git") and (p / ".git").exists():
+                wgd = _git_dir(p)
+                active_refs.update(r for s in ("rebase-merge", "rebase-apply") if (hn := wgd / s / "head-name").is_file() and (r := hn.read_text(encoding="utf-8").strip()))
+    return active_refs
+
+
+def _remove_pruned_worktree(mgr: Any, gd_wts: Path, tid: str, clean_id: str, wt_path: Path) -> bool:
+    """Remove a single worktree and report True when directory and admin dir are gone."""
+    from stigmerig.wave import _is_reparse_link
+
+    mgr.remove_worktree(tid, delete_branch=False)
+    return not wt_path.exists() and not _is_reparse_link(wt_path) and not _is_owned_worktree_admin(gd_wts / clean_id, wt_path, _is_reparse_link)
+
+
+def _delete_unreferenced_branches(mgr: Any, cand_brs: list[str], deleted_brs: list[str]) -> None:
+    """Force-delete candidate task branches and record verified deletions."""
+    for branch in cand_brs:
+        subprocess.run(["git", "branch", "-D", branch], cwd=str(mgr.repo_root), capture_output=True, text=True)
+        still_exists = subprocess.run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=str(mgr.repo_root), capture_output=True).returncode == 0
+        if not still_exists and branch not in deleted_brs:
+            deleted_brs.append(branch)
+
+
+def _execute_prune_plan(
+    mgr: Any,
+    gd_wts: Path,
+    plan: list[tuple[str, str, Path, bool, list[str]]],
+    dry_run: bool,
+) -> tuple[list[str], list[str]]:
+    """Remove candidate worktrees and delete unreferenced task branches unless dry_run."""
+    from stigmerig.wave import _is_reparse_link, _run_checked
+
+    removed_wts: list[str] = []
+    deleted_brs: list[str] = []
+    if dry_run:
+        for _, clean_id, _, has_wt, cand_brs in plan:
+            if has_wt and clean_id not in removed_wts:
+                removed_wts.append(clean_id)
+            deleted_brs.extend(b for b in cand_brs if b not in deleted_brs)
+        return removed_wts, deleted_brs
+    for tid, clean_id, wt_path, has_wt, _ in plan:
+        if has_wt and _remove_pruned_worktree(mgr, gd_wts, tid, clean_id, wt_path) and clean_id not in removed_wts:
+            removed_wts.append(clean_id)
+    _run_checked(["git", "worktree", "prune"], cwd=str(mgr.repo_root))
+    for _, clean_id, wt_path, _, cand_brs in plan:
+        wt_gone = not wt_path.exists() and not _is_reparse_link(wt_path) and not _is_owned_worktree_admin(gd_wts / clean_id, wt_path, _is_reparse_link)
+        if cand_brs and wt_gone:
+            _delete_unreferenced_branches(mgr, cand_brs, deleted_brs)
+    return removed_wts, deleted_brs
+
+
 def _prune_worktrees(
     rig: StigmeRigDB, repo_root: Path, delete_branches: bool = False, dry_run: bool = False, wt_mgr: Optional[Any] = None
 ) -> dict[str, object]:
-    from stigmerig.wave import TERMINAL_STATUSES, WorktreeManager, _git_dir, _in_progress_git_op, _is_reparse_link, _run_checked, _symbolic_head
+    from stigmerig.wave import WorktreeManager, _git_dir, _is_reparse_link, _run_checked
+
     mgr = wt_mgr if wt_mgr is not None else WorktreeManager(repo_root=repo_root)
-
-    def _own_adm(adm: Path, wt: Path) -> bool:
-        if not (adm.exists() or _is_reparse_link(adm)):
-            return False
-        gf = adm / "gitdir"
-        if not (gf.exists() or _is_reparse_link(gf)):
-            return True
-        try:
-            raw = gf.read_text(encoding="utf-8", errors="replace").strip() if gf.is_file() and not _is_reparse_link(gf) else ""
-            return bool(raw) and os.path.normcase(str((adm / raw).resolve())) == os.path.normcase(str((wt / ".git").resolve()))
-        except (OSError, ValueError):
-            return False
-
     with mgr._lock:
         if _is_reparse_link(mgr.worktrees_dir):
             raise ValueError(f"Worktrees directory '{mgr.worktrees_dir}' must not be a symlink or junction")
         tasks, gd_wts = rig.list_tasks(), _git_dir(mgr.repo_root) / "worktrees"
-        protected = {tid.strip().upper() for t in tasks if isinstance(tid := t.get("id"), str) and t.get("status") not in TERMINAL_STATUSES}
         porcelain = _run_checked(["git", "worktree", "list", "--porcelain"], cwd=str(mgr.repo_root)).stdout
-        wt_rows = [
-            (
-                os.path.normcase(str((p := Path(lns[0][9:])).resolve())),
-                p,
-                next((ln[7:] for ln in lns[1:] if ln.startswith("branch ")), ""),
-                any(ln == "locked" or ln.startswith("locked ") for ln in lns[1:]),
-                any(ln == "prunable" or ln.startswith("prunable ") for ln in lns[1:]),
-            )
-            for blk in porcelain.replace("\r\n", "\n").strip().split("\n\n")
-            if (lns := [ln for ln in blk.splitlines() if ln]) and lns[0].startswith("worktree ")
-        ]
-        wt_keys, locked_keys = {k for k, *_ in wt_rows}, {k for k, _, _, lck, _ in wt_rows if lck}
-        candidates: list[tuple[str, str, Path, bool]] = []
-        pruned_keys: set[str] = set()
-        for tid in dict.fromkeys(
-            tid for t in tasks
-            if isinstance(tid := t.get("id"), str) and TASK_ID_PATTERN.fullmatch(tid) and t.get("status") in TERMINAL_STATUSES and tid.upper() not in protected
-        ):
-            clean_id, wt_path = mgr._resolve_worktree_target(tid)
-            wt_key, adm_gd = os.path.normcase(str(wt_path)), gd_wts / clean_id
-            own_adm = _own_adm(adm_gd, wt_path)
-            gds = list(dict.fromkeys([
-                *([adm_gd] if own_adm else []),
-                *([_git_dir(wt_path)] if wt_path.is_dir() and not _is_reparse_link(wt_path) and not _is_reparse_link(wt_path / ".git") and (wt_path / ".git").exists() else []),
-            ]))
-            if wt_key in locked_keys or any((gd / "locked").exists() or _is_reparse_link(gd / "locked") or _in_progress_git_op(gd) for gd in gds):
-                continue
-            has_wt = wt_path.exists() or _is_reparse_link(wt_path) or own_adm or wt_key in wt_keys
-            if has_wt:
-                pruned_keys.add(wt_key)
-            candidates.append((tid, clean_id, wt_path, has_wt))
-        active_refs = {_symbolic_head(mgr.repo_root)} - {""}
-        for k, p, br, lck, prn in wt_rows:
-            if k not in pruned_keys and (not prn or lck):
-                if br:
-                    active_refs.add(br)
-                if p.is_dir() and not _is_reparse_link(p) and not _is_reparse_link(p / ".git") and (p / ".git").exists():
-                    wgd = _git_dir(p)
-                    active_refs.update(r for s in ("rebase-merge", "rebase-apply") if (hn := wgd / s / "head-name").is_file() and (r := hn.read_text(encoding="utf-8").strip()))
+        wt_rows = _parse_worktree_porcelain(porcelain)
+        candidates, pruned_keys = _collect_prune_candidates(tasks, mgr, gd_wts, wt_rows)
+        active_refs = _collect_active_worktree_refs(mgr, wt_rows, pruned_keys)
         branches = set(_run_checked(["git", "for-each-ref", "--format=%(refname:short)", "refs/heads/task/"], cwd=str(mgr.repo_root)).stdout.splitlines()) if delete_branches else set()
         plan = [(tid, clean_id, wt_path, has_wt, [b for b in dict.fromkeys((f"task/{clean_id}", f"task/{tid}")) if b in branches and f"refs/heads/{b}" not in active_refs]) for tid, clean_id, wt_path, has_wt in candidates]
-        removed_wts: list[str] = []
-        deleted_brs: list[str] = []
-        if dry_run:
-            for _, clean_id, _, has_wt, cand_brs in plan:
-                if has_wt and clean_id not in removed_wts:
-                    removed_wts.append(clean_id)
-                deleted_brs.extend(b for b in cand_brs if b not in deleted_brs)
-        else:
-            for tid, clean_id, wt_path, has_wt, _ in plan:
-                if has_wt:
-                    mgr.remove_worktree(tid, delete_branch=False)
-                    if not wt_path.exists() and not _is_reparse_link(wt_path) and not _own_adm(gd_wts / clean_id, wt_path) and clean_id not in removed_wts:
-                        removed_wts.append(clean_id)
-            _run_checked(["git", "worktree", "prune"], cwd=str(mgr.repo_root))
-            for _, clean_id, wt_path, _, cand_brs in plan:
-                if cand_brs and not wt_path.exists() and not _is_reparse_link(wt_path) and not _own_adm(gd_wts / clean_id, wt_path):
-                    for b in cand_brs:
-                        subprocess.run(["git", "branch", "-D", b], cwd=str(mgr.repo_root), capture_output=True, text=True)
-                        if b not in deleted_brs and subprocess.run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{b}"], cwd=str(mgr.repo_root), capture_output=True).returncode != 0:
-                            deleted_brs.append(b)
+        removed_wts, deleted_brs = _execute_prune_plan(mgr, gd_wts, plan, dry_run)
         return {"ok": True, "dry_run": bool(dry_run), "repo_root": str(mgr.repo_root), "removed_worktrees": removed_wts, "deleted_branches": deleted_brs}
 
 
@@ -445,6 +632,35 @@ def _add_extension_parsers(subparsers: Any) -> None:
     add_plan_parser(subparsers)
     add_guide_parser(subparsers)
     add_install_parser(subparsers)
+
+
+def _add_task_review_and_approve_parsers(task_sub: Any) -> None:
+    """Register `task review` and `task approve` subparsers including transitional health waivers."""
+    p_trev = task_sub.add_parser("review", help="Submit a working task for review")
+    p_trev.add_argument("--id", required=True, help="Task ID to submit for review")
+    p_trev.add_argument("--agent", required=True, help="Agent submitting for review")
+    p_trev.add_argument("--summary", required=True, help="Summary of changes and verification")
+    p_trev.add_argument("--verification-cmd", default=None, help="Verification command run")
+    p_trev.add_argument("--diffstat", default=None, help="Diffstat summary")
+    p_trev.add_argument("--model", default=None, help="Optional foundation model identifier (falls back to STIGMERIG_MODEL)")
+    p_trev.add_argument("--evidence", action="append", default=None, dest="evidence", help="Repeatable evidence artifact path")
+    p_trev.add_argument("--touched", action="append", default=None, dest="touched_paths", help="Repeatable modified path for friction and test-lock checks")
+    p_trev.add_argument("--check-code-health", action="store_true", default=False, help="Enforce monotonic code-health diff ratchet")
+    p_trev.add_argument("--health-waiver", default=None, help="Transitional waiver target <path:unit:metric> (loc|cc|params)")
+    p_trev.add_argument("--waiver-reason", default=None, help="Justification for transitional code-health waiver (>=20 chars)")
+    p_trev.add_argument("--waiver-payback", default=None, help="Follow-up payback title with <=90d \x40remove-when tag")
+    p_trev.add_argument("--friction", action="append", default=None, dest="friction_notes", help="Repeatable post-ship tooling or workflow friction note")
+
+    p_tapp = task_sub.add_parser("approve", help="Approve a task in review")
+    p_tapp.add_argument("--id", required=True, help="Task ID to approve")
+    p_tapp.add_argument("--verifier", required=True, help="Independent verifying agent")
+    p_tapp.add_argument("--session-id", default=None, help="Optional session or run identifier")
+    p_tapp.add_argument("--model", default=None, help="Optional foundation model identifier (falls back to STIGMERIG_MODEL)")
+    p_tapp.add_argument("--evidence", action="append", default=None, dest="evidence", help="Repeatable evidence artifact path")
+    p_tapp.add_argument("--touched", action="append", default=None, dest="touched_paths", help="Repeatable modified path for friction and test-lock checks")
+    p_tapp.add_argument("--follow-up", action="append", default=None, dest="follow_ups", help="Repeatable follow-up task title to spawn on approval")
+    p_tapp.add_argument("--check-code-health", action="store_true", default=False, help="Enforce monotonic code-health diff ratchet")
+    p_tapp.add_argument("--approve-health-waiver", action="store_true", default=False, help="Approve pending transitional code-health waiver and spawn payback follow-up")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -540,62 +756,11 @@ def build_parser() -> argparse.ArgumentParser:
         dest="friction_notes",
         help="Repeatable post-ship tooling or workflow friction note",
     )
+    p_tdone.add_argument("--health-waiver", default=None, help=argparse.SUPPRESS)
+    p_tdone.add_argument("--waiver-reason", default=None, help=argparse.SUPPRESS)
+    p_tdone.add_argument("--waiver-payback", default=None, help=argparse.SUPPRESS)
 
-    p_trev = task_sub.add_parser("review", help="Submit a working task for review")
-    p_trev.add_argument("--id", required=True, help="Task ID to submit for review")
-    p_trev.add_argument("--agent", required=True, help="Agent submitting for review")
-    p_trev.add_argument("--summary", required=True, help="Summary of changes and verification")
-    p_trev.add_argument("--verification-cmd", default=None, help="Verification command run")
-    p_trev.add_argument("--diffstat", default=None, help="Diffstat summary")
-    p_trev.add_argument("--model", default=None, help="Optional foundation model identifier (falls back to STIGMERIG_MODEL)")
-    p_trev.add_argument("--evidence", action="append", default=None, dest="evidence", help="Repeatable evidence artifact path")
-    p_trev.add_argument(
-        "--touched",
-        action="append",
-        default=None,
-        dest="touched_paths",
-        help="Repeatable modified path for friction and test-lock checks",
-    )
-    p_trev.add_argument(
-        "--check-code-health",
-        action="store_true",
-        default=False,
-        help="Enforce monotonic code-health diff ratchet",
-    )
-    p_trev.add_argument(
-        "--friction",
-        action="append",
-        default=None,
-        dest="friction_notes",
-        help="Repeatable post-ship tooling or workflow friction note",
-    )
-
-    p_tapp = task_sub.add_parser("approve", help="Approve a task in review")
-    p_tapp.add_argument("--id", required=True, help="Task ID to approve")
-    p_tapp.add_argument("--verifier", required=True, help="Independent verifying agent")
-    p_tapp.add_argument("--session-id", default=None, help="Optional session or run identifier")
-    p_tapp.add_argument("--model", default=None, help="Optional foundation model identifier (falls back to STIGMERIG_MODEL)")
-    p_tapp.add_argument("--evidence", action="append", default=None, dest="evidence", help="Repeatable evidence artifact path")
-    p_tapp.add_argument(
-        "--touched",
-        action="append",
-        default=None,
-        dest="touched_paths",
-        help="Repeatable modified path for friction and test-lock checks",
-    )
-    p_tapp.add_argument(
-        "--follow-up",
-        action="append",
-        default=None,
-        dest="follow_ups",
-        help="Repeatable follow-up task title to spawn on approval",
-    )
-    p_tapp.add_argument(
-        "--check-code-health",
-        action="store_true",
-        default=False,
-        help="Enforce monotonic code-health diff ratchet",
-    )
+    _add_task_review_and_approve_parsers(task_sub)
 
     p_tfail = task_sub.add_parser("fail", help="Mark a task as blocked or failed")
     p_tfail.add_argument("--id", required=True, help="Task ID")
@@ -800,6 +965,55 @@ def _format_cli_error(exc: BaseException, rig_dir: Optional[Path]) -> str:
     return msg
 
 
+def _handle_task_review_and_approve(args: argparse.Namespace, rig: StigmeRigDB) -> int:
+    """Execute `stigmerig task review` and `stigmerig task approve` commands."""
+    merged_touched = list(dict.fromkeys([*(getattr(args, "touched_paths", None) or ()), *_detect_git_touched_paths(rig.rig_dir, args.id)]))
+    if args.subcommand == "review":
+        review_diff_metrics = None
+        if getattr(args, "diffstat", None):
+            try:
+                review_diff_metrics = parse_diffstat_metrics(args.diffstat)
+            except ValueError:
+                review_diff_metrics = None
+        waiver_arg = (
+            {"target": args.health_waiver, "reason": args.waiver_reason, "payback_title": args.waiver_payback}
+            if getattr(args, "health_waiver", None) is not None
+            else None
+        )
+        ok, msg = rig.submit_for_review(
+            task_id=args.id, agent=args.agent, summary=args.summary, verification_cmd=args.verification_cmd,
+            diffstat=args.diffstat, evidence_paths=args.evidence, model_id=args.model,
+            diff_metrics=review_diff_metrics, touched_paths=merged_touched or None,
+            check_code_health=bool(getattr(args, "check_code_health", False)), health_waiver=waiver_arg,
+        )
+        if not ok:
+            print(f"[ERROR] Failed to submit task {args.id} for review: {msg}", file=sys.stderr)
+            return 1
+        friction_notes = getattr(args, "friction_notes", None)
+        friction_count = rig.record_friction(args.id, args.agent, "review", friction_notes) if friction_notes else 0
+        rev_res: dict[str, Any] = {"ok": True, "task_id": args.id, "message": msg}
+        if friction_count:
+            rev_res["friction_recorded"] = friction_count
+        print(json.dumps(rev_res, indent=2))
+        return 0
+
+    fu_ids: list[str] = []
+    ok, msg = rig.approve_review(
+        task_id=args.id, verifier=args.verifier, session_id=args.session_id, evidence_paths=args.evidence,
+        touched_paths=merged_touched or None, model_id=args.model, follow_ups=getattr(args, "follow_ups", None),
+        follow_up_ids_out=fu_ids, check_code_health=bool(getattr(args, "check_code_health", False)),
+        approve_health_waiver=bool(getattr(args, "approve_health_waiver", False)),
+    )
+    if not ok:
+        print(f"[ERROR] Failed to approve task {args.id}: {msg}", file=sys.stderr)
+        return 1
+    res: dict[str, Any] = {"ok": True, "task_id": args.id, "message": msg, "next_workflow_step": rig.get_next_workflow_step(args.id)}
+    if fu_ids:
+        res["follow_up_ids"] = fu_ids
+    print(json.dumps(res, indent=2))
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """CLI main execution routine."""
     parser = build_parser()
@@ -937,71 +1151,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"[ERROR] Failed to complete task {args.id}: {msg}", file=sys.stderr)
                 return 1
 
-            if args.subcommand == "review":
-                review_diff_metrics = None
-                if getattr(args, "diffstat", None):
-                    try:
-                        review_diff_metrics = parse_diffstat_metrics(args.diffstat)
-                    except ValueError:
-                        review_diff_metrics = None
-                merged_touched = list(
-                    dict.fromkeys([
-                        *(getattr(args, "touched_paths", None) or ()),
-                        *_detect_git_touched_paths(rig.rig_dir, args.id),
-                    ])
-                )
-                ok, msg = rig.submit_for_review(
-                    task_id=args.id, agent=args.agent, summary=args.summary,
-                    verification_cmd=args.verification_cmd, diffstat=args.diffstat, evidence_paths=args.evidence,
-                    model_id=args.model,
-                    diff_metrics=review_diff_metrics,
-                    touched_paths=merged_touched or None,
-                    check_code_health=bool(getattr(args, "check_code_health", False)),
-                )
-                if ok:
-                    friction_notes = getattr(args, "friction_notes", None)
-                    friction_count = (
-                        rig.record_friction(args.id, args.agent, "review", friction_notes)
-                        if friction_notes
-                        else 0
-                    )
-                    rev_res: dict[str, Any] = {"ok": True, "task_id": args.id, "message": msg}
-                    if friction_count:
-                        rev_res["friction_recorded"] = friction_count
-                    print(json.dumps(rev_res, indent=2))
-                    return 0
-                print(f"[ERROR] Failed to submit task {args.id} for review: {msg}", file=sys.stderr)
-                return 1
-
-            if args.subcommand == "approve":
-                fu_ids = []
-                merged_touched = list(
-                    dict.fromkeys([
-                        *(getattr(args, "touched_paths", None) or ()),
-                        *_detect_git_touched_paths(rig.rig_dir, args.id),
-                    ])
-                )
-                ok, msg = rig.approve_review(
-                    task_id=args.id, verifier=args.verifier, session_id=args.session_id, evidence_paths=args.evidence,
-                    touched_paths=merged_touched or None,
-                    model_id=args.model,
-                    follow_ups=getattr(args, "follow_ups", None),
-                    follow_up_ids_out=fu_ids,
-                    check_code_health=bool(getattr(args, "check_code_health", False)),
-                )
-                if ok:
-                    res = {
-                        "ok": True,
-                        "task_id": args.id,
-                        "message": msg,
-                        "next_workflow_step": rig.get_next_workflow_step(args.id),
-                    }
-                    if fu_ids:
-                        res["follow_up_ids"] = fu_ids
-                    print(json.dumps(res, indent=2))
-                    return 0
-                print(f"[ERROR] Failed to approve task {args.id}: {msg}", file=sys.stderr)
-                return 1
+            if args.subcommand in ("review", "approve"):
+                return _handle_task_review_and_approve(args, rig)
 
             if args.subcommand == "fail":
                 ok = rig.fail_task(task_id=args.id, agent=args.agent, reason=args.reason)

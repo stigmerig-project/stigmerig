@@ -536,6 +536,61 @@ class TestMultilineScanningLocksAndPromotion(unittest.TestCase):
         self.assertEqual(len(violations), 1)
         self.assertEqual(violations[0]["trap_id"], "TRAP-GO-001")
 
+    def test_explicit_cli_target_overrides_exclude_rel_prefixes_and_warns_on_zero_files(self) -> None:
+        import contextlib
+        import io
+        from stigmerig import cli
+
+        ws = self.tmp_dir / "rig_ws"
+        (ws / ".stigmerig").mkdir(parents=True)
+        (ws / "SubRepo" / "src").mkdir(parents=True)
+        (ws / "SubRepo" / "src" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+        (ws / "Personal").mkdir()
+        (ws / "Personal" / "secret.py").write_text("x = 2\n", encoding="utf-8")
+        (ws / "Guarded").mkdir()
+        (ws / "Guarded" / "DO_NOT_READ_UNLESS_REQUESTED.md").write_text("sentinel\n", encoding="utf-8")
+        (ws / "Guarded" / "priv.py").write_text("x = 3\n", encoding="utf-8")
+        (ws / "EmptyDir").mkdir()
+        reg_path = ws / "traps.json"
+        seed_starter_traps(reg_path, pack="python", status="promoted")
+        (ws / ".stigmerig" / "rig.json").write_text(
+            json.dumps({
+                "traps": {"registry_path": "traps.json"},
+                "scan": {
+                    "exclude_dirs": ["Personal"],
+                    "exclude_rel_prefixes": ["SubRepo/src"],
+                    "sentinel_files": ["DO_NOT_READ_UNLESS_REQUESTED.md"],
+                },
+            }),
+            encoding="utf-8",
+        )
+        orig_cwd = Path.cwd()
+        try:
+            os.chdir(ws)
+            out_exp, err_exp = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out_exp), contextlib.redirect_stderr(err_exp):
+                rc = cli.main(["--rig-dir", str(ws / ".stigmerig"), "traps", "scan", "SubRepo/src", "--json"])
+            self.assertEqual(rc, 0, err_exp.getvalue())
+            self.assertEqual(json.loads(out_exp.getvalue())["scanned_files"], 1)
+
+            # Airgap exclude_dirs and sentinel_files still hold on explicit targets and emit zero-file warnings.
+            for airgap_target in ("Personal", "Guarded", "EmptyDir"):
+                out_z, err_z = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out_z), contextlib.redirect_stderr(err_z):
+                    rc_z = cli.main(["--rig-dir", str(ws / ".stigmerig"), "traps", "scan", airgap_target, "--json"])
+                self.assertEqual(rc_z, 0, err_z.getvalue())
+                payload = json.loads(out_z.getvalue())
+                self.assertEqual(payload["scanned_files"], 0)
+                self.assertTrue(payload.get("warnings"))
+
+            out_txt, err_txt = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out_txt), contextlib.redirect_stderr(err_txt):
+                rc_txt = cli.main(["--rig-dir", str(ws / ".stigmerig"), "traps", "scan", "EmptyDir"])
+            self.assertEqual(rc_txt, 0)
+            self.assertIn("Zero files scanned", err_txt.getvalue())
+        finally:
+            os.chdir(orig_cwd)
+
 
 if __name__ == "__main__":
     unittest.main()

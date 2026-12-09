@@ -15,7 +15,10 @@ import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+import stigmerig.db as _db_mod
 from stigmerig.db import StigmeRigDB, _is_self_approval, utc_now_iso
+
+_is_test_path = _db_mod._is_test_path
 
 STIGMERIG_SWARM_NAME = os.environ.get("STIGMERIG_SWARM_NAME", "StigmeRig Swarm")
 TASK_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -108,20 +111,6 @@ def _collect_worktree_diff_metrics(
 _REMOVED_ASSERTION_RE: re.Pattern[str] = re.compile(
     r"^(?:assert(?:\b|\s*\()|self\.assert[A-Za-z_]*\s*\(|pytest\.raises\s*\(|expect\s*\(|assert_(?:eq|ne)!\s*\()"
 )
-
-
-def _is_test_path(rel_path: str) -> bool:
-    """Return True when rel_path resides in a test directory or matches common test file naming."""
-    norm = rel_path.strip().replace("\\", "/").lstrip("/")
-    if not norm:
-        return False
-    parts = [p.lower() for p in norm.split("/") if p]
-    if not parts:
-        return False
-    if any(seg in {"test", "tests", "__tests__"} for seg in parts[:-1]):
-        return True
-    base = parts[-1]
-    return any(fnmatch.fnmatch(base, pat) for pat in ("test_*.*", "*_test.*", "*.test.*", "*.spec.*"))
 
 
 def _detect_test_assertion_deletions(diff_text: str) -> List[str]:
@@ -454,43 +443,47 @@ class WorktreeManager:
                 return False, f"Worktree at {worktree_path} has uncommitted changes"
 
         # Ensure we are on target branch
-        active = get_active_branch(self.repo_root)
-        if active != target:
-            checkout = subprocess.run(
-                ["git", "checkout", target],
-                cwd=str(self.repo_root),
-                capture_output=True,
-                text=True,
-            )
-            if checkout.returncode != 0:
-                return False, f"Failed to checkout {target}: {checkout.stderr}"
+        initial_branch = get_active_branch(self.repo_root)
+        switched, merge_ok = bool(initial_branch != target), False
+        try:
+            if switched:
+                checkout = subprocess.run(["git", "checkout", target], cwd=str(self.repo_root), capture_output=True, text=True)
+                if checkout.returncode != 0:
+                    return False, f"Failed to checkout {target}: {checkout.stderr}"
+            if err := _run_merge_subprocess(self.repo_root, self.swarm_name, clean_id, branch_name):
+                return False, err
+            self.remove_worktree(clean_id, delete_branch=True)
+            merge_ok = True
+            return True, f"Successfully merged {branch_name} into {target}"
+        finally:
+            if not merge_ok and switched:
+                _restore_initial_branch(self.repo_root, initial_branch, target)
 
-        # Perform merge with swarm orchestrator committer identity
-        swarm_name = str(self.swarm_name or "").translate({0: None, 10: None, 13: None}).strip() or "StigmeRig Swarm"
-        swarm_slug = re.sub(r"[^a-zA-Z0-9]", "", swarm_name.lower()) or "stigmerig"
-        env = {
-            **os.environ,
-            "GIT_AUTHOR_NAME": f"{swarm_name} [orchestrator]",
-            "GIT_AUTHOR_EMAIL": f"swarm+orchestrator@{swarm_slug}.local",
-            "GIT_COMMITTER_NAME": f"{swarm_name} [orchestrator]",
-            "GIT_COMMITTER_EMAIL": f"swarm+orchestrator@{swarm_slug}.local",
-        }
-        merge_res = subprocess.run(
-            ["git", "merge", "--no-ff", "--no-gpg-sign", "-m", f"Merge task {clean_id}", f"refs/heads/{branch_name}"],
-            cwd=str(self.repo_root),
-            env=env,
-            capture_output=True,
-            text=True,
-        )
 
-        if merge_res.returncode != 0:
-            detail, has_mh = (merge_res.stderr or merge_res.stdout).strip(), (_git_dir(self.repo_root) / "MERGE_HEAD").exists()
-            if has_mh:
-                subprocess.run(["git", "merge", "--abort"], cwd=str(self.repo_root), capture_output=True)
-            return False, f"{'Merge conflict' if has_mh else 'Merge failed'}: {detail}"
+def _run_merge_subprocess(repo_root: Path, swarm_name_raw: Optional[str], clean_id: str, branch_name: str) -> Optional[str]:
+    """Run git merge --no-ff with orchestrator identity; return error string or None on success."""
+    swarm_name = str(swarm_name_raw or "").translate({0: None, 10: None, 13: None}).strip() or "StigmeRig Swarm"
+    swarm_slug = re.sub(r"[^a-zA-Z0-9]", "", swarm_name.lower()) or "stigmerig"
+    id_name, id_email = f"{swarm_name} [orchestrator]", f"swarm+orchestrator@{swarm_slug}.local"
+    env = {**os.environ, "GIT_AUTHOR_NAME": id_name, "GIT_AUTHOR_EMAIL": id_email, "GIT_COMMITTER_NAME": id_name, "GIT_COMMITTER_EMAIL": id_email}
+    merge_res = subprocess.run(
+        ["git", "merge", "--no-ff", "--no-gpg-sign", "-m", f"Merge task {clean_id}", f"refs/heads/{branch_name}"],
+        cwd=str(repo_root), env=env, capture_output=True, text=True,
+    )
+    if merge_res.returncode == 0:
+        return None
+    detail, has_mh = (merge_res.stderr or merge_res.stdout).strip(), (_git_dir(repo_root) / "MERGE_HEAD").exists()
+    if has_mh:
+        subprocess.run(["git", "merge", "--abort"], cwd=str(repo_root), capture_output=True)
+    return f"{'Merge conflict' if has_mh else 'Merge failed'}: {detail}"
 
-        self.remove_worktree(clean_id, delete_branch=True)
-        return True, f"Successfully merged {branch_name} into {target}"
+
+def _restore_initial_branch(repo_root: Path, initial_branch: Optional[str], target: str) -> None:
+    """Restore initial_branch after an aborted or failed target-branch checkout."""
+    if not initial_branch or initial_branch in ("HEAD", target) or initial_branch.startswith("-"):
+        return
+    if get_active_branch(repo_root) != initial_branch:
+        subprocess.run(["git", "checkout", initial_branch], cwd=str(repo_root), capture_output=True, text=True)
 
 
 def _validate_wave_specs(task_specs: Any, has_worktree_mgr: bool) -> List[Dict[str, Any]]:
@@ -546,6 +539,19 @@ class WaveRunner:
             return f"Cannot merge {task_id}: active lease not held by '{agent}'"
         return f"Cannot merge {task_id}: lease expired at {task.get('lease_until')}" if not task.get("lease_until") or task["lease_until"] < now else None
 
+    @staticmethod
+    def _commit_staged_worktree(worktree_path: Path, meta: Tuple[str, str, str, str, Optional[str], Optional[str], Optional[str]]) -> None:
+        """Commit staged worktree changes with sanitized Swarm author and trailer metadata."""
+        task_id, task_title, arch, agent, verifier, effective_model, swarm_raw = meta
+        swarm_name = str(swarm_raw or "").translate({0: None, 10: None, 13: None}).strip() or "StigmeRig Swarm"
+        swarm_slug = re.sub(r"[^a-zA-Z0-9]", "", swarm_name.lower()) or "stigmerig"
+        clean_arch = arch.lower().replace(" ", "_")
+        env = {**os.environ, "GIT_AUTHOR_NAME": f"{swarm_name} [{arch}]", "GIT_AUTHOR_EMAIL": f"swarm+{clean_arch}@{swarm_slug}.local", "GIT_COMMITTER_NAME": f"{swarm_name} [orchestrator]", "GIT_COMMITTER_EMAIL": f"swarm+orchestrator@{swarm_slug}.local"}
+        commit_msg = f"feat({task_id}): {task_title}\n\nArchetype: {arch}\nClaimant: {agent}\nVerifier: {(verifier or '').strip() or 'independent'}\nTask-ID: {task_id}\n"
+        if effective_model is not None:
+            commit_msg += f"Model: {effective_model}\n"
+        subprocess.run(["git", "commit", "--no-gpg-sign", "-m", commit_msg], cwd=str(worktree_path), env=env, capture_output=True, check=True)
+
     def run_task_in_worktree(
         self,
         task_id: str,
@@ -557,8 +563,14 @@ class WaveRunner:
         evidence_paths: Optional[Sequence[str | Path]] = None,
         model_id: Optional[str] = None,
         check_code_health: bool = False,
+        **kwargs: Any,
     ) -> Tuple[bool, str]:
         """Execute a single task inside an isolated worktree."""
+        health_waiver = kwargs.pop("health_waiver", None)
+        if kwargs:
+            raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(kwargs))}")
+        if health_waiver is not None and allow_self_approval:
+            return False, "Health waivers are forbidden with allow_self_approval=True"
         if not isinstance(task_id, str) or not TASK_ID_PATTERN.fullmatch(task_id):
             return False, f"Invalid task_id: {task_id!r}"
         if not isinstance(allow_self_approval, bool):
@@ -639,7 +651,7 @@ class WaveRunner:
                         check=True,
                     )
                     committed_proc = subprocess.run(
-                        ["git", "diff", "--name-only", f"refs/heads/{target_branch}..{expected_ref}"],
+                        ["git", "diff", "--name-only", f"refs/heads/{target_branch}...{expected_ref}"],
                         cwd=str(self.worktree_mgr.repo_root),
                         capture_output=True,
                         text=True,
@@ -669,10 +681,18 @@ class WaveRunner:
                                 self.db.fail_task(task_id, agent=agent, reason=friction_err)
                             return False, friction_err
                     if any(_is_test_path(p) for p in touched_paths):
-                        locked = [p for p in touched_paths if _is_test_path(p)]
                         with self._db_lock:
                             is_locked = self.db.is_test_lock_active(task_record)
-                        if locked and is_locked and arch.strip().lower() != "unit_tester":
+                            locked = (
+                                self.db.resolve_locked_test_paths(
+                                    touched_paths,
+                                    base_ref=f"refs/heads/{target_branch}",
+                                    repo_root=self.worktree_mgr.repo_root,
+                                )
+                                if is_locked and arch.strip().lower() != "unit_tester"
+                                else []
+                            )
+                        if locked:
                             lock_err = (
                                 f"Test-lock gate blocked non-unit_tester task '{task_id}' ({arch}) "
                                 f"from modifying test files: {', '.join(locked)}"
@@ -735,78 +755,33 @@ class WaveRunner:
                                         verification_status="warn",
                                         payload=json.dumps({"archetype": arch, "test_files": flagged_tests}),
                                     )
-                    if (health_err := self._enforce_worktree_code_health(task_id, agent, worktree_path, target_branch, task_record, check_code_health)) is not None:
+                    if (health_err := self._enforce_worktree_code_health(task_id, agent, worktree_path, target_branch, task_record, check_code_health, health_waiver=health_waiver)) is not None:
                         return False, health_err
-                    diff_proc = subprocess.run(
-                        ["git", "diff", "--cached", "--quiet"],
-                        cwd=str(worktree_path),
-                        capture_output=True,
-                    )
+                    diff_proc = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=str(worktree_path), capture_output=True)
                     if diff_proc.returncode not in (0, 1):
                         diff_proc.check_returncode()
                     if diff_proc.returncode == 0:
-                        rev_proc = subprocess.run(
-                            ["git", "rev-list", "--count", f"refs/heads/{target_branch}..{expected_ref}"],
-                            cwd=str(self.worktree_mgr.repo_root), capture_output=True, text=True, check=True,
-                        )
+                        rev_proc = subprocess.run(["git", "rev-list", "--count", f"refs/heads/{target_branch}..{expected_ref}"], cwd=str(self.worktree_mgr.repo_root), capture_output=True, text=True, check=True)
                         if int(rev_proc.stdout.strip()) > 0:
-                            captured_diff_metrics = _collect_worktree_diff_metrics(
-                                self.worktree_mgr.repo_root,
-                                target_branch,
-                                expected_ref,
-                            )
+                            captured_diff_metrics = _collect_worktree_diff_metrics(self.worktree_mgr.repo_root, target_branch, expected_ref)
                             merge_outcome = self.worktree_mgr.merge_worktree(task_id, target_branch=target_branch)
                         else:
                             self.worktree_mgr.remove_worktree(task_id, delete_branch=True)
                     else:
-                        swarm_name = str(self.swarm_name or "").translate({0: None, 10: None, 13: None}).strip() or "StigmeRig Swarm"
-                        swarm_slug = re.sub(r"[^a-zA-Z0-9]", "", swarm_name.lower()) or "stigmerig"
-                        clean_arch = arch.lower().replace(" ", "_")
-                        env = {
-                            **os.environ,
-                            "GIT_AUTHOR_NAME": f"{swarm_name} [{arch}]",
-                            "GIT_AUTHOR_EMAIL": f"swarm+{clean_arch}@{swarm_slug}.local",
-                            "GIT_COMMITTER_NAME": f"{swarm_name} [orchestrator]",
-                            "GIT_COMMITTER_EMAIL": f"swarm+orchestrator@{swarm_slug}.local",
-                        }
-                        commit_msg = (
-                            f"feat({task_id}): {task_title}\n\n"
-                            f"Archetype: {arch}\n"
-                            f"Claimant: {agent}\n"
-                            f"Verifier: {(verifier or '').strip() or 'independent'}\n"
-                            f"Task-ID: {task_id}\n"
-                        )
-                        if effective_model is not None:
-                            commit_msg += f"Model: {effective_model}\n"
-                        subprocess.run(
-                            ["git", "commit", "--no-gpg-sign", "-m", commit_msg],
-                            cwd=str(worktree_path),
-                            env=env,
-                            capture_output=True,
-                            check=True,
-                        )
-                        captured_diff_metrics = _collect_worktree_diff_metrics(
-                            self.worktree_mgr.repo_root,
-                            target_branch,
-                            expected_ref,
-                        )
+                        self._commit_staged_worktree(worktree_path, (task_id, task_title, arch, agent, verifier, effective_model, self.swarm_name))
+                        captured_diff_metrics = _collect_worktree_diff_metrics(self.worktree_mgr.repo_root, target_branch, expected_ref)
                         merge_outcome = self.worktree_mgr.merge_worktree(task_id, target_branch=target_branch)
                 if merge_outcome is not None and not merge_outcome[0]:
                     with self._db_lock:
                         self.db.fail_task(task_id, agent=agent, reason=f"Merge failed: {merge_outcome[1]}")
                     return False, f"Merge failed: {merge_outcome[1]}"
 
+            waiver_fu = [str(health_waiver["payback_title"])] if isinstance(health_waiver, dict) and health_waiver.get("payback_title") else None
             with self._db_lock:
                 return self.db.complete_task(
-                    task_id=task_id,
-                    agent=agent,
-                    verifier=verifier,
-                    allow_self_approval=allow_self_approval,
-                    evidence_paths=evidence_paths,
-                    touched_paths=touched_paths,
-                    model_id=effective_model,
-                    diff_metrics=captured_diff_metrics,
-                    archetype=arch,
+                    task_id=task_id, agent=agent, verifier=verifier, allow_self_approval=allow_self_approval,
+                    evidence_paths=evidence_paths, touched_paths=touched_paths, model_id=effective_model,
+                    diff_metrics=captured_diff_metrics, archetype=arch, follow_ups=waiver_fu,
                 )
         except Exception as exc:
             err_msg = f"{exc}: {d}" if isinstance(exc, subprocess.CalledProcessError) and (d := _proc_detail(exc)) and d not in str(exc) else str(exc)
@@ -817,6 +792,27 @@ class WaveRunner:
                 return False, f"Task error: {err_msg} (fail_task error: {db_exc})"
             return False, f"Task error: {err_msg}"
 
+    def _check_waived_worktree_health(
+        self, task_id: str, agent: str, worktree_path: Path, target_branch: str, waiver: Optional[Dict[str, Any]]
+    ) -> Optional[str]:
+        """Evaluate git diff code health with optional transitional waiver and log audit outcome."""
+        from stigmerig.db import _filter_waived_code_health_violations
+        from stigmerig.health import audit_git_diff
+
+        res = audit_git_diff(worktree_path, base_ref=f"refs/heads/{target_branch}")
+        remaining, waived = _filter_waived_code_health_violations(res["violations"], waiver)
+        if not remaining:
+            if waived is not None:
+                with self._db_lock:
+                    self.db.log_audit(task_id=task_id, action="code_health_waiver_approved", agent=agent, verification_status="verified", payload=json.dumps({**(waiver or {}), "waived": waived}))
+            return None
+        summary = "; ".join(f"{v['path']}:{v['unit']}:{v['metric']}={v['after']}" for v in remaining[:3])
+        health_err = f"Code-health gate blocked task '{task_id}': {summary}"
+        with self._db_lock:
+            self.db.log_audit(task_id=task_id, action="code_health_blocked", agent=agent, verification_status="fail", payload=json.dumps({"violations": remaining}))
+            self.db.fail_task(task_id, agent=agent, reason=health_err)
+        return health_err
+
     def _enforce_worktree_code_health(
         self,
         task_id: str,
@@ -825,29 +821,16 @@ class WaveRunner:
         target_branch: str,
         task_record: Dict[str, Any],
         check_code_health: bool,
+        **kwargs: Any,
     ) -> Optional[str]:
-        """Run monotonic code-health audit pre-commit and retain worktree on violations."""
+        """Run monotonic code-health audit pre-commit and retain worktree on unwaived violations."""
+        raw_waiver = kwargs.pop("health_waiver", None)
         with self._db_lock:
             active = check_code_health or self.db.is_code_health_active(task_record)
+            waiver = self.db._normalize_waiver_input(task_record, raw_waiver) if (active and raw_waiver is not None) else None
         if not active:
             return None
-        from stigmerig.health import audit_git_diff
-
-        res = audit_git_diff(worktree_path, base_ref=f"refs/heads/{target_branch}")
-        if res["ok"]:
-            return None
-        summary = "; ".join(f"{v['path']}:{v['unit']}:{v['metric']}={v['after']}" for v in res["violations"][:3])
-        health_err = f"Code-health gate blocked task '{task_id}': {summary}"
-        with self._db_lock:
-            self.db.log_audit(
-                task_id=task_id,
-                action="code_health_blocked",
-                agent=agent,
-                verification_status="fail",
-                payload=json.dumps({"violations": res["violations"]}),
-            )
-            self.db.fail_task(task_id, agent=agent, reason=health_err)
-        return health_err
+        return self._check_waived_worktree_health(task_id, agent, worktree_path, target_branch, waiver)
 
     def run_wave(
         self,
@@ -883,6 +866,7 @@ class WaveRunner:
                     evidence_paths=spec.get("evidence_paths"),
                     model_id=spec.get("model_id"),
                     check_code_health=bool(spec.get("check_code_health", check_code_health)),
+                    health_waiver=spec.get("health_waiver"),
                 )
                 return t_id, (ok, msg)
 

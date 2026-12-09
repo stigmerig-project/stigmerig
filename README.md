@@ -30,8 +30,8 @@ StigmeRig runs locally on the Python 3.10+ standard library so multiple AI codin
 Install StigmeRig from GitHub with `pip` or `uv`:
 
 ```bash
-pip install "git+https://github.com/stigmerig-project/stigmerig.git@v0.2.2"
-uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v0.2.2"
+pip install "git+https://github.com/stigmerig-project/stigmerig.git@v0.2.3"
+uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v0.2.3"
 stigmerig --help
 ```
 
@@ -82,7 +82,7 @@ StigmeRig coordinates cooperative local agents inside a shared repository. It is
 - **Target Scale (`1-5` Engineers)**: Built for small teams and under `50` active tasks on the Python standard library (`dependencies = []`) with zero background daemons.
 - **Excluded Overhead**: Per-task file allowlists (`--allowed-globs`), local HMAC key rotation, lockfile re-hashing, issue-polling mirrors, and embedded vector stores stay external to protect velocity.
 
-## Security and Concurrency Invariants (v0.2.2)
+## Security and Concurrency Invariants (v0.2.3)
 
 StigmeRig enforces operational security and concurrency invariants across all workflows:
 
@@ -107,7 +107,7 @@ StigmeRig enforces operational security and concurrency invariants across all wo
 - **Non-Blocking Follow-Up Spawning**: Repeatable `--follow-up` flags on `task done` and `task approve` atomically spawn top-level `FU-` backlog tasks.
 - **Rolling Git Worktree Waves**: Executes 3 to 5 tasks per batch in `.worktrees/<ID>` with archetype commit attribution and `--no-ff` merges.
 - **Anti-DMV and Wave Topology Telemetry**: Computes `verify_only_ratio`, `ceremony_ratio`, `review_wait_ratio`, epic `phase_depth`, and Mermaid handoff diagrams.
-- **Statistical Control Bands and Test Locks**: Computes Western Electric bands (`stigmerig telemetry bands`) and flags oversized diffs (`max_diff_lines`). Enforces `lock-tests` and `enforce_test_lock` across `WaveRunner` worktrees and CLI `review`, `approve`, and `done` commands.
+- **Statistical Control Bands and Test Locks**: Evaluates Western Electric bands (`stigmerig telemetry bands`) and flags large diffs (`max_diff_lines`). Enforces `existing_only` tree test locks, `test_lock_exclude_globs`, and bounded health waivers (`--health-waiver`, `--approve-health-waiver`).
 - **Subtractive Evergreen Telemetry and Freshness**: Tracks `@remove-when` expiration (`TRAP-EVG-001`), stale files, `net_loc_delta_total`, and `subtractive_task_count`.
 - **Config-Driven Model Lineage and Tier Telemetry**: Maps archetype models via `rig.json` `archetype_models`, adds `WaveRunner` `Model:` trailers, and tracks `tier_overprovisioned_alert`.
 - **Brownfield Baseline Ratchets**: Suppresses legacy violations using multiset fingerprints while catching net-new regressions.
@@ -317,7 +317,8 @@ stigmerig traps verify
 stigmerig traps scan . --json
 ```
 
-Available starter packs include `generic`, `python`, `typescript`, `rust`, `go`, and `verification`.
+Available starter packs include `generic`, `python`, `typescript`, `rust`, `go`, `verification`, and opt-in `appsec`.
+Validate signed scan outputs with `stigmerig traps verify-receipt`.
 The `verification` pack blocks unjustified skipped tests, blanket linter suppressions, and unresolved documentation placeholders.
 The `rust` pack adds `never-crash` rules `TRAP-RS-003` and `TRAP-RS-004`.
 Both rules block `.unwrap()`, `.expect(`, `panic!(`, `todo!(`, and `unimplemented!(`.
@@ -369,8 +370,8 @@ Pass `--rig-dir <path>` before any subcommand to target an isolated `.stigmerig`
 | `stigmerig task list` | Query tasks ordered by priority and creation timestamp. | `--status <todo\|working\|review\|done\|blocked>`, `--parent <id>` |
 | `stigmerig task get` | Inspect full JSON metadata for a single task. | `--id` |
 | `stigmerig task claim` | Acquire an atomic CAS task lease with expiration TTL. | `--id`, `--agent`, `--ttl <seconds>`, `--force-backpressure`, `--json` |
-| `stigmerig task review` | Submit a working task for review with receipts and optional friction notes. | `--id`, `--agent`, `--summary`, `--verification-cmd`, `--diffstat`, `--evidence`, `--touched`, `--model`, `--friction`, `--check-code-health` |
-| `stigmerig task approve` | Approve a reviewed task with an independent verifier and optional follow-ups. | `--id`, `--verifier`, `--session-id`, `--evidence`, `--touched`, `--model`, `--follow-up`, `--check-code-health` |
+| `stigmerig task review` | Submit a working task for review with receipts and optional friction notes. | `--id`, `--agent`, `--summary`, `--verification-cmd`, `--diffstat`, `--evidence`, `--touched`, `--model`, `--friction`, `--check-code-health`, `--health-waiver` |
+| `stigmerig task approve` | Approve a reviewed task with an independent verifier and optional follow-ups. | `--id`, `--verifier`, `--session-id`, `--evidence`, `--touched`, `--model`, `--follow-up`, `--check-code-health`, `--approve-health-waiver` |
 | `stigmerig task done` | Close a task after independent verification, spawn follow-ups, record friction or diff metrics, and compute next rail step. | `--id`, `--agent`, `--verifier`, `--session-id`, `--evidence`, `--touched`, `--model`, `--diffstat`, `--allow-self-approval`, `--follow-up`, `--friction`, `--check-code-health` |
 | `stigmerig task fail` | Mark a task blocked and deduplicate its blocker signature in `traps.json`. | `--id`, `--agent`, `--reason`, `--friction` |
 | `stigmerig audit log` | Append a custom SHA-256 hash-chained entry to `audit.db`. | `--task`, `--action`, `--agent`, `--status`, `--payload` |
@@ -380,8 +381,8 @@ Pass `--rig-dir <path>` before any subcommand to target an isolated `.stigmerig`
 | `stigmerig telemetry metrics` | Export task durations, Anti-DMV ratios, wave shapes, subtractive `diff_metrics`, and recurring traps. | `--json`, `--output <file>` |
 | `stigmerig telemetry bands` | Evaluate Western Electric control bands across duration and diff metrics. | `--json`, `--output <file>` |
 | `stigmerig telemetry friction` | Export active post-ship friction notes or rotate triaged entries to archive. | `--limit <n>`, `--archive`, `--json`, `--output <file>` |
-| `stigmerig traps` | Seed, register, promote, dismiss, verify, scan traps, and check annotation freshness. | `scan`, `freshness`, `verify`, `seed`, `register`, `promote`, `dismiss`, `--registry`, `--baseline`, `--write-baseline`, `--targets-json`, `--stale-days`, `--fail-on-expired`, `--pack`, `--json` |
-| `stigmerig health` | Run Core-4 polyglot unit size/CC/clone ratchets and dependency cycle topology checks. | `diff`, `scan`, `topology`, `--root`, `--base`, `--fail-on-cycles`, `--max-fan-in`, `--include-lazy-imports`, `--json` |
+| `stigmerig traps` | Seed, register, promote, dismiss, verify, scan traps, and check annotation freshness. | `scan`, `verify-receipt`, `freshness`, `verify`, `seed`, `register`, `promote`, `dismiss`, `--registry`, `--baseline`, `--write-baseline`, `--targets-json`, `--stale-days`, `--fail-on-expired`, `--pack`, `--json` |
+| `stigmerig health` | Run Core-4 polyglot unit size/CC/clone ratchets, orphan checks, and dependency cycle topology checks. | `diff`, `scan`, `topology`, `--root`, `--base`, `--fail-on-cycles`, `--max-fan-in`, `--include-lazy-imports`, `--orphans`, `--orphan-min-age-days`, `--json` |
 | `stigmerig secrets` | Scan repository files, staged changes, or commit history for credential leaks. | `scan`, `--root`, `--staged`, `--paths`, `--git-history`, `--json` |
 | `stigmerig worktree` | Manage isolated task worktrees or recover stale git lock files safely. | `prune`, `recover`, `--delete-branches`, `--all-locks`, `--dry-run`, `--force` |
 | `stigmerig checkpoint` | Create pre-wave checkpoint tags or restore checkpoints under safety gates. | `create`, `restore`, `--tag`, `--epic-id`, `--dry-run`, `--confirm-destructive`, `--json` |

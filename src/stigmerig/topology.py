@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import ast
 from collections import deque
+import os
 from pathlib import Path
 import re
+import subprocess
+import time
 from typing import Any, Iterable, Iterator, Sequence
 
 from stigmerig.traps import DEFAULT_PRUNED_DIRS
@@ -867,3 +870,115 @@ def get_module_blast_radius(graph: Any, target: str) -> list[str]:
         visited.add(curr)
         queue.extend(graph.predecessors(curr))
     return sorted(visited)
+
+
+_ORPHAN_SKIP_BASES: frozenset[str] = frozenset({"__init__.py", "__main__.py", "cli.py"})
+_ORPHAN_SKIP_STEMS: frozenset[str] = frozenset({"main", "index"})
+_ORPHAN_TEST_RE: re.Pattern[str] = re.compile(
+    r"^(?:test_.*|.*_test|.*\.test|.*\.spec)\.[A-Za-z0-9]+$", re.IGNORECASE
+)
+
+
+def _read_pyproject_script_modules(root_path: Path) -> set[str]:
+    """Return module slash-paths declared in [project.scripts] of nearby pyproject.toml."""
+    for base in (root_path, root_path.parent, root_path.parent.parent):
+        cand = base / "pyproject.toml"
+        if cand.is_file():
+            return _parse_pyproject_scripts(cand.read_text(encoding="utf-8", errors="replace"))
+    return set()
+
+
+def _parse_pyproject_scripts(text: str) -> set[str]:
+    """Extract module paths from [project.scripts] using tomllib or regex fallback."""
+    modules: set[str] = set()
+    try:
+        import tomllib
+    except ImportError:
+        tomllib = None  # type: ignore[assignment]
+    if tomllib is not None:
+        try:
+            scripts = tomllib.loads(text).get("project", {}).get("scripts", {})
+            if isinstance(scripts, dict):
+                for val in scripts.values():
+                    if isinstance(val, str) and ":" in val:
+                        modules.add(val.split(":", 1)[0].strip().replace(".", "/"))
+                return modules
+        except ValueError:
+            pass
+    in_scripts = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("["):
+            in_scripts = line.lower() == "[project.scripts]"
+        elif in_scripts and (m := re.match(r'^[^#=]+\s*=\s*["\']([A-Za-z0-9_.]+):', line)):
+            modules.add(m.group(1).replace(".", "/"))
+    return modules
+
+
+def _has_python_main_guard(file_path: Path) -> bool:
+    """Return True if Python file contains a top-level if __name__ == '__main__' guard."""
+    try:
+        tree = ast.parse(file_path.read_text(encoding="utf-8", errors="replace"), filename=str(file_path))
+    except SyntaxError:
+        return False
+    for stmt in tree.body:
+        if isinstance(stmt, ast.If) and isinstance(stmt.test, ast.Compare):
+            names = [
+                n.id for n in (stmt.test.left, *stmt.test.comparators)
+                if isinstance(n, ast.Name)
+            ]
+            consts = [
+                c.value for c in (stmt.test.left, *stmt.test.comparators)
+                if isinstance(c, ast.Constant)
+            ]
+            if "__name__" in names and "__main__" in consts:
+                return True
+    return False
+
+
+def _is_orphan_excluded(root_path: Path, rel: str, script_mods: set[str]) -> bool:
+    """Return True if module path is an entrypoint, test, or __main__-guarded script."""
+    parts = [p.lower() for p in rel.split("/") if p]
+    if any(p in {"test", "tests", "__tests__"} for p in parts[:-1]):
+        return True
+    name_low = parts[-1] if parts else ""
+    stem_low = Path(name_low).stem
+    if name_low in _ORPHAN_SKIP_BASES or stem_low in _ORPHAN_SKIP_STEMS or _ORPHAN_TEST_RE.match(name_low):
+        return True
+    rel_no_ext = rel.rsplit(".", 1)[0]
+    if any(rel_no_ext == mod or rel_no_ext.endswith(f"/{mod}") for mod in script_mods):
+        return True
+    return rel.endswith(".py") and _has_python_main_guard(root_path / rel)
+
+
+def _git_file_age_days(root_path: Path, rel: str) -> int | None:
+    """Return age in whole days since last git commit touching rel, or None if unavailable."""
+    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        proc = subprocess.run(
+            ["git", "log", "-1", "--format=%ct", "--", rel],
+            cwd=str(root_path),
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    raw = (proc.stdout or "").strip() if proc.returncode == 0 else ""
+    if not raw.isdigit():
+        return None
+    return max(0, int((time.time() - int(raw)) // 86400))
+
+
+def find_orphan_modules(root: Path | str, graph: Any) -> list[dict[str, Any]]:
+    """Return non-entrypoint zero-inbound modules with last-commit git age in days."""
+    root_path = Path(root).resolve()
+    script_mods = _read_pyproject_script_modules(root_path)
+    orphans: list[dict[str, Any]] = []
+    for node in sorted(graph.nodes()):
+        if graph.in_degree(node) != 0 or _is_orphan_excluded(root_path, node, script_mods):
+            continue
+        orphans.append({"path": node, "in_degree": 0, "age_days": _git_file_age_days(root_path, node)})
+    return orphans

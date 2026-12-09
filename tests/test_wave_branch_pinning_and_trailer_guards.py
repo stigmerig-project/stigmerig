@@ -133,3 +133,36 @@ def test_run_wave_concurrent_tasks_isolate_model_trailers(rig_repo, monkeypatch)
         msg = _git(repo, "log", "-n", "1", "--grep", f"Task-ID: {tid}", "--format=%B")
         model_lines = [line for line in msg.splitlines() if line.startswith("Model:")]
         assert model_lines == [f"Model: {expected_model}"] and _completed_payload(db, tid).get("model_id") == expected_model
+
+
+def test_wave_three_dot_diff_and_merge_conflict_restores_initial_branch(rig_repo) -> None:
+    repo, db, wt_mgr, runner = rig_repo
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_existing.py").write_text("def test_x():\n    assert 1 == 1\n", encoding="utf-8")
+    _git(repo, "add", "tests/test_existing.py")
+    _git(repo, "commit", "-m", "add existing test")
+    (db.rig_dir / "rig.json").write_text(json.dumps({"enforce_test_lock": True, "test_lock_mode": "existing_only"}), encoding="utf-8")
+    db.create_task("TSK-DOT", "Three dot diff ignores main-only commits", author="Arch")
+    wt = wt_mgr.create_worktree("TSK-DOT")
+    # Advance main with a test edit AFTER task/TSK-DOT forked; three-dot diff must ignore it.
+    (repo / "tests" / "test_existing.py").write_text("def test_x():\n    assert 2 == 2\n", encoding="utf-8")
+    _git(repo, "add", "tests/test_existing.py")
+    _git(repo, "commit", "-m", "main test update")
+    ok_dot, msg_dot = runner.run_task_in_worktree("TSK-DOT", "builder-1", lambda p: (p / "app.txt").write_text("ok\n", encoding="utf-8") is not None, verifier="ver-1")
+    assert ok_dot, msg_dot
+
+    # Failed merge_worktree with explicit target_branch restores initial_branch inside finally.
+    wt_c = wt_mgr.create_worktree("TSK-CONF")
+    (wt_c / "base.txt").write_text("branch-change\n", encoding="utf-8")
+    _git(wt_c, "add", "base.txt")
+    _git(wt_c, "commit", "-m", "branch edit")
+    _git(repo, "checkout", "-b", "feature/caller")
+    (repo / "base.txt").write_text("caller-change\n", encoding="utf-8")
+    _git(repo, "checkout", "main")
+    (repo / "base.txt").write_text("main-conflict\n", encoding="utf-8")
+    _git(repo, "add", "base.txt")
+    _git(repo, "commit", "-m", "main conflict")
+    _git(repo, "checkout", "feature/caller")
+    merged, _ = wt_mgr.merge_worktree("TSK-CONF", target_branch="main")
+    assert merged is False and get_active_branch(repo) == "feature/caller"
+    wt_mgr.remove_worktree("TSK-CONF", delete_branch=True)

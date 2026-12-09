@@ -480,6 +480,37 @@ class TelemetryExporter:
                 pairs.append((rev_sec, total_sec))
         return pairs
 
+    def _load_traps_summary(self) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Load trap registry entries and recurring blocker candidates."""
+        traps_list: List[Dict[str, Any]] = []
+        traps_path = self.db._resolve_blocker_traps_path() if hasattr(self.db, "_resolve_blocker_traps_path") else (self.db.rig_dir / "traps.json")
+        if traps_path.exists():
+            try:
+                traps_doc = json.loads(traps_path.read_text(encoding="utf-8"))
+                if isinstance(traps_doc, dict) and isinstance(traps_doc.get("traps"), list):
+                    traps_list = [x for x in traps_doc["traps"] if isinstance(x, dict)]
+            except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                traps_list = []
+        recurring = [t for t in traps_list if int(t.get("occurrences") or 0) >= 3 and str(t.get("status") or "").strip().lower() != "dismissed"]
+        return traps_list, recurring
+
+    def _count_health_waivers(self, events: Sequence[Mapping[str, Any]]) -> int:
+        """Count distinct tasks with approved transitional code-health waivers."""
+        waived_ids: set[str] = set()
+        for ev in events:
+            tid = str(ev.get("task_id") or "").strip()
+            if tid and ev.get("event_type") == "completed" and _parse_payload_dict(ev.get("payload")).get("health_waiver_approved"):
+                waived_ids.add(tid)
+        if self.db.audit_db_path.is_file():
+            try:
+                with self.db.get_audit_conn() as conn:
+                    for row in conn.execute("SELECT DISTINCT task_id FROM audit_log WHERE action = 'code_health_waiver_approved'"):
+                        if row["task_id"]:
+                            waived_ids.add(str(row["task_id"]))
+            except OSError:
+                return len(waived_ids)
+        return len(waived_ids)
+
     def compute_topology_and_dmv_metrics(self, events: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
         """Compute wave topology shapes, verifier overhead ratios, and blocker trap summaries."""
         tasks_by_id: Dict[str, Dict[str, Any]] = {}
@@ -706,22 +737,8 @@ class TelemetryExporter:
                     reason = payload_raw.strip() if isinstance(payload_raw, str) and payload_raw.strip() else "unspecified"
             reason_counts[reason] = reason_counts.get(reason, 0) + 1
 
-        traps_list: List[Dict[str, Any]] = []
-        traps_path = self.db.rig_dir / "traps.json"
-        if traps_path.exists():
-            try:
-                traps_doc = json.loads(traps_path.read_text(encoding="utf-8"))
-                if isinstance(traps_doc, dict) and isinstance(traps_doc.get("traps"), list):
-                    traps_list = [x for x in traps_doc["traps"] if isinstance(x, dict)]
-            except (OSError, json.JSONDecodeError, TypeError, ValueError):
-                traps_list = []
-
-        recurring_candidates = [
-            t
-            for t in traps_list
-            if int(t.get("occurrences") or 0) >= 3
-            and str(t.get("status") or "").strip().lower() != "dismissed"
-        ]
+        traps_list, recurring_candidates = self._load_traps_summary()
+        health_waiver_count = self._count_health_waivers(events)
 
         lines_added_total = sum(m["lines_added"] for m in diff_metrics_by_task.values())
         lines_deleted_total = sum(m["lines_deleted"] for m in diff_metrics_by_task.values())
@@ -766,6 +783,7 @@ class TelemetryExporter:
             "max_task_diff_lines": max_task_diff_lines,
             "oversized_diff_tasks": oversized_diff_tasks,
             "oversized_diff_count": oversized_diff_count,
+            "health_waiver_count": health_waiver_count,
             "epics": epics_summary,
             "blocked_reasons": {
                 "by_reason": reason_counts,

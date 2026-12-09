@@ -42,7 +42,7 @@ def _package_version() -> str:
 
         return str(__version__)
     except Exception:
-        return "0.2.2"
+        return "0.2.3"
 
 
 def _sha256_16(data: bytes) -> str:

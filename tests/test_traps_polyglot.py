@@ -1293,6 +1293,55 @@ class TestRustHygieneAndCfgTestMasking(_HermeticTempTestCase):
         self.assertEqual(report["scanned_files"], 1)
         self.assertEqual(report["violations"], [])
 
+    def test_appsec_opt_in_pack_and_verify_receipt_cli(self) -> None:
+        repo = self.tmp_dir / "appsec_repo"
+        (repo / "src").mkdir(parents=True)
+        # --pack all must NOT include appsec traps (remains 13).
+        all_reg = repo / "all.json"
+        self.assertEqual(len(seed_starter_traps(all_reg, pack="all", status="promoted")), 13)
+
+        appsec_reg = repo / "appsec.json"
+        rc_seed, out_seed, err_seed = self.run_cli(["traps", "seed", "--pack", "appsec", "--registry", str(appsec_reg), "--json"], cwd=repo)
+        self.assertEqual(rc_seed, 0, err_seed)
+        self.assertEqual(json.loads(out_seed)["seeded_count"], 4)
+
+        rc_ver, out_ver, err_ver = self.run_cli(["traps", "verify", "--registry", str(appsec_reg), "--json"], cwd=repo)
+        self.assertEqual(rc_ver, 0, err_ver)
+        self.assertTrue(json.loads(out_ver)["ok"])
+
+        (repo / "src" / "vuln.py").write_text("import subprocess\nsubprocess.run(c, sh" + "ell=True)\ncur.exec" + "ute(f'SELECT {x}')\nHOST='0.0." + "0.0'\n", encoding="utf-8")
+        (repo / "src" / "dom.ts").write_text("export const f = (el: any, s: string) => { el.inner" + "HTML = s; };\n", encoding="utf-8")
+        rc_s, out_s, _ = self.run_cli(["traps", "scan", "src", "--registry", str(appsec_reg), "--json"], cwd=repo)
+        self.assertEqual(rc_s, 1)
+        hit_ids = {v["trap_id"] for v in json.loads(out_s)["violations"]}
+        self.assertEqual(hit_ids, {"TRAP-APP-001", "TRAP-APP-002", "TRAP-APP-003", "TRAP-APP-004"})
+
+        # verify-receipt: valid DISPROVED/LOW passes; CONFIRMED HIGH fails; bad schema fails.
+        ok_rec = repo / "ok_receipt.json"
+        ok_rec.write_text(json.dumps({
+            "schema_version": 1,
+            "hunters": ["hunter-1"],
+            "findings": [{"id": "F-1", "path": "src/a.py", "line": 10, "check_class": "sql", "severity": "HIGH", "verifier_model": "model-v", "verifier_conversation_id": "conv-1", "verdict": "DISPROVED"}],
+        }), encoding="utf-8")
+        rc_ok, out_ok, _ = self.run_cli(["traps", "verify-receipt", "--file", str(ok_rec), "--json"], cwd=repo)
+        self.assertEqual(rc_ok, 0)
+        self.assertTrue(json.loads(out_ok)["ok"])
+
+        bad_rec = repo / "bad_receipt.json"
+        bad_rec.write_text(json.dumps({
+            "schema_version": 1,
+            "hunters": ["hunter-1"],
+            "findings": [{"id": "F-2", "path": "src/a.py", "line": 12, "check_class": "sql", "severity": "CRITICAL", "verifier_model": "model-v", "verifier_conversation_id": "conv-2", "verdict": "CONFIRMED"}],
+        }), encoding="utf-8")
+        rc_bad, out_bad, _ = self.run_cli(["traps", "verify-receipt", "--file", str(bad_rec), "--json"], cwd=repo)
+        self.assertEqual(rc_bad, 1)
+        self.assertEqual(json.loads(out_bad)["unresolved_findings"], ["F-2"])
+
+        schema_rec = repo / "schema_bad.json"
+        schema_rec.write_text(json.dumps({"schema_version": 2, "hunters": [], "findings": []}), encoding="utf-8")
+        rc_sch, _, _ = self.run_cli(["traps", "verify-receipt", "--file", str(schema_rec)], cwd=repo)
+        self.assertEqual(rc_sch, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,11 +13,14 @@ import os
 import re
 import sqlite3
 import stat
+import subprocess
 import tempfile
 import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from stigmerig import __version__
+import stigmerig.traps as _traps_mod
 from stigmerig.traps import trap_file_lock
 
 
@@ -62,7 +65,7 @@ HIGH_FRICTION_PR_RUBRIC: Tuple[str, ...] = (
     "PR Rubric [verification]: Show targeted checks fail before the change and pass after it, or state why no pre-change failure exists. Cite pass/fail counts as --evidence.",
 )
 
-BAND_METRICS: Tuple[str, ...] = ("exec_seconds", "review_seconds", "diff_lines", "net_loc_delta")
+BAND_METRICS: Tuple[str, ...] = _traps_mod.BAND_METRICS
 
 
 def _validate_diff_metrics(metrics: Optional[Mapping[str, Any]]) -> Optional[Dict[str, int]]:
@@ -209,7 +212,7 @@ VERIFY_ONLY_ARCHETYPES: frozenset[str] = frozenset({
     "policy_gatekeeper",
     "topology_reader",
 })
-DEFAULT_FRONTIER_MODEL_TOKENS: Tuple[str, ...] = ("opus", "carbon", "argon", "tier-pro", "gpt-5-pro", "o3-pro")
+DEFAULT_FRONTIER_MODEL_TOKENS: Tuple[str, ...] = _traps_mod.DEFAULT_FRONTIER_MODEL_TOKENS
 TASK_ID_PATTERN: re.Pattern[str] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _TRAP_STOP_WORDS: frozenset[str] = frozenset({
     "with", "from", "that", "this", "have", "been", "were", "when", "what",
@@ -368,8 +371,8 @@ Active multi-agent coordination environment managed by StigmeRig.
 - Task State: `.stigmerig/`
 """
 
-DEFAULT_RIG_JSON_TEMPLATE = """{
-  "version": "0.1.0",
+DEFAULT_RIG_JSON_TEMPLATE = f"""{{
+  "version": "{__version__}",
   "icm_enabled": true,
   "max_pending_review": 3,
   "high_friction_tags": [
@@ -379,15 +382,15 @@ DEFAULT_RIG_JSON_TEMPLATE = """{
     "release",
     "destructive"
   ],
-  "platform_targets": {},
-  "freshness": {
+  "platform_targets": {{}},
+  "freshness": {{
     "stale_threshold_days": 180,
     "protected_globs": [
       "**/migrations/**",
       "**/contracts/**"
     ]
-  }
-}
+  }}
+}}
 """
 
 
@@ -438,16 +441,7 @@ def derive_seat(agent: Optional[str] = None) -> str:
     return "default"
 
 
-def _validate_model_string(value: str, label: str) -> str:
-    """Validate and strip a non-empty printable model identifier."""
-    if (
-        not isinstance(value, str)
-        or not value.strip()
-        or any(c in value for c in ("\r", "\n", "\t", "\x00"))
-        or not value.isprintable()
-    ):
-        raise ValueError(f"{label} must be a non-empty printable string")
-    return value.strip()
+_validate_model_string = _traps_mod._validate_model_string
 
 
 def resolve_model_id(model_id: Optional[str] = None) -> Optional[str]:
@@ -645,321 +639,136 @@ def measure_skills_budget(
     }
 
 
-def resolve_rig_dir(override: Optional[Path | str] = None) -> Path:
-    """Resolve the StigmeRig state directory.
-
-    Order of precedence:
-    1. Explicit override argument.
-    2. STIGMERIG_ROOT environment variable.
-    3. .stigmerig in the current working directory.
-    """
-    if override:
-        return Path(override).resolve()
-    env_root = os.environ.get("STIGMERIG_ROOT")
-    if env_root:
-        return Path(env_root).resolve()
-    return (Path.cwd() / ".stigmerig").resolve()
-
-
-_PLAN_REVIEW_INDEPENDENCE_MODES: frozenset[str] = frozenset({"zero_episode", "cross_model", "advisory"})
-
-
-def _validate_printable_str(raw_val: Any, field: str) -> str:
-    """Validate a non-empty printable string field in rig.json."""
-    if not isinstance(raw_val, str) or not raw_val.strip() or not raw_val.isprintable():
-        raise ValueError(f"Invalid {field} in rig.json: must be a non-empty printable string")
-    return raw_val.strip()
-
-
-def _validate_str_list(raw_val: Any, field: str, *, posix_norm: bool = False) -> Tuple[str, ...]:
-    """Validate a list of non-empty printable strings from rig.json."""
-    if not isinstance(raw_val, list):
-        raise ValueError(f"Invalid {field} in rig.json: must be a list of non-empty printable strings")
-    items: List[str] = []
-    for item in raw_val:
-        text = _validate_printable_str(item, field)
-        items.append(text.replace("\\", "/") if posix_norm else text)
-    return tuple(items)
+resolve_rig_dir = _traps_mod.resolve_rig_dir
+_PLAN_REVIEW_INDEPENDENCE_MODES: frozenset[str] = _traps_mod._PLAN_REVIEW_INDEPENDENCE_MODES
+_validate_printable_str = _traps_mod._validate_printable_str
+_validate_str_list = _traps_mod._validate_str_list
+_validate_non_neg_int = _traps_mod._validate_non_neg_int
+_TEST_LOCK_MODES: frozenset[str] = _traps_mod._TEST_LOCK_MODES
+_WAIVER_METRICS: frozenset[str] = frozenset({"loc", "cc", "params"})
+_GIT_ENV_STRIP: frozenset[str] = frozenset({
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+})
+_parse_rig_governance_scalars = _traps_mod._parse_rig_governance_scalars
+_parse_rig_friction_fields = _traps_mod._parse_rig_friction_fields
+_parse_rig_model_mappings = _traps_mod._parse_rig_model_mappings
+_parse_freshness_rig_config = _traps_mod._parse_freshness_rig_config
+_validate_band_bounds = _traps_mod._validate_band_bounds
+_validate_single_control_band = _traps_mod._validate_single_control_band
+_parse_control_bands_rig_config = _traps_mod._parse_control_bands_rig_config
+_merge_legacy_rig_config = _traps_mod._merge_legacy_rig_config
+_parse_plan_review_rig_config = _traps_mod._parse_plan_review_rig_config
+_parse_scan_rig_config = _traps_mod._parse_scan_rig_config
+_parse_secrets_rig_config = _traps_mod._parse_secrets_rig_config
+_parse_workflow_and_scan_rig_config = _traps_mod._parse_workflow_and_scan_rig_config
+_default_rig_config = _traps_mod._default_rig_config
 
 
-def _validate_non_neg_int(val: Any, field: str, minimum: int) -> int:
-    """Validate an integer field >= minimum, rejecting booleans."""
-    if isinstance(val, bool) or not isinstance(val, int) or val < minimum:
-        raise ValueError(f"Invalid {field} in rig.json: {val!r}")
-    return val
+def _parse_health_waiver_target(raw_target: str) -> Dict[str, str]:
+    """Parse and validate <path:unit:metric> health waiver target."""
+    if not isinstance(raw_target, str) or not raw_target.strip() or not raw_target.isprintable():
+        raise ValueError("--health-waiver must be a non-empty printable '<path>:<unit>:<metric>' string")
+    parts = raw_target.strip().rsplit(":", 2)
+    if len(parts) != 3:
+        raise ValueError("--health-waiver must have format '<path>:<unit>:<metric>'")
+    norm_path = parts[0].strip().replace("\\", "/").lstrip("./").lstrip("/")
+    unit_name = parts[1].strip()
+    metric = parts[2].strip().lower()
+    if not norm_path or not unit_name or metric not in _WAIVER_METRICS:
+        raise ValueError("--health-waiver must specify non-empty path, unit, and metric in {loc, cc, params}")
+    return {"path": norm_path, "unit": unit_name, "metric": metric, "target": f"{norm_path}:{unit_name}:{metric}"}
 
 
-def _parse_rig_governance_scalars(raw: Dict[str, Any], defaults: Dict[str, Any]) -> None:
-    """Validate optional boolean and integer governance limits in rig.json."""
-    if raw.get("max_pending_review") is not None:
-        defaults["max_pending_review"] = _validate_non_neg_int(
-            raw["max_pending_review"], "max_pending_review", 0
-        )
-    for bool_key in ("enforce_test_lock", "enforce_code_health"):
-        raw_flag = raw.get(bool_key)
-        if raw_flag is not None:
-            if not isinstance(raw_flag, bool):
-                raise ValueError(f"Invalid {bool_key} in rig.json: {raw_flag!r}")
-            defaults[bool_key] = raw_flag
-    if raw.get("max_diff_lines") is not None:
-        defaults["max_diff_lines"] = _validate_non_neg_int(
-            raw["max_diff_lines"], "max_diff_lines", 1
-        )
-
-
-def _parse_rig_friction_fields(raw: Dict[str, Any], defaults: Dict[str, Any]) -> None:
-    """Validate optional high-friction tags, globs, and frontier tokens from rig.json."""
-    raw_tags = raw.get("high_friction_tags")
-    if raw_tags is not None:
-        if not isinstance(raw_tags, list) or any(not isinstance(t, str) or not t.strip() for t in raw_tags):
-            raise ValueError("Invalid high_friction_tags in rig.json: must be a list of non-empty strings")
-        defaults["high_friction_tags"] = frozenset(t.strip().lower() for t in raw_tags)
-
-    raw_globs = raw.get("high_friction_globs")
-    if raw_globs is not None:
-        if not isinstance(raw_globs, list) or any(not isinstance(g, str) or not g.strip() for g in raw_globs):
-            raise ValueError("Invalid high_friction_globs in rig.json: must be a list of non-empty strings")
-        defaults["high_friction_globs"] = tuple(g.strip().replace("\\", "/") for g in raw_globs)
-
-    raw_tokens = raw.get("frontier_model_tokens")
-    if raw_tokens is not None:
-        defaults["frontier_model_tokens"] = tuple(
-            t.lower() for t in _validate_str_list(raw_tokens, "frontier_model_tokens")
-        )
-
-
-def _parse_rig_model_mappings(raw: Dict[str, Any], defaults: Dict[str, Any]) -> None:
-    """Validate optional archetype_models and platform_targets maps from rig.json."""
-    raw_models = raw.get("archetype_models")
-    if raw_models is not None:
-        if not isinstance(raw_models, dict):
-            raise ValueError("Invalid archetype_models in rig.json: must be an object")
-        norm_models: Dict[str, str] = {}
-        for k, v in raw_models.items():
-            norm_models[_validate_printable_str(k, "archetype_models key").lower()] = _validate_model_string(
-                v, "archetype_models value"
-            )
-        defaults["archetype_models"] = norm_models
-
-    raw_targets = raw.get("platform_targets")
-    if raw_targets is not None:
-        if not isinstance(raw_targets, dict):
-            raise ValueError("Invalid platform_targets in rig.json: must be an object")
-        norm_targets: Dict[str, str] = {}
-        for k, v in raw_targets.items():
-            norm_targets[_validate_printable_str(k, "platform_targets key").lower()] = _validate_printable_str(
-                v, "platform_targets value"
-            )
-        defaults["platform_targets"] = norm_targets
-
-
-def _parse_freshness_rig_config(raw_freshness: Any, base_freshness: Dict[str, Any]) -> Dict[str, Any]:
-    """Validate optional freshness threshold and protected glob config from rig.json."""
-    if not isinstance(raw_freshness, dict):
-        raise ValueError("Invalid freshness in rig.json: must be an object")
-    freshness_cfg = dict(base_freshness)
-    stale_days = raw_freshness.get("stale_threshold_days")
-    if stale_days is not None:
-        freshness_cfg["stale_threshold_days"] = _validate_non_neg_int(
-            stale_days, "freshness.stale_threshold_days", 1
-        )
-    protected_globs = raw_freshness.get("protected_globs")
-    if protected_globs is not None:
-        freshness_cfg["protected_globs"] = _validate_str_list(
-            protected_globs, "freshness.protected_globs", posix_norm=True
-        )
-    return freshness_cfg
-
-
-def _validate_band_bounds(metric: str, window: Any, min_samples: Any) -> None:
-    """Validate window and min_samples bounds for a control_bands metric."""
-    if isinstance(window, bool) or not isinstance(window, int) or window < 5:
-        raise ValueError(f"Invalid control_bands[{metric!r}].window in rig.json: {window!r}")
-    if isinstance(min_samples, bool) or not isinstance(min_samples, int) or min_samples < 5 or min_samples > window:
-        raise ValueError(f"Invalid control_bands[{metric!r}].min_samples in rig.json: {min_samples!r}")
-
-
-def _validate_single_control_band(metric: str, m_cfg: Any, cb_defaults: Dict[str, Any]) -> Dict[str, Any]:
-    """Validate a single metric entry inside rig.json control_bands."""
-    if not isinstance(m_cfg, dict):
-        raise ValueError(f"Invalid control_bands[{metric!r}] in rig.json: must be an object")
-    unknown_keys = set(m_cfg.keys()) - frozenset(cb_defaults)
-    if unknown_keys:
-        raise ValueError(f"Invalid control_bands[{metric!r}] keys in rig.json: {sorted(unknown_keys)!r}")
-    merged = {**cb_defaults, **m_cfg}
-    _validate_band_bounds(metric, merged["window"], merged["min_samples"])
-    direction = merged["direction"]
-    if not isinstance(direction, str) or direction not in {"upper", "both"}:
-        raise ValueError(f"Invalid control_bands[{metric!r}].direction in rig.json: {direction!r}")
-    rules = merged["rules"]
-    if not isinstance(rules, str) or rules not in {"western_electric", "sigma"}:
-        raise ValueError(f"Invalid control_bands[{metric!r}].rules in rig.json: {rules!r}")
-    return merged
-
-
-def _parse_control_bands_rig_config(raw_cb: Any) -> Dict[str, Dict[str, Any]]:
-    """Validate optional SPC control_bands overrides from rig.json."""
-    if not isinstance(raw_cb, dict):
-        raise ValueError("Invalid control_bands in rig.json: must be an object")
-    cb_defaults: Dict[str, Any] = {
-        "window": 20,
-        "min_samples": 8,
-        "direction": "upper",
-        "rules": "western_electric",
-    }
-    norm_cb: Dict[str, Dict[str, Any]] = {}
-    for metric, m_cfg in raw_cb.items():
-        if metric not in BAND_METRICS:
-            raise ValueError(f"Invalid control_bands metric in rig.json: {metric!r}")
-        norm_cb[metric] = _validate_single_control_band(metric, m_cfg, cb_defaults)
-    return norm_cb
-
-
-def _merge_legacy_rig_config(raw: Dict[str, Any], defaults: Dict[str, Any]) -> Dict[str, Any]:
-    """Parse and merge core governance, friction, model, freshness, and SPC fields from rig.json."""
-    _parse_rig_governance_scalars(raw, defaults)
-    _parse_rig_friction_fields(raw, defaults)
-    _parse_rig_model_mappings(raw, defaults)
-    if raw.get("freshness") is not None:
-        defaults["freshness"] = _parse_freshness_rig_config(raw["freshness"], defaults["freshness"])
-    if raw.get("control_bands") is not None:
-        defaults["control_bands"] = _parse_control_bands_rig_config(raw["control_bands"])
-    return defaults
-
-
-def _parse_plan_review_rig_config(raw_pr: Any, base_pr: Dict[str, Any]) -> Dict[str, Any]:
-    """Validate optional plan_review configuration from rig.json."""
-    if not isinstance(raw_pr, dict):
-        raise ValueError("Invalid plan_review in rig.json: must be an object")
-    pr_cfg = dict(base_pr)
-    mode = raw_pr.get("independence_mode")
-    if mode is not None:
-        if not isinstance(mode, str) or mode not in _PLAN_REVIEW_INDEPENDENCE_MODES:
-            raise ValueError(f"Invalid plan_review.independence_mode in rig.json: {mode!r}")
-        pr_cfg["independence_mode"] = mode
-    return pr_cfg
-
-
-def _parse_scan_rig_config(raw_scan: Any, base_scan: Dict[str, Any]) -> Dict[str, Any]:
-    """Validate optional scan exclusion and target lists from rig.json."""
-    if not isinstance(raw_scan, dict):
-        raise ValueError("Invalid scan in rig.json: must be an object")
-    scan_cfg = dict(base_scan)
-    scan_fields = (
-        ("exclude_dirs", False),
-        ("exclude_rel_prefixes", True),
-        ("sentinel_files", False),
-        ("ignore_files", False),
-        ("default_targets", True),
-    )
-    for key, posix_norm in scan_fields:
-        if key in raw_scan and raw_scan[key] is not None:
-            scan_cfg[key] = _validate_str_list(raw_scan[key], f"scan.{key}", posix_norm=posix_norm)
-    return scan_cfg
-
-
-def _parse_secrets_rig_config(raw_secrets: Any) -> Tuple[Tuple[re.Pattern[str], str], ...]:
-    """Validate and compile secrets.extra_patterns entries from rig.json."""
-    if not isinstance(raw_secrets, dict):
-        raise ValueError("Invalid secrets in rig.json: must be an object")
-    raw_patterns = raw_secrets.get("extra_patterns")
-    if raw_patterns is None:
-        return ()
-    if not isinstance(raw_patterns, list):
-        raise ValueError("Invalid secrets.extra_patterns in rig.json: must be a list")
-    compiled: List[Tuple[re.Pattern[str], str]] = []
-    for idx, entry in enumerate(raw_patterns):
-        if not isinstance(entry, dict):
-            raise ValueError(f"Invalid secrets.extra_patterns[{idx}] in rig.json: must be an object")
-        pat = entry.get("pattern")
-        desc = entry.get("description")
-        if not isinstance(pat, str) or not pat.strip():
-            raise ValueError(f"Invalid secrets.extra_patterns[{idx}].pattern in rig.json")
-        if not isinstance(desc, str) or not desc.strip():
-            raise ValueError(f"Invalid secrets.extra_patterns[{idx}].description in rig.json")
+def _validate_waiver_payback_title(raw_title: str) -> str:
+    """Validate payback follow-up title contains <=90d \x40remove-when tag."""
+    if (
+        not isinstance(raw_title, str)
+        or any(c in raw_title for c in ("\r", "\n", "\t", "\x00"))
+        or not raw_title.isprintable()
+    ):
+        raise ValueError("--waiver-payback must be a single-line printable string")
+    title = raw_title.strip()
+    if not title or len(title) > 240:
+        raise ValueError("--waiver-payback must be 1..240 characters")
+    if "@remove-when" not in title.lower():
+        raise ValueError("--waiver-payback must include an '\x40remove-when' payback horizon (<=90d)")
+    if day_m := re.search(r"@remove-when(?::|\s)+(\d+)\s*d\b", title, re.IGNORECASE):
+        days = int(day_m.group(1))
+        if days < 1 or days > 90:
+            raise ValueError(f"--waiver-payback horizon {days}d exceeds 90d maximum")
+    if date_m := re.search(r"@remove-when(?::|\s)+(\d{4}-\d{2}-\d{2})\b", title, re.IGNORECASE):
         try:
-            compiled.append((re.compile(pat), desc.strip()))
-        except re.error as exc:
-            raise ValueError(f"Invalid regex in secrets.extra_patterns[{idx}].pattern: {exc}") from exc
-    return tuple(compiled)
+            due = datetime.date.fromisoformat(date_m.group(1))
+        except ValueError as exc:
+            raise ValueError(f"Invalid \x40remove-when date in --waiver-payback: {date_m.group(1)}") from exc
+        delta_days = (due - datetime.datetime.now(datetime.timezone.utc).date()).days
+        if delta_days < 0 or delta_days > 90:
+            raise ValueError(f"--waiver-payback date {due.isoformat()} must be within 0..90 days")
+    return title
 
 
-def _parse_workflow_and_scan_rig_config(raw: Dict[str, Any], defaults: Dict[str, Any]) -> None:
-    """Parse optional workflow, plan-review, trap, scan, and secret patterns from rig.json."""
-    for key in ("plans_dir", "retros_dir"):
-        if raw.get(key) is not None:
-            defaults[key] = _validate_printable_str(raw[key], key)
-
-    if raw.get("plan_review") is not None:
-        defaults["plan_review"] = _parse_plan_review_rig_config(raw["plan_review"], defaults["plan_review"])
-
-    raw_traps = raw.get("traps")
-    if raw_traps is not None:
-        if not isinstance(raw_traps, dict):
-            raise ValueError("Invalid traps in rig.json: must be an object")
-        traps_cfg = dict(defaults["traps"])
-        if raw_traps.get("registry_path") is not None:
-            traps_cfg["registry_path"] = _validate_printable_str(raw_traps["registry_path"], "traps.registry_path")
-        defaults["traps"] = traps_cfg
-
-    if raw.get("scan") is not None:
-        defaults["scan"] = _parse_scan_rig_config(raw["scan"], defaults["scan"])
-
-    if raw.get("secrets") is not None:
-        defaults["secrets"] = {"extra_patterns": _parse_secrets_rig_config(raw["secrets"])}
-
-
-def _default_rig_config() -> Dict[str, Any]:
-    """Return default StigmeRig rig.json configuration values."""
+def build_health_waiver_request(
+    health_waiver: Optional[str],
+    waiver_reason: Optional[str],
+    waiver_payback: Optional[str],
+    max_overshoot_pct: int = 25,
+) -> Optional[Dict[str, Any]]:
+    """Validate and construct a structured transitional code-health waiver payload."""
+    supplied = [health_waiver is not None, waiver_reason is not None, waiver_payback is not None]
+    if not any(supplied):
+        return None
+    if not all(supplied):
+        raise ValueError("--health-waiver, --waiver-reason, and --waiver-payback must all be provided together")
+    target_info = _parse_health_waiver_target(health_waiver or "")
+    if (
+        not isinstance(waiver_reason, str)
+        or any(c in waiver_reason for c in ("\r", "\n", "\t", "\x00"))
+        or not waiver_reason.isprintable()
+        or len(waiver_reason.strip()) < 20
+    ):
+        raise ValueError("--waiver-reason must be a single-line printable string of at least 20 characters")
+    payback = _validate_waiver_payback_title(waiver_payback or "")
     return {
-        "max_pending_review": None,
-        "high_friction_tags": frozenset(),
-        "high_friction_globs": (),
-        "archetype_models": {},
-        "frontier_model_tokens": DEFAULT_FRONTIER_MODEL_TOKENS,
-        "platform_targets": {},
-        "freshness": {
-            "stale_threshold_days": 180,
-            "protected_globs": ("**/migrations/**", "**/contracts/**"),
-        },
-        "enforce_test_lock": False,
-        "enforce_code_health": False,
-        "max_diff_lines": 400,
-        "control_bands": {},
-        "plans_dir": "docs/plans",
-        "retros_dir": ".stigmerig/retros",
-        "plan_review": {"independence_mode": "zero_episode"},
-        "traps": {"registry_path": None},
-        "scan": {
-            "exclude_dirs": (),
-            "exclude_rel_prefixes": (),
-            "sentinel_files": (),
-            "ignore_files": (),
-            "default_targets": (),
-        },
-        "secrets": {"extra_patterns": ()},
+        **target_info,
+        "reason": waiver_reason.strip(),
+        "payback_title": payback,
+        "max_overshoot_pct": int(max_overshoot_pct),
     }
 
 
-def load_rig_config(rig_dir: Optional[Path | str] = None) -> Dict[str, Any]:
-    """Load and validate rig.json from rig_dir without creating any directory or database."""
-    resolved_dir = resolve_rig_dir(rig_dir)
-    defaults = _default_rig_config()
-    rig_json = resolved_dir / "rig.json"
-    if not rig_json.is_file():
-        return defaults
+def _filter_waived_code_health_violations(
+    violations: Sequence[Mapping[str, Any]],
+    waiver: Optional[Mapping[str, Any]],
+) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Filter at most one single-unit metric breach covered within waiver overshoot cap."""
+    if not violations or not waiver:
+        return [dict(v) for v in violations], None
+    w_path = str(waiver.get("path") or "").replace("\\", "/").lstrip("./").lstrip("/")
+    w_unit = str(waiver.get("unit") or "")
+    w_metric = str(waiver.get("metric") or "").lower()
+    pct = int(waiver.get("max_overshoot_pct", 25))
+    remaining: List[Dict[str, Any]] = []
+    matched: Optional[Dict[str, Any]] = None
+    for v in violations:
+        v_path = str(v.get("path") or "").replace("\\", "/").lstrip("./").lstrip("/")
+        if matched is None and v_path == w_path and v.get("unit") == w_unit and str(v.get("metric") or "").lower() == w_metric:
+            before = v.get("before")
+            limit = int(v["limit"])
+            ceiling = limit if before is None else max(limit, int(before))
+            waived_ceil = math.floor(ceiling * (1 + pct / 100))
+            if int(v["after"]) <= waived_ceil:
+                matched = {**dict(v), "ceiling": ceiling, "waived_ceiling": waived_ceil}
+                continue
+        remaining.append(dict(v))
+    return remaining, matched
 
-    try:
-        raw = json.loads(rig_json.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f"Invalid rig.json at {rig_json}: {exc}") from exc
 
-    if not isinstance(raw, dict):
-        raise ValueError(f"Invalid rig.json at {rig_json}: root must be a JSON object")
-
-    _merge_legacy_rig_config(raw, defaults)
-    _parse_workflow_and_scan_rig_config(raw, defaults)
-    return defaults
+load_rig_config = _traps_mod.load_rig_config
 
 
 class StigmeRigDB:
@@ -1051,12 +860,13 @@ class StigmeRigDB:
         task: Mapping[str, Any],
         touched_paths: Sequence[str] = (),
     ) -> Tuple[str, ...]:
-        """Return the 4-axis PR rubric criteria when task tags or paths trigger intentional friction."""
+        """Return configured or default PR rubric criteria when task triggers intentional friction."""
         if not isinstance(task, Mapping):
             return ()
         norm_touched = self._validate_touched_paths(touched_paths)
         if self._matches_intentional_friction(dict(task), norm_touched):
-            return HIGH_FRICTION_PR_RUBRIC
+            cfg = self._load_rig_config()
+            return cfg.get("high_friction_rubric") or HIGH_FRICTION_PR_RUBRIC
         return ()
 
     def is_test_lock_active(self, task: Mapping[str, Any]) -> bool:
@@ -1069,20 +879,56 @@ class StigmeRigDB:
         task_tags = {t.strip().lower() for t in str(task.get("tags") or "").split(",") if t.strip()}
         return "lock-tests" in task_tags
 
+    def resolve_locked_test_paths(
+        self,
+        touched_paths: Sequence[str],
+        base_ref: str = "HEAD",
+        repo_root: Optional[Path] = None,
+    ) -> List[str]:
+        """Return sorted test paths subject to test-lock under mode and exclude globs."""
+        if not touched_paths:
+            return []
+        cfg = self._load_rig_config()
+        excludes: Tuple[str, ...] = cfg.get("test_lock_exclude_globs") or ()
+        cands = sorted({
+            p for p in touched_paths
+            if _is_test_path(p) and not any(_match_segment_glob(p, pat) for pat in excludes)
+        })
+        if not cands or cfg.get("test_lock_mode", "all") != "existing_only":
+            return cands
+        root = Path(repo_root or self.rig_dir.parent).resolve()
+        if not (root / ".git").exists():
+            return cands
+        clean_env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
+        proc = subprocess.run(
+            ["git", "ls-tree", "-r", "--name-only", base_ref],
+            cwd=str(root),
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return []
+        existing = {ln.strip().replace("\\", "/").lstrip("/") for ln in proc.stdout.splitlines() if ln.strip()}
+        return [p for p in cands if p.strip().replace("\\", "/").lstrip("/") in existing]
+
     def _enforce_test_lock_if_active(
         self,
         task: Mapping[str, Any],
         touched_paths: Sequence[str],
         audit_agent: str,
         archetype_override: Optional[str] = None,
+        base_ref: str = "HEAD",
+        repo_root: Optional[Path] = None,
     ) -> None:
-        """Block non-unit_tester tasks from mutating test paths under active test lock."""
+        """Block non-unit_tester tasks from mutating locked test paths under active test lock."""
         if not touched_paths or not self.is_test_lock_active(task):
             return
         arch = str(archetype_override or task.get("archetype") or "diff_synthesizer").strip()
         if arch.lower() == "unit_tester":
             return
-        locked = sorted({p for p in touched_paths if _is_test_path(p)})
+        locked = self.resolve_locked_test_paths(touched_paths, base_ref=base_ref, repo_root=repo_root)
         if not locked:
             return
         safe_agent = (audit_agent or "unknown").replace("\r", " ").replace("\n", " ")
@@ -1121,27 +967,29 @@ class StigmeRigDB:
         touched_paths: Sequence[str],
         audit_agent: str,
         check_code_health: bool = False,
-    ) -> None:
-        """Run lazy stigmerig.health diff ratchet and block breaches with PermissionError."""
+        health_waiver: Optional[Mapping[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Run lazy stigmerig.health diff ratchet and block unwaived breaches."""
         if not self.is_code_health_active(task, explicit_flag=check_code_health):
-            return
+            return None
         repo_root = self.rig_dir.parent
         if not (repo_root / ".git").exists():
-            return
+            return None
         from stigmerig.health import audit_git_diff
 
         result = audit_git_diff(repo_root, base_ref="HEAD", paths=touched_paths or None)
-        if result["ok"]:
-            return
+        remaining, waived = _filter_waived_code_health_violations(result["violations"], health_waiver)
+        if not remaining:
+            return waived
         safe_agent = (audit_agent or "unknown").replace("\r", " ").replace("\n", " ")
         self.log_audit(
             task_id=str(task["id"]),
             action="code_health_blocked",
             agent=safe_agent,
             verification_status="fail",
-            payload=json.dumps({"violations": result["violations"]}),
+            payload=json.dumps({"violations": remaining}),
         )
-        summary = "; ".join(f"{v['path']}:{v['unit']}:{v['metric']}={v['after']}" for v in result["violations"][:3])
+        summary = "; ".join(f"{v['path']}:{v['unit']}:{v['metric']}={v['after']}" for v in remaining[:3])
         raise PermissionError(f"Code-health gate blocked task '{task['id']}': {summary}")
 
     def _validate_icm_paths(self, *, include_icm_files: bool = True) -> None:
@@ -1352,6 +1200,9 @@ class StigmeRigDB:
 
     def check_icm(self) -> Tuple[bool, str]:
         """Verify ICM directive digests read-only without creating files or databases."""
+        self._validate_icm_paths(include_icm_files=False)
+        if not self._load_rig_config().get("icm_enabled", True):
+            return True, "ICM directives check skipped (icm_enabled: false in rig.json)"
         self._validate_icm_paths(include_icm_files=True)
         agents_file = self.rig_dir.parent / "AGENTS.md"
         sidecar_file = self.rig_dir / "AGENTS.stigmerig.md"
@@ -2132,49 +1983,49 @@ Add task details and acceptance criteria here.
                 (task_id, event_agent, payload_json, tx_now),
             )
 
-            audit_specs: List[Tuple[str, str, str, str, str]] = [
-                (task_id, "task_completed", audit_agent, verification_status, payload_json)
-            ]
-            fu_audit_author = fu_author.replace("\r", " ").replace("\n", " ").strip()
-            for fu_id, fu_title, _ in created_fu_records:
-                audit_specs.append((
-                    fu_id,
-                    "task_created",
-                    fu_audit_author,
-                    "unverified",
-                    json.dumps({
-                        "title": fu_title,
-                        "parent_id": None,
-                        "origin_task_id": task_id,
-                        "origin_parent_id": origin_parent_id,
-                    }),
-                ))
+            audit_specs = self._build_completion_audit_specs(
+                task,
+                (audit_agent, verification_status, payload_json, fu_author),
+                event_payload,
+                created_fu_records,
+            )
             return audit_specs
 
         ok, _ = self._run_coupled_queue_audit_tx(_queue_fn, now=now)
         if not ok:
             return False, cas_fail_msg
-
-        for fu_id, fu_title, fu_file in created_fu_records:
-            if not fu_file.exists() and not _is_link_or_junction(fu_file):
-                scaffold = (
-                    f"# {fu_id}: {fu_title}\n\n"
-                    f"- **Parent**: None\n"
-                    f"- **Origin**: {task_id}\n"
-                    f"- **Archetype**: `diff_synthesizer`\n"
-                    f"- **Tags**: follow-up\n"
-                    f"- **Author**: {fu_author}\n"
-                    f"- **Created**: {now}\n\n"
-                    f"## Description\n\n"
-                    f"Follow-up task spawned from {task_id}.\n"
-                )
-                _atomic_write_text(fu_file, scaffold)
-
+        self._scaffold_follow_up_files(task_id, fu_author, now, created_fu_records)
         if follow_up_ids_out is not None and created_fu_records:
             follow_up_ids_out.extend(fu_id for fu_id, _, _ in created_fu_records)
-
         self.sync_board()
         return True, success_msg
+
+    def _build_completion_audit_specs(
+        self,
+        task: Mapping[str, Any],
+        audit_meta: Tuple[str, str, str, str],
+        event_payload: Mapping[str, Any],
+        created_fu_records: Sequence[Tuple[str, str, Path]],
+    ) -> List[Tuple[str, str, str, str, str]]:
+        """Assemble completion, optional health-waiver, and follow-up audit entries."""
+        task_id = str(task["id"])
+        origin_parent_id = task.get("parent_id")
+        audit_agent, verification_status, payload_json, fu_author = audit_meta
+        specs: List[Tuple[str, str, str, str, str]] = [(task_id, "task_completed", audit_agent, verification_status, payload_json)]
+        if waiver_approved := event_payload.get("health_waiver_approved"):
+            specs.append((task_id, "code_health_waiver_approved", audit_agent, verification_status, json.dumps(waiver_approved)))
+        fu_audit_author = fu_author.replace("\r", " ").replace("\n", " ").strip()
+        for fu_id, fu_title, _ in created_fu_records:
+            specs.append((fu_id, "task_created", fu_audit_author, "unverified", json.dumps({"title": fu_title, "parent_id": None, "origin_task_id": task_id, "origin_parent_id": origin_parent_id})))
+        return specs
+
+    @staticmethod
+    def _scaffold_follow_up_files(task_id: str, fu_author: str, now: str, created_fu_records: Sequence[Tuple[str, str, Path]]) -> None:
+        """Create markdown scaffolds for newly spawned follow-up tasks."""
+        for fu_id, fu_title, fu_file in created_fu_records:
+            if not fu_file.exists() and not _is_link_or_junction(fu_file):
+                scaffold = f"# {fu_id}: {fu_title}\n\n- **Parent**: None\n- **Origin**: {task_id}\n- **Archetype**: `diff_synthesizer`\n- **Tags**: follow-up\n- **Author**: {fu_author}\n- **Created**: {now}\n\n## Description\n\nFollow-up task spawned from {task_id}.\n"
+                _atomic_write_text(fu_file, scaffold)
 
     def complete_task(
         self,
@@ -2320,6 +2171,152 @@ Add task details and acceptance criteria here.
             success_msg="Task completed successfully",
         )
 
+    def _normalize_waiver_input(
+        self,
+        task: Mapping[str, Any],
+        raw_waiver: Any,
+    ) -> Optional[Dict[str, Any]]:
+        """Validate health waiver payload or tuple against rig overshoot cap and epic limit."""
+        if raw_waiver is None:
+            return None
+        max_pct = int(self._load_rig_config().get("max_health_waiver_overshoot_pct", 25))
+        if isinstance(raw_waiver, Mapping):
+            waiver = build_health_waiver_request(
+                str(raw_waiver.get("target") or ""),
+                str(raw_waiver.get("reason") or ""),
+                str(raw_waiver.get("payback_title") or ""),
+                max_overshoot_pct=max_pct,
+            )
+        else:
+            raise ValueError("health_waiver must be a mapping")
+        assert waiver is not None
+        self._enforce_epic_waiver_limit(task)
+        return waiver
+
+    def _enforce_epic_waiver_limit(self, task: Mapping[str, Any]) -> None:
+        """Enforce at most 1 active/approved health waiver per parent_id epic."""
+        parent_id = task.get("parent_id")
+        if not parent_id:
+            return
+        task_id = str(task.get("id") or "")
+        with self.get_queue_conn() as conn:
+            sibs = conn.execute(
+                "SELECT id, status FROM tasks WHERE parent_id = ? AND id != ? AND status IN ('review', 'done')",
+                (parent_id, task_id),
+            ).fetchall()
+            for sib in sibs:
+                sid = str(sib["id"])
+                rows = conn.execute(
+                    "SELECT event_type, payload FROM task_events WHERE task_id = ? AND event_type IN ('review_submitted', 'completed') ORDER BY id DESC",
+                    (sid,),
+                ).fetchall()
+                for row in rows:
+                    try:
+                        payload = json.loads(row["payload"] or "{}")
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(payload, dict):
+                        continue
+                    if sib["status"] == "done" and payload.get("health_waiver_approved"):
+                        raise PermissionError(f"Epic '{parent_id}' already used its 1 health waiver on task '{sid}'.")
+                    if sib["status"] == "review" and row["event_type"] == "review_submitted":
+                        if payload.get("health_waiver_request"):
+                            raise PermissionError(f"Epic '{parent_id}' already has an active health waiver on task '{sid}'.")
+                        break
+
+    @staticmethod
+    def _extract_valid_evidence(raw_ev: Any) -> List[Dict[str, Any]]:
+        """Filter valid SHA-256 evidence records from a review payload list."""
+        if not isinstance(raw_ev, list):
+            return []
+        return [
+            it for it in raw_ev
+            if isinstance(it, dict)
+            and isinstance(it.get("path"), str)
+            and isinstance(it.get("sha256"), str)
+            and SHA256_HEX_PATTERN.fullmatch(it["sha256"])
+        ]
+
+    def _merge_review_submitted_fields(
+        self,
+        state: Dict[str, Any],
+        parsed: Dict[str, Any],
+        seen: Dict[str, bool],
+    ) -> None:
+        """Populate latest evidence, diff_metrics, touched_paths, and health_waiver_request."""
+        if not state["evidence"]:
+            if valid_ev := self._extract_valid_evidence(parsed.get("evidence")):
+                state["evidence"] = valid_ev
+        if not seen["diff"]:
+            seen["diff"] = True
+            if isinstance(parsed.get("diff_metrics"), dict):
+                try:
+                    state["diff_metrics"] = _validate_diff_metrics(parsed["diff_metrics"])
+                except ValueError:
+                    state["diff_metrics"] = None
+        if not seen["touched"]:
+            seen["touched"] = True
+            if isinstance(parsed.get("touched_paths"), list):
+                try:
+                    state["touched"] = list(self._validate_touched_paths(parsed["touched_paths"]))
+                except ValueError:
+                    state["touched"] = []
+        if not seen["waiver"]:
+            seen["waiver"] = True
+            if isinstance(parsed.get("health_waiver_request"), dict):
+                state["waiver"] = dict(parsed["health_waiver_request"])
+
+    def _extract_review_history_state(self, task_id: str, initial_claimant: Optional[str]) -> Dict[str, Any]:
+        """Extract implementers, latest review evidence, diff metrics, touched paths, and waiver request."""
+        implementers: set[str] = {str(initial_claimant)} if initial_claimant else set()
+        state: Dict[str, Any] = {"implementers": implementers, "evidence": [], "diff_metrics": None, "touched": [], "implementer": initial_claimant, "waiver": None}
+        seen = {"diff": False, "touched": False, "waiver": False}
+        with self.get_queue_conn() as conn:
+            rows = conn.execute("SELECT event_type, agent, payload FROM task_events WHERE task_id = ? ORDER BY id DESC", (task_id,)).fetchall()
+        for row in rows:
+            ev_type = row["event_type"]
+            if ev_type == "blocked":
+                break
+            if ev_type not in ("claimed", "review_submitted"):
+                continue
+            if row["agent"]:
+                implementers.add(str(row["agent"]))
+            try:
+                parsed = json.loads(row["payload"]) if row["payload"] else None
+            except json.JSONDecodeError:
+                parsed = None
+            if not isinstance(parsed, dict):
+                continue
+            if parsed.get("implementer"):
+                implementers.add(str(parsed["implementer"]))
+                if state["implementer"] is None:
+                    state["implementer"] = str(parsed["implementer"])
+            if ev_type == "review_submitted":
+                self._merge_review_submitted_fields(state, parsed, seen)
+        return state
+
+    @staticmethod
+    def _validate_printable_field(value: Optional[str], field: str, *, allow_ws: bool = True) -> Optional[str]:
+        """Validate an optional printable string field and return stripped value."""
+        if value is None:
+            return None
+        cleaned = value.replace("\t", " ").replace("\n", " ").replace("\r", " ") if allow_ws else value
+        if not isinstance(value, str) or not value.strip() or not cleaned.isprintable():
+            raise ValueError(f"{field} must be a non-empty printable string")
+        return value.strip()
+
+    def _validate_review_inputs(
+        self, agent: str, summary: str, verification_cmd: Optional[str], diffstat: Optional[str], session_id: Optional[str]
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """Validate string review parameters and return stripped optional commands."""
+        if not isinstance(agent, str) or not agent.strip() or not agent.replace("\r", " ").replace("\n", " ").isprintable():
+            raise ValueError("agent must be a non-empty printable string")
+        self._validate_printable_field(summary, "summary")
+        v_cmd = self._validate_printable_field(verification_cmd, "verification_cmd")
+        d_stat = self._validate_printable_field(diffstat, "diffstat")
+        self._validate_printable_field(session_id, "session_id", allow_ws=False)
+        return v_cmd, d_stat
+
     def submit_for_review(
         self,
         task_id: str,
@@ -2333,23 +2330,14 @@ Add task details and acceptance criteria here.
         diff_metrics: Optional[Mapping[str, Any]] = None,
         touched_paths: Optional[Sequence[str | Path]] = None,
         check_code_health: bool = False,
+        **kwargs: Any,
     ) -> Tuple[bool, str]:
         """Transition a working task to review with verification receipt and SHA-256 evidence."""
+        raw_waiver = kwargs.pop("health_waiver", None)
+        if kwargs:
+            raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(kwargs))}")
         self._validate_task_id(task_id)
-        if not isinstance(agent, str) or not agent.strip() or not agent.replace("\r", " ").replace("\n", " ").isprintable():
-            raise ValueError("agent must be a non-empty printable string")
-        if not isinstance(summary, str) or not summary.strip() or not summary.replace("\t", " ").replace("\n", " ").replace("\r", " ").isprintable():
-            raise ValueError("summary must be a non-empty printable string")
-        if verification_cmd is not None:
-            if not isinstance(verification_cmd, str) or not verification_cmd.strip() or not verification_cmd.replace("\t", " ").replace("\n", " ").replace("\r", " ").isprintable():
-                raise ValueError("verification_cmd must be a non-empty printable string")
-            verification_cmd = verification_cmd.strip()
-        if diffstat is not None:
-            if not isinstance(diffstat, str) or not diffstat.strip() or not diffstat.replace("\t", " ").replace("\n", " ").replace("\r", " ").isprintable():
-                raise ValueError("diffstat must be a non-empty printable string")
-            diffstat = diffstat.strip()
-        if session_id is not None and (not isinstance(session_id, str) or not session_id.strip() or not session_id.isprintable()):
-            raise ValueError("session_id must be a non-empty printable string")
+        verification_cmd, diffstat = self._validate_review_inputs(agent, summary, verification_cmd, diffstat, session_id)
         resolved_model = resolve_model_id(model_id)
         norm_diff_metrics = _validate_diff_metrics(diff_metrics)
         norm_touched = self._validate_touched_paths(touched_paths)
@@ -2368,8 +2356,11 @@ Add task details and acceptance criteria here.
         if task.get("lease_until") is not None and task.get("lease_until") < now:
             return False, f"Cannot submit task '{task_id}' for review: lease expired at {task.get('lease_until')}"
 
+        validated_waiver = self._normalize_waiver_input(task, raw_waiver)
         self._enforce_test_lock_if_active(task, norm_touched, agent)
-        self._enforce_code_health_if_active(task, norm_touched, agent, check_code_health=check_code_health)
+        self._enforce_code_health_if_active(
+            task, norm_touched, agent, check_code_health=check_code_health, health_waiver=validated_waiver
+        )
 
         evidence_records: List[Dict[str, Any]] = []
         if evidence_paths is not None:
@@ -2395,6 +2386,8 @@ Add task details and acceptance criteria here.
             event_payload["touched_paths"] = list(norm_touched)
         if evidence_records:
             event_payload["evidence"] = evidence_records
+        if validated_waiver is not None:
+            event_payload["health_waiver_request"] = validated_waiver
 
         version = task.get("version", 0)
         cas_lost = False
@@ -2457,8 +2450,12 @@ Add task details and acceptance criteria here.
         follow_ups: Optional[Sequence[str]] = None,
         follow_up_ids_out: Optional[List[str]] = None,
         check_code_health: bool = False,
+        **kwargs: Any,
     ) -> Tuple[bool, str]:
         """Approve a task in review and transition it to done with independent verifier enforcement."""
+        approve_health_waiver = bool(kwargs.pop("approve_health_waiver", False))
+        if kwargs:
+            raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(kwargs))}")
         self._validate_task_id(task_id)
         if not isinstance(verifier, str) or not verifier.strip() or not verifier.replace("\r", " ").replace("\n", " ").isprintable():
             raise ValueError("verifier must be a non-empty printable string")
@@ -2486,101 +2483,48 @@ Add task details and acceptance criteria here.
             return True, f"Task {task_id} already completed"
 
         with self.get_queue_conn() as conn:
-            cur = conn.cursor()
-            cur.execute(
-                "SELECT id, status FROM tasks WHERE parent_id = ? AND status NOT IN ('done', 'cancelled', 'canceled', 'archived')",
-                (task_id,),
-            )
-            open_children = [dict(r) for r in cur.fetchall()]
+            open_children = [
+                dict(r) for r in conn.execute(
+                    "SELECT id, status FROM tasks WHERE parent_id = ? AND status NOT IN ('done', 'cancelled', 'canceled', 'archived')",
+                    (task_id,),
+                ).fetchall()
+            ]
         if open_children:
-            child_ids = ", ".join(r["id"] for r in open_children)
-            return False, f"Cannot complete {task_id}: open child tasks remain ({child_ids})"
-
+            return False, f"Cannot complete {task_id}: open child tasks remain ({', '.join(r['id'] for r in open_children)})"
         if task["status"] != "review":
             return False, f"Cannot approve task '{task_id}': status is '{task['status']}' (must be 'review')"
 
-        implementers: set[str] = set()
-        if task.get("claimed_by"):
-            implementers.add(str(task["claimed_by"]))
-        latest_review_evidence: List[Dict[str, Any]] = []
-        latest_review_diff_metrics: Optional[Dict[str, int]] = None
-        seen_latest_review_diff = False
-        latest_review_touched: List[str] = []
-        seen_latest_review_touched = False
-        latest_implementer: Optional[str] = task.get("claimed_by")
-
-        with self.get_queue_conn() as conn:
-            cur = conn.cursor()
-            cur.execute(
-                "SELECT event_type, agent, payload FROM task_events WHERE task_id = ? ORDER BY id DESC",
-                (task_id,),
-            )
-            for row in cur.fetchall():
-                ev_type = row["event_type"]
-                if ev_type == "blocked":
-                    break
-                if ev_type in ("claimed", "review_submitted"):
-                    if row["agent"]:
-                        implementers.add(str(row["agent"]))
-                    raw_payload = row["payload"]
-                    if raw_payload:
-                        try:
-                            parsed = json.loads(raw_payload)
-                        except json.JSONDecodeError:
-                            parsed = None
-                        if isinstance(parsed, dict):
-                            if parsed.get("implementer"):
-                                implementers.add(str(parsed["implementer"]))
-                                if latest_implementer is None:
-                                    latest_implementer = str(parsed["implementer"])
-                            if ev_type == "review_submitted" and not latest_review_evidence:
-                                ev_list = parsed.get("evidence")
-                                if isinstance(ev_list, list):
-                                    valid_ev = [
-                                        item for item in ev_list
-                                        if isinstance(item, dict)
-                                        and isinstance(item.get("path"), str)
-                                        and isinstance(item.get("sha256"), str)
-                                        and SHA256_HEX_PATTERN.fullmatch(item["sha256"])
-                                    ]
-                                    if valid_ev:
-                                        latest_review_evidence = valid_ev
-                            if ev_type == "review_submitted" and not seen_latest_review_diff:
-                                seen_latest_review_diff = True
-                                raw_diff_metrics = parsed.get("diff_metrics")
-                                if isinstance(raw_diff_metrics, dict):
-                                    try:
-                                        latest_review_diff_metrics = _validate_diff_metrics(raw_diff_metrics)
-                                    except ValueError:
-                                        latest_review_diff_metrics = None
-                            if ev_type == "review_submitted" and not seen_latest_review_touched:
-                                seen_latest_review_touched = True
-                                raw_tp = parsed.get("touched_paths")
-                                if isinstance(raw_tp, list):
-                                    try:
-                                        latest_review_touched = list(self._validate_touched_paths(raw_tp))
-                                    except ValueError:
-                                        latest_review_touched = []
-
-        for imp in sorted(implementers):
+        history = self._extract_review_history_state(task_id, task.get("claimed_by"))
+        for imp in sorted(history["implementers"]):
             if _is_self_approval(imp, verifier):
                 raise PermissionError(
                     f"Self-approval forbidden: verifier '{verifier}' matches pre-review implementer '{imp}'."
                 )
 
-        combined_touched = tuple(dict.fromkeys([*latest_review_touched, *norm_touched]))
+        pending_waiver = history["waiver"]
+        if pending_waiver is not None:
+            if not approve_health_waiver:
+                raise PermissionError(
+                    f"Task '{task_id}' carries health waiver '{pending_waiver.get('target')}'; pass --approve-health-waiver to approve."
+                )
+            self._enforce_epic_waiver_limit(task)
+            payback_title = str(pending_waiver.get("payback_title") or "").strip()
+            if payback_title and payback_title not in norm_follow_ups:
+                norm_follow_ups = self._validate_follow_ups([payback_title, *norm_follow_ups], follow_up_ids_out)
+        elif approve_health_waiver:
+            raise ValueError(f"Cannot pass --approve-health-waiver: task '{task_id}' has no health_waiver_request")
+
+        combined_touched = tuple(dict.fromkeys([*history["touched"], *norm_touched]))
         self._enforce_test_lock_if_active(task, combined_touched, verifier)
-        self._enforce_code_health_if_active(task, combined_touched, verifier, check_code_health=check_code_health)
+        self._enforce_code_health_if_active(
+            task, combined_touched, verifier, check_code_health=check_code_health, health_waiver=pending_waiver
+        )
 
-        if evidence_paths is not None:
-            evidence_records = self._validate_and_hash_evidence(evidence_paths)
-        else:
-            evidence_records = latest_review_evidence
-
+        evidence_records = (
+            self._validate_and_hash_evidence(evidence_paths) if evidence_paths is not None else history["evidence"]
+        )
         if self._matches_intentional_friction(task, combined_touched) and not evidence_records:
-            raise ValueError(
-                f"Intentional friction gate requires non-empty SHA-256 evidence on task '{task_id}'."
-            )
+            raise ValueError(f"Intentional friction gate requires non-empty SHA-256 evidence on task '{task_id}'.")
 
         now = utc_now_iso()
         version = task.get("version", 0)
@@ -2589,16 +2533,18 @@ Add task details and acceptance criteria here.
             resolved_model = self.resolve_task_model(verifier_seat)
         event_payload: Dict[str, Any] = {
             "verifier": verifier,
-            "implementer": latest_implementer or verifier,
+            "implementer": history["implementer"] or verifier,
             "seat": verifier_seat,
             "session_id": session_id,
         }
         if resolved_model is not None:
             event_payload["model_id"] = resolved_model
-        if latest_review_diff_metrics is not None:
-            event_payload["diff_metrics"] = latest_review_diff_metrics
+        if history["diff_metrics"] is not None:
+            event_payload["diff_metrics"] = history["diff_metrics"]
         if evidence_records:
             event_payload["evidence"] = evidence_records
+        if pending_waiver is not None:
+            event_payload["health_waiver_approved"] = pending_waiver
 
         return self._commit_completion_and_follow_ups(
             task=task,
@@ -2786,10 +2732,26 @@ Add task details and acceptance criteria here.
         with self._lock:
             return self._record_blocker_trap_unlocked(task_id=task_id, agent=agent, reason=reason)
 
+    def _resolve_blocker_traps_path(self) -> Path:
+        """Resolve configured traps.registry_path via rig_dir.parent, falling back to rig_dir/traps.json."""
+        reg_rel = self._load_rig_config().get("traps", {}).get("registry_path")
+        if not reg_rel:
+            return self.rig_dir / "traps.json"
+        ws_root = self.rig_dir.parent.resolve()
+        cand = Path(reg_rel)
+        if not cand.is_absolute():
+            cand = ws_root / cand
+        if _is_link_or_junction(cand) or any(_is_link_or_junction(a) for a in cand.parents if a not in {ws_root, *ws_root.parents}):
+            raise ValueError(f"Refusing symlink or junction for traps.registry_path: {reg_rel}")
+        resolved = cand.resolve()
+        if resolved == ws_root or not resolved.is_relative_to(ws_root):
+            raise ValueError(f"traps.registry_path escapes workspace root: {reg_rel}")
+        return resolved
+
     def _record_blocker_trap_unlocked(self, task_id: str, agent: str, reason: str) -> Optional[Dict[str, Any]]:
         clean_reason = (reason or "").strip() or "unspecified blocker"
         trigger_pattern = _normalize_blocker_signature(clean_reason)
-        traps_path = self.rig_dir / "traps.json"
+        traps_path = self._resolve_blocker_traps_path()
         now = utc_now_iso()
         trace_entry = f"Task {task_id} ({agent})"
 

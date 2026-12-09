@@ -630,6 +630,9 @@ def _add_topology_subparser(sub: Any) -> None:
     p.add_argument("--fail-on-cycles", action="store_true")
     p.add_argument("--max-fan-in", type=int, default=None)
     p.add_argument("--include-lazy-imports", action="store_true")
+    p.add_argument("--orphans", action="store_true", help="Report non-entrypoint zero-inbound modules")
+    p.add_argument("--min-age-days", type=int, default=90, help="Age threshold in days for --fail-on-orphans")
+    p.add_argument("--fail-on-orphans", action="store_true", help="Exit 1 when aged orphans meet --min-age-days")
     p.add_argument("--json", action="store_true")
 
 
@@ -637,11 +640,14 @@ def validate_health_cli_args(args: argparse.Namespace, parser: argparse.Argument
     """Validate `stigmerig health` arguments."""
     if not getattr(args, "health_command", None):
         parser.error("health requires a subcommand: diff, scan, or topology")
+    min_age = getattr(args, "min_age_days", None)
+    if min_age is not None and (isinstance(min_age, bool) or min_age < 0):
+        parser.error("--min-age-days must be a non-negative integer")
 
 
 def _resolve_health_rig_dir(args: argparse.Namespace, root_path: Path) -> Path:
     """Resolve .stigmerig directory from CLI, env, or target root ancestry."""
-    from stigmerig.db import resolve_rig_dir
+    from stigmerig.traps import resolve_rig_dir
 
     explicit = getattr(args, "rig_dir", None) or os.environ.get("STIGMERIG_ROOT")
     if explicit:
@@ -655,7 +661,7 @@ def _resolve_health_rig_dir(args: argparse.Namespace, root_path: Path) -> Path:
 
 def _load_health_rig_defaults(args: argparse.Namespace, root_path: Path) -> tuple[dict[str, Any], Path]:
     """Load rig scan exclusions and sentinel defaults for health subcommands."""
-    from stigmerig.db import load_rig_config
+    from stigmerig.traps import load_rig_config
 
     rig_dir = _resolve_health_rig_dir(args, root_path)
     cfg = load_rig_config(rig_dir)
@@ -745,8 +751,21 @@ def _collect_scan_files(root: Path, opts: dict[str, Any] | None = None) -> list[
     return files
 
 
+def _evaluate_orphans_gate(args: argparse.Namespace, graph: Any) -> tuple[list[dict[str, Any]] | None, bool]:
+    """Compute optional orphan report and failure boolean for aged orphans."""
+    want_orphans = bool(getattr(args, "orphans", False) or getattr(args, "fail_on_orphans", False))
+    if not want_orphans:
+        return None, False
+    from stigmerig.topology import find_orphan_modules
+
+    orphans = find_orphan_modules(args.root, graph)
+    min_age = int(getattr(args, "min_age_days", 90))
+    aged = [o for o in orphans if o.get("age_days") is not None and o["age_days"] >= min_age]
+    return orphans, bool(getattr(args, "fail_on_orphans", False) and aged)
+
+
 def _run_topology(args: argparse.Namespace) -> int:
-    """Run polyglot topology analysis and enforce optional cycle/fan-in gates."""
+    """Run polyglot topology analysis and enforce optional cycle/fan-in/orphan gates."""
     defaults, _ = _load_health_rig_defaults(args, Path(args.root).resolve())
     graph, _ = build_polyglot_topology(
         args.root,
@@ -758,8 +777,9 @@ def _run_topology(args: argparse.Namespace) -> int:
     max_fan = max(metrics["in_degree"].values(), default=0)
     cycle_fail = bool(args.fail_on_cycles) and len(metrics["cycles"]) > 0
     fan_fail = args.max_fan_in is not None and max_fan > int(args.max_fan_in)
-    payload = {
-        "ok": not (cycle_fail or fan_fail),
+    orphans, orphan_fail = _evaluate_orphans_gate(args, graph)
+    payload: dict[str, Any] = {
+        "ok": not (cycle_fail or fan_fail or orphan_fail),
         "total_nodes": metrics["total_nodes"],
         "total_edges": metrics["total_edges"],
         "cycles": metrics["cycles"],
@@ -768,6 +788,8 @@ def _run_topology(args: argparse.Namespace) -> int:
         "component_independence": metrics["component_independence"],
         "component_balance_gini": metrics["component_balance_gini"],
     }
+    if orphans is not None:
+        payload["orphans"] = orphans
     return _emit_result(payload, bool(getattr(args, "json", False)))
 
 

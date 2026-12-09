@@ -267,7 +267,46 @@ class TestPolyglotHealthAndTopology(unittest.TestCase):
         graph, _ = build_polyglot_topology(pkg_dir)
         metrics = compute_topology_metrics(graph)
         self.assertEqual(metrics["cycles"], [])
+        lazy_graph, _ = build_polyglot_topology(pkg_dir, include_lazy_imports=True)
+        lazy_metrics = compute_topology_metrics(lazy_graph)
+        self.assertEqual(lazy_metrics["cycles"], [])
         self.assertGreater(len(CODE_HEALTH_EXTENSIONS), 8)
+
+    def test_topology_orphans_exclusions_and_git_age_gate(self) -> None:
+        repo = self.tmp_dir / "orphan_repo"
+        _git_init_commit(
+            repo,
+            {
+                "pyproject.toml": '[project.scripts]\nmytool = "pkg.entry:run"\n',
+                "pkg/__init__.py": "",
+                "pkg/__main__.py": "pass\n",
+                "pkg/cli.py": "pass\n",
+                "pkg/entry.py": "def run():\n    return 1\n",
+                "pkg/script_guard.py": "if __name__ == '__main__':\n    pass\n",
+                "pkg/used.py": "X = 1\n",
+                "pkg/main.py": "import pkg.used\n",
+                "pkg/dead_old.py": "OLD = 1\n",
+            },
+        )
+        # Backdate dead_old.py commit to 2020 so git age >= 90 days; leave dead_new.py untracked (age_days=None).
+        old_env = {**os.environ, "GIT_AUTHOR_DATE": "2020-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2020-01-01T00:00:00Z"}
+        subprocess.run(["git", "commit", "--amend", "--no-edit", "--date=2020-01-01T00:00:00Z"], cwd=str(repo), env=old_env, check=True, capture_output=True)
+        (repo / "pkg" / "dead_new.py").write_text("UNTRACKED = 1\n", encoding="utf-8")
+
+        out_buf = io.StringIO()
+        with redirect_stdout(out_buf):
+            rc = cli.main(["health", "topology", "--root", str(repo), "--orphans", "--json"])
+        self.assertEqual(rc, 0)
+        orphans = {o["path"]: o for o in json.loads(out_buf.getvalue())["orphans"]}
+        self.assertEqual(set(orphans.keys()), {"pkg/dead_new.py", "pkg/dead_old.py"})
+        self.assertIsNone(orphans["pkg/dead_new.py"]["age_days"])
+        self.assertGreaterEqual(orphans["pkg/dead_old.py"]["age_days"], 90)
+
+        out_fail = io.StringIO()
+        with redirect_stdout(out_fail):
+            rc_fail = cli.main(["health", "topology", "--root", str(repo), "--fail-on-orphans", "--min-age-days", "90", "--json"])
+        self.assertEqual(rc_fail, 1)
+        self.assertFalse(json.loads(out_fail.getvalue())["ok"])
 
 
 if __name__ == "__main__":

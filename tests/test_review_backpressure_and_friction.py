@@ -1199,6 +1199,100 @@ class TestReviewBackpressureAndFriction(unittest.TestCase):
             ok_chain, chain_msg = db.verify_audit_chain()
             self.assertTrue(ok_chain, chain_msg)
 
+    def test_rig_version_icm_disabled_rubric_and_blocker_trap_registry_path(self) -> None:
+        from stigmerig import __version__
+        from stigmerig.db import _default_rig_config
+
+        tmpl = json.loads(DEFAULT_RIG_JSON_TEMPLATE)
+        self.assertEqual(tmpl["version"], __version__)
+        self.assertIsNone(_default_rig_config()["max_pending_review"])
+
+        # icm_enabled: false skips missing AGENTS.md/sidecar check
+        (self.root / "AGENTS.md").unlink(missing_ok=True)
+        self._write_rig_json({"version": __version__, "icm_enabled": False})
+        ok_icm, msg_icm = self.db.check_icm()
+        self.assertTrue(ok_icm, msg_icm)
+
+        # Custom high_friction_rubric overrides default rubric
+        self._write_rig_json({
+            "version": __version__,
+            "high_friction_tags": ["security"],
+            "high_friction_rubric": ["Custom check 1", "Custom check 2"],
+            "traps": {"registry_path": "contracts/traps.json"},
+        })
+        self.assertEqual(
+            self.db.get_high_friction_rubric({"tags": "security"}),
+            ("Custom check 1", "Custom check 2"),
+        )
+        self.db.create_task("TSK-TRP-1", "Fail to configured registry")
+        self.db.fail_task("TSK-TRP-1", agent="worker-1", reason="Configured registry trap hit")
+        custom_reg = self.root / "contracts" / "traps.json"
+        self.assertTrue(custom_reg.is_file())
+        self.assertEqual(json.loads(custom_reg.read_text(encoding="utf-8"))["traps"][0]["id"], "TRAP-001")
+
+    def test_test_lock_existing_only_and_exclude_globs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir) / "repo"
+            db, rig_dir = self._init_git_repo_with_rig(repo)
+            (rig_dir / "rig.json").write_text(
+                json.dumps({
+                    "enforce_test_lock": True,
+                    "test_lock_mode": "existing_only",
+                    "test_lock_exclude_globs": ["**/test_scenarios.yaml", "tools/Test_*.py"],
+                }),
+                encoding="utf-8",
+            )
+            (repo / "tests" / "test_new.py").write_text("def test_n():\n    assert 1 == 1\n", encoding="utf-8")
+            (repo / "skills").mkdir()
+            (repo / "skills" / "test_scenarios.yaml").write_text("scenarios: []\n", encoding="utf-8")
+            (repo / "tools").mkdir()
+            (repo / "tools" / "Test_Tool.py").write_text("pass\n", encoding="utf-8")
+            subprocess.run(["git", "add", "tests/test_new.py"], cwd=str(repo), check=True, capture_output=True)
+
+            # Staged new test file, excluded yaml, and excluded Test_*.py are NOT locked; committed tests/test_app.py IS locked.
+            locked = db.resolve_locked_test_paths(
+                ["tests/test_new.py", "skills/test_scenarios.yaml", "tools/Test_Tool.py", "tests/test_app.py"],
+                base_ref="HEAD",
+                repo_root=repo,
+            )
+            self.assertEqual(locked, ["tests/test_app.py"])
+
+    def test_health_waiver_cli_overshoot_epic_limit_and_telemetry(self) -> None:
+        from stigmerig.telemetry import TelemetryExporter
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir) / "repo"
+            db, rig_dir = self._init_git_repo_with_rig(repo)
+            (rig_dir / "rig.json").write_text(json.dumps({"enforce_code_health": True, "max_health_waiver_overshoot_pct": 25}), encoding="utf-8")
+            db.create_task("EPC-W1", "Parent epic", tags="epic")
+            db.create_task("TSK-HW1", "First waiver task", parent_id="EPC-W1")
+            db.create_task("TSK-HW2", "Second waiver task", parent_id="EPC-W1")
+            self.assertTrue(db.claim_task("TSK-HW1", "builder-1"))
+
+            body_70 = "def big_fn(x):\n" + "".join(f"    x += {i}\n" for i in range(68)) + "    return x\n"
+            (repo / "src" / "app.py").write_text(body_70, encoding="utf-8")
+            waiver_flags = ["--health-waiver", "src/app.py:big_fn:loc", "--waiver-reason", "Temporary refactor before phase split", "--waiver-payback", "Split big_fn \x40remove-when 30d"]
+            rc_done, _, err_done = self._run_cli(["--rig-dir", str(rig_dir), "task", "done", "--id", "TSK-HW1", "--agent", "builder-1", "--verifier", "ver-1", *waiver_flags])
+            self.assertEqual(rc_done, 1)
+            self.assertIn("forbidden", err_done.lower())
+
+            rc_rev, _, err_rev = self._run_cli(["--rig-dir", str(rig_dir), "task", "review", "--id", "TSK-HW1", "--agent", "builder-1", "--summary", "waiver review", *waiver_flags])
+            self.assertEqual(rc_rev, 0, err_rev)
+
+            rc_no, _, err_no = self._run_cli(["--rig-dir", str(rig_dir), "task", "approve", "--id", "TSK-HW1", "--verifier", "ver-1"])
+            self.assertEqual(rc_no, 1)
+            self.assertIn("approve-health-waiver", err_no)
+
+            rc_app, out_app, err_app = self._run_cli(["--rig-dir", str(rig_dir), "task", "approve", "--id", "TSK-HW1", "--verifier", "ver-1", "--approve-health-waiver"])
+            self.assertEqual(rc_app, 0, err_app)
+            self.assertEqual(len(json.loads(out_app)["follow_up_ids"]), 1)
+
+            self.assertTrue(db.claim_task("TSK-HW2", "builder-2"))
+            rc_dup, _, err_dup = self._run_cli(["--rig-dir", str(rig_dir), "task", "review", "--id", "TSK-HW2", "--agent", "builder-2", "--summary", "second waiver", *waiver_flags])
+            self.assertEqual(rc_dup, 1)
+            self.assertIn("already used", err_dup.lower())
+            self.assertEqual(TelemetryExporter(db).export_metrics_json()["governance_and_topology"]["health_waiver_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

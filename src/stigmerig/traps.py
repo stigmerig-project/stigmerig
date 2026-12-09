@@ -112,6 +112,67 @@ _NON_TEST_CODE_GLOBS: Tuple[str, ...] = (
     "!**/*.spec.*",
 )
 
+OPT_IN_TRAP_PACKS: Dict[str, Tuple[Dict[str, Any], ...]] = {
+    "appsec": (
+        {
+            "trap_id": "TRAP-APP-001",
+            "domain": "appsec-hygiene",
+            "title": "Subprocess Shell Execution Sink",
+            "trigger_pattern": r"\bsubprocess\.[A-Za-z_]+\([^)\n]*\bshell\s*=\s*True\b",
+            "forbidden_claim_or_action": "Invoking subprocess helpers with shell=True, enabling shell metacharacter injection.",
+            "remediation": "Pass an argument list with shell=False to subprocess calls per bandit B602.",
+            "match_mode": "line",
+            "target_globs": ["**/*.py", "**/*.pyi", *_NON_TEST_CODE_GLOBS],
+            "fixtures": {
+                "positive": "subprocess.run(cmd, " + "shell=True, check=True)",
+                "negative": "subprocess.run(['ls', '-la'], shell=False, check=True)",
+            },
+        },
+        {
+            "trap_id": "TRAP-APP-002",
+            "domain": "appsec-hygiene",
+            "title": "Dynamic SQL Execute Sink",
+            "trigger_pattern": r"""\.execute\(\s*(?:f['"]|['"][^'"\n]*['"]\s*(?:\+|%|\.format\())""",
+            "forbidden_claim_or_action": "Interpolating untrusted variables into SQL execute() via f-strings, %, +, or .format().",
+            "remediation": "Use parameterized SQL placeholders (?, %s) in execute() per bandit B608.",
+            "match_mode": "line",
+            "target_globs": ["**/*.py", "**/*.pyi", *_NON_TEST_CODE_GLOBS],
+            "fixtures": {
+                "positive": "cur.exec" + "ute(f'SELECT * FROM users WHERE id = {uid}')",
+                "negative": "cur.execute('SELECT * FROM users WHERE id = ?', (uid,))",
+            },
+        },
+        {
+            "trap_id": "TRAP-APP-003",
+            "domain": "appsec-hygiene",
+            "title": "Wildcard Network Bind Address",
+            "trigger_pattern": r"""['"]0\.0\.0\.0['"]""",
+            "forbidden_claim_or_action": "Binding local servers to 0.0.0.0 instead of loopback 127.0.0.1.",
+            "remediation": "Bind local services to 127.0.0.1 unless explicitly required behind container ingress per bandit B104.",
+            "match_mode": "line",
+            "target_globs": ["**/*.py", "**/*.ts", "**/*.js", "**/*.go", "**/*.rs", "**/*.yaml", "**/*.yml", *_NON_TEST_CODE_GLOBS],
+            "fixtures": {
+                "positive": "server.listen(port=8080, host='0.0." + "0.0')",
+                "negative": "server.listen(port=8080, host='127.0.0.1')",
+            },
+        },
+        {
+            "trap_id": "TRAP-APP-004",
+            "domain": "appsec-hygiene",
+            "title": "DOM HTML Injection Sink",
+            "trigger_pattern": r"\.(?:innerHTML\s*=|insertAdjacentHTML\s*\()",
+            "forbidden_claim_or_action": "Assigning raw strings directly to innerHTML or insertAdjacentHTML without sanitization.",
+            "remediation": "Assign textContent or sanitize markup via DOMPurify before DOM HTML insertion per eslint-plugin-no-unsanitized.",
+            "match_mode": "line",
+            "target_globs": ["**/*.js", "**/*.jsx", "**/*.ts", "**/*.tsx", "**/*.mjs", "**/*.cjs", "**/*.svelte", "**/*.vue", *_NON_TEST_CODE_GLOBS],
+            "fixtures": {
+                "positive": "el.inner" + "HTML = userInput;",
+                "negative": "el.textContent = userInput;",
+            },
+        },
+    ),
+}
+
 # Starter pack positive fixtures escape trigger prefixes (\x23 = '#', \x3c = '<',
 # \x40 = '@') so scanning traps.py itself never produces self-referential matches.
 STARTER_TRAP_PACKS: Dict[str, Tuple[Dict[str, Any], ...]] = {
@@ -2629,6 +2690,18 @@ def dismiss_trap(
         return True
 
 
+def _resolve_pack_templates(pack: str) -> Tuple[str, List[Dict[str, Any]]]:
+    """Resolve normalized pack name and trap templates for starter/opt-in pack or 'all'."""
+    norm_pack = pack.strip().lower()
+    all_packs = {**STARTER_TRAP_PACKS, **OPT_IN_TRAP_PACKS}
+    valid_packs = (*all_packs.keys(), "all")
+    if norm_pack not in valid_packs:
+        raise ValueError(f"Unknown starter pack: '{pack}'. Expected one of: {', '.join(valid_packs)}.")
+    if norm_pack == "all":
+        return norm_pack, [tpl for pack_items in STARTER_TRAP_PACKS.values() for tpl in pack_items]
+    return norm_pack, list(all_packs[norm_pack])
+
+
 def seed_starter_traps(
     registry_path: Optional[Path] = None,
     pack: str = "all",
@@ -2636,21 +2709,9 @@ def seed_starter_traps(
 ) -> List[Dict[str, Any]]:
     """Seed opt-in polyglot starter trap packs idempotently into registry_path."""
     target_path = resolve_traps_registry_path(registry_path)
-    norm_pack = pack.strip().lower()
-    valid_packs = (*STARTER_TRAP_PACKS.keys(), "all")
-    if norm_pack not in valid_packs:
-        raise ValueError(
-            f"Unknown starter pack: '{pack}'. Expected one of: {', '.join(valid_packs)}."
-        )
     if status not in ("candidate", "promoted"):
         raise ValueError(f"Invalid starter status: '{status}'. Expected 'candidate' or 'promoted'.")
-
-    if norm_pack == "all":
-        templates: List[Dict[str, Any]] = [
-            tpl for pack_items in STARTER_TRAP_PACKS.values() for tpl in pack_items
-        ]
-    else:
-        templates = list(STARTER_TRAP_PACKS[norm_pack])
+    norm_pack, templates = _resolve_pack_templates(pack)
 
     for tpl in templates:
         t_id = tpl["trap_id"]
@@ -2843,12 +2904,373 @@ def _resolve_validated_registry_path(
     return resolved
 
 
+BAND_METRICS: Tuple[str, ...] = ("exec_seconds", "review_seconds", "diff_lines", "net_loc_delta")
+DEFAULT_FRONTIER_MODEL_TOKENS: Tuple[str, ...] = ("opus", "carbon", "argon", "tier-pro", "gpt-5-pro", "o3-pro")
+_PLAN_REVIEW_INDEPENDENCE_MODES: frozenset[str] = frozenset({"zero_episode", "cross_model", "advisory"})
+_TEST_LOCK_MODES: frozenset[str] = frozenset({"all", "existing_only"})
+
+
+def _validate_model_string(value: str, label: str) -> str:
+    """Validate and strip a non-empty printable model identifier."""
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or any(c in value for c in ("\r", "\n", "\t", "\x00"))
+        or not value.isprintable()
+    ):
+        raise ValueError(f"{label} must be a non-empty printable string")
+    return value.strip()
+
+
+def resolve_rig_dir(override: Optional[Path | str] = None) -> Path:
+    """Resolve the StigmeRig state directory.
+
+    Order of precedence:
+    1. Explicit override argument.
+    2. STIGMERIG_ROOT environment variable.
+    3. .stigmerig in the current working directory.
+    """
+    if override:
+        return Path(override).resolve()
+    env_root = os.environ.get("STIGMERIG_ROOT")
+    if env_root:
+        return Path(env_root).resolve()
+    return (Path.cwd() / ".stigmerig").resolve()
+
+
+def _validate_printable_str(raw_val: Any, field: str) -> str:
+    """Validate a non-empty printable string field in rig.json."""
+    if not isinstance(raw_val, str) or not raw_val.strip() or not raw_val.isprintable():
+        raise ValueError(f"Invalid {field} in rig.json: must be a non-empty printable string")
+    return raw_val.strip()
+
+
+def _validate_str_list(raw_val: Any, field: str, *, posix_norm: bool = False) -> Tuple[str, ...]:
+    """Validate a list of non-empty printable strings from rig.json."""
+    if not isinstance(raw_val, list):
+        raise ValueError(f"Invalid {field} in rig.json: must be a list of non-empty printable strings")
+    items: List[str] = []
+    for item in raw_val:
+        text = _validate_printable_str(item, field)
+        items.append(text.replace("\\", "/") if posix_norm else text)
+    return tuple(items)
+
+
+def _validate_non_neg_int(val: Any, field: str, minimum: int) -> int:
+    """Validate an integer field >= minimum, rejecting booleans."""
+    if isinstance(val, bool) or not isinstance(val, int) or val < minimum:
+        raise ValueError(f"Invalid {field} in rig.json: {val!r}")
+    return val
+
+
+def _parse_rig_governance_scalars(raw: Dict[str, Any], defaults: Dict[str, Any]) -> None:
+    """Validate optional boolean and integer governance limits in rig.json."""
+    if raw.get("max_pending_review") is not None:
+        defaults["max_pending_review"] = _validate_non_neg_int(
+            raw["max_pending_review"], "max_pending_review", 0
+        )
+    for bool_key in ("icm_enabled", "enforce_test_lock", "enforce_code_health"):
+        raw_flag = raw.get(bool_key)
+        if raw_flag is not None:
+            if not isinstance(raw_flag, bool):
+                raise ValueError(f"Invalid {bool_key} in rig.json: {raw_flag!r}")
+            defaults[bool_key] = raw_flag
+    if raw.get("test_lock_mode") is not None:
+        mode = _validate_printable_str(raw["test_lock_mode"], "test_lock_mode")
+        if mode not in _TEST_LOCK_MODES:
+            raise ValueError(f"Invalid test_lock_mode in rig.json: {mode!r}")
+        defaults["test_lock_mode"] = mode
+    if raw.get("max_health_waiver_overshoot_pct") is not None:
+        pct = _validate_non_neg_int(raw["max_health_waiver_overshoot_pct"], "max_health_waiver_overshoot_pct", 0)
+        if pct > 50:
+            raise ValueError(f"Invalid max_health_waiver_overshoot_pct in rig.json: {pct!r} (max 50)")
+        defaults["max_health_waiver_overshoot_pct"] = pct
+    if raw.get("max_diff_lines") is not None:
+        defaults["max_diff_lines"] = _validate_non_neg_int(
+            raw["max_diff_lines"], "max_diff_lines", 1
+        )
+
+
+def _parse_rig_friction_tags_and_globs(raw: Dict[str, Any], defaults: Dict[str, Any]) -> None:
+    """Validate optional high_friction_tags and high_friction_globs lists in rig.json."""
+    raw_tags = raw.get("high_friction_tags")
+    if raw_tags is not None:
+        if not isinstance(raw_tags, list) or any(not isinstance(t, str) or not t.strip() for t in raw_tags):
+            raise ValueError("Invalid high_friction_tags in rig.json: must be a list of non-empty strings")
+        defaults["high_friction_tags"] = frozenset(t.strip().lower() for t in raw_tags)
+
+    raw_globs = raw.get("high_friction_globs")
+    if raw_globs is not None:
+        if not isinstance(raw_globs, list) or any(not isinstance(g, str) or not g.strip() for g in raw_globs):
+            raise ValueError("Invalid high_friction_globs in rig.json: must be a list of non-empty strings")
+        defaults["high_friction_globs"] = tuple(g.strip().replace("\\", "/") for g in raw_globs)
+
+
+def _parse_rig_friction_fields(raw: Dict[str, Any], defaults: Dict[str, Any]) -> None:
+    """Validate optional high-friction tags, globs, rubric, test-lock globs, and tokens."""
+    _parse_rig_friction_tags_and_globs(raw, defaults)
+    raw_rubric = raw.get("high_friction_rubric")
+    if raw_rubric is not None:
+        rubric_items = _validate_str_list(raw_rubric, "high_friction_rubric")
+        if not (1 <= len(rubric_items) <= 12) or any(len(s) > 300 for s in rubric_items):
+            raise ValueError("Invalid high_friction_rubric in rig.json: require 1..12 items <= 300 chars")
+        defaults["high_friction_rubric"] = rubric_items
+
+    if raw.get("test_lock_exclude_globs") is not None:
+        defaults["test_lock_exclude_globs"] = _validate_str_list(
+            raw["test_lock_exclude_globs"], "test_lock_exclude_globs", posix_norm=True
+        )
+
+    raw_tokens = raw.get("frontier_model_tokens")
+    if raw_tokens is not None:
+        defaults["frontier_model_tokens"] = tuple(
+            t.lower() for t in _validate_str_list(raw_tokens, "frontier_model_tokens")
+        )
+
+
+def _parse_rig_model_mappings(raw: Dict[str, Any], defaults: Dict[str, Any]) -> None:
+    """Validate optional archetype_models and platform_targets maps from rig.json."""
+    raw_models = raw.get("archetype_models")
+    if raw_models is not None:
+        if not isinstance(raw_models, dict):
+            raise ValueError("Invalid archetype_models in rig.json: must be an object")
+        norm_models: Dict[str, str] = {}
+        for k, v in raw_models.items():
+            norm_models[_validate_printable_str(k, "archetype_models key").lower()] = _validate_model_string(
+                v, "archetype_models value"
+            )
+        defaults["archetype_models"] = norm_models
+
+    raw_targets = raw.get("platform_targets")
+    if raw_targets is not None:
+        if not isinstance(raw_targets, dict):
+            raise ValueError("Invalid platform_targets in rig.json: must be an object")
+        norm_targets: Dict[str, str] = {}
+        for k, v in raw_targets.items():
+            norm_targets[_validate_printable_str(k, "platform_targets key").lower()] = _validate_printable_str(
+                v, "platform_targets value"
+            )
+        defaults["platform_targets"] = norm_targets
+
+
+def _parse_freshness_rig_config(raw_freshness: Any, base_freshness: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate optional freshness threshold and protected glob config from rig.json."""
+    if not isinstance(raw_freshness, dict):
+        raise ValueError("Invalid freshness in rig.json: must be an object")
+    freshness_cfg = dict(base_freshness)
+    stale_days = raw_freshness.get("stale_threshold_days")
+    if stale_days is not None:
+        freshness_cfg["stale_threshold_days"] = _validate_non_neg_int(
+            stale_days, "freshness.stale_threshold_days", 1
+        )
+    protected_globs = raw_freshness.get("protected_globs")
+    if protected_globs is not None:
+        freshness_cfg["protected_globs"] = _validate_str_list(
+            protected_globs, "freshness.protected_globs", posix_norm=True
+        )
+    return freshness_cfg
+
+
+def _validate_band_bounds(metric: str, window: Any, min_samples: Any) -> None:
+    """Validate window and min_samples bounds for a control_bands metric."""
+    if isinstance(window, bool) or not isinstance(window, int) or window < 5:
+        raise ValueError(f"Invalid control_bands[{metric!r}].window in rig.json: {window!r}")
+    if isinstance(min_samples, bool) or not isinstance(min_samples, int) or min_samples < 5 or min_samples > window:
+        raise ValueError(f"Invalid control_bands[{metric!r}].min_samples in rig.json: {min_samples!r}")
+
+
+def _validate_single_control_band(metric: str, m_cfg: Any, cb_defaults: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate a single metric entry inside rig.json control_bands."""
+    if not isinstance(m_cfg, dict):
+        raise ValueError(f"Invalid control_bands[{metric!r}] in rig.json: must be an object")
+    unknown_keys = set(m_cfg.keys()) - frozenset(cb_defaults)
+    if unknown_keys:
+        raise ValueError(f"Invalid control_bands[{metric!r}] keys in rig.json: {sorted(unknown_keys)!r}")
+    merged = {**cb_defaults, **m_cfg}
+    _validate_band_bounds(metric, merged["window"], merged["min_samples"])
+    direction = merged["direction"]
+    if not isinstance(direction, str) or direction not in {"upper", "both"}:
+        raise ValueError(f"Invalid control_bands[{metric!r}].direction in rig.json: {direction!r}")
+    rules = merged["rules"]
+    if not isinstance(rules, str) or rules not in {"western_electric", "sigma"}:
+        raise ValueError(f"Invalid control_bands[{metric!r}].rules in rig.json: {rules!r}")
+    return merged
+
+
+def _parse_control_bands_rig_config(raw_cb: Any) -> Dict[str, Dict[str, Any]]:
+    """Validate optional SPC control_bands overrides from rig.json."""
+    if not isinstance(raw_cb, dict):
+        raise ValueError("Invalid control_bands in rig.json: must be an object")
+    cb_defaults: Dict[str, Any] = {
+        "window": 20,
+        "min_samples": 8,
+        "direction": "upper",
+        "rules": "western_electric",
+    }
+    norm_cb: Dict[str, Dict[str, Any]] = {}
+    for metric, m_cfg in raw_cb.items():
+        if metric not in BAND_METRICS:
+            raise ValueError(f"Invalid control_bands metric in rig.json: {metric!r}")
+        norm_cb[metric] = _validate_single_control_band(metric, m_cfg, cb_defaults)
+    return norm_cb
+
+
+def _merge_legacy_rig_config(raw: Dict[str, Any], defaults: Dict[str, Any]) -> Dict[str, Any]:
+    """Parse and merge core governance, friction, model, freshness, and SPC fields from rig.json."""
+    _parse_rig_governance_scalars(raw, defaults)
+    _parse_rig_friction_fields(raw, defaults)
+    _parse_rig_model_mappings(raw, defaults)
+    if raw.get("freshness") is not None:
+        defaults["freshness"] = _parse_freshness_rig_config(raw["freshness"], defaults["freshness"])
+    if raw.get("control_bands") is not None:
+        defaults["control_bands"] = _parse_control_bands_rig_config(raw["control_bands"])
+    return defaults
+
+
+def _parse_plan_review_rig_config(raw_pr: Any, base_pr: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate optional plan_review configuration from rig.json."""
+    if not isinstance(raw_pr, dict):
+        raise ValueError("Invalid plan_review in rig.json: must be an object")
+    pr_cfg = dict(base_pr)
+    mode = raw_pr.get("independence_mode")
+    if mode is not None:
+        if not isinstance(mode, str) or mode not in _PLAN_REVIEW_INDEPENDENCE_MODES:
+            raise ValueError(f"Invalid plan_review.independence_mode in rig.json: {mode!r}")
+        pr_cfg["independence_mode"] = mode
+    return pr_cfg
+
+
+def _parse_scan_rig_config(raw_scan: Any, base_scan: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate optional scan exclusion and target lists from rig.json."""
+    if not isinstance(raw_scan, dict):
+        raise ValueError("Invalid scan in rig.json: must be an object")
+    scan_cfg = dict(base_scan)
+    scan_fields = (
+        ("exclude_dirs", False),
+        ("exclude_rel_prefixes", True),
+        ("sentinel_files", False),
+        ("ignore_files", False),
+        ("default_targets", True),
+    )
+    for key, posix_norm in scan_fields:
+        if key in raw_scan and raw_scan[key] is not None:
+            scan_cfg[key] = _validate_str_list(raw_scan[key], f"scan.{key}", posix_norm=posix_norm)
+    return scan_cfg
+
+
+def _validate_secret_pattern_entry(idx: int, entry: Any) -> Tuple[re.Pattern[str], str]:
+    """Validate and compile one secrets.extra_patterns entry from rig.json."""
+    if not isinstance(entry, dict):
+        raise ValueError(f"Invalid secrets.extra_patterns[{idx}] in rig.json: must be an object")
+    pat = entry.get("pattern")
+    desc = entry.get("description")
+    if not isinstance(pat, str) or not pat.strip():
+        raise ValueError(f"Invalid secrets.extra_patterns[{idx}].pattern in rig.json")
+    if not isinstance(desc, str) or not desc.strip():
+        raise ValueError(f"Invalid secrets.extra_patterns[{idx}].description in rig.json")
+    try:
+        return (re.compile(pat), desc.strip())
+    except re.error as exc:
+        raise ValueError(f"Invalid regex in secrets.extra_patterns[{idx}].pattern: {exc}") from exc
+
+
+def _parse_secrets_rig_config(raw_secrets: Any) -> Tuple[Tuple[re.Pattern[str], str], ...]:
+    """Validate and compile secrets.extra_patterns entries from rig.json."""
+    if not isinstance(raw_secrets, dict):
+        raise ValueError("Invalid secrets in rig.json: must be an object")
+    raw_patterns = raw_secrets.get("extra_patterns")
+    if raw_patterns is None:
+        return ()
+    if not isinstance(raw_patterns, list):
+        raise ValueError("Invalid secrets.extra_patterns in rig.json: must be a list")
+    return tuple(_validate_secret_pattern_entry(idx, entry) for idx, entry in enumerate(raw_patterns))
+
+
+def _parse_workflow_and_scan_rig_config(raw: Dict[str, Any], defaults: Dict[str, Any]) -> None:
+    """Parse optional workflow, plan-review, trap, scan, and secret patterns from rig.json."""
+    for key in ("plans_dir", "retros_dir"):
+        if raw.get(key) is not None:
+            defaults[key] = _validate_printable_str(raw[key], key)
+
+    if raw.get("plan_review") is not None:
+        defaults["plan_review"] = _parse_plan_review_rig_config(raw["plan_review"], defaults["plan_review"])
+
+    raw_traps = raw.get("traps")
+    if raw_traps is not None:
+        if not isinstance(raw_traps, dict):
+            raise ValueError("Invalid traps in rig.json: must be an object")
+        traps_cfg = dict(defaults["traps"])
+        if raw_traps.get("registry_path") is not None:
+            traps_cfg["registry_path"] = _validate_printable_str(raw_traps["registry_path"], "traps.registry_path")
+        defaults["traps"] = traps_cfg
+
+    if raw.get("scan") is not None:
+        defaults["scan"] = _parse_scan_rig_config(raw["scan"], defaults["scan"])
+
+    if raw.get("secrets") is not None:
+        defaults["secrets"] = {"extra_patterns": _parse_secrets_rig_config(raw["secrets"])}
+
+
+def _default_rig_config() -> Dict[str, Any]:
+    """Return default StigmeRig rig.json configuration values."""
+    return {
+        "icm_enabled": True,
+        "max_pending_review": None,
+        "high_friction_tags": frozenset(),
+        "high_friction_globs": (),
+        "high_friction_rubric": None,
+        "archetype_models": {},
+        "frontier_model_tokens": DEFAULT_FRONTIER_MODEL_TOKENS,
+        "platform_targets": {},
+        "freshness": {
+            "stale_threshold_days": 180,
+            "protected_globs": ("**/migrations/**", "**/contracts/**"),
+        },
+        "enforce_test_lock": False,
+        "test_lock_mode": "all",
+        "test_lock_exclude_globs": (),
+        "enforce_code_health": False,
+        "max_health_waiver_overshoot_pct": 25,
+        "max_diff_lines": 400,
+        "control_bands": {},
+        "plans_dir": "docs/plans",
+        "retros_dir": ".stigmerig/retros",
+        "plan_review": {"independence_mode": "zero_episode"},
+        "traps": {"registry_path": None},
+        "scan": {
+            "exclude_dirs": (),
+            "exclude_rel_prefixes": (),
+            "sentinel_files": (),
+            "ignore_files": (),
+            "default_targets": (),
+        },
+        "secrets": {"extra_patterns": ()},
+    }
+
+
+def load_rig_config(rig_dir: Optional[Path | str] = None) -> Dict[str, Any]:
+    """Load and validate rig.json from rig_dir without creating any directory or database."""
+    resolved_dir = resolve_rig_dir(rig_dir)
+    defaults = _default_rig_config()
+    rig_json = resolved_dir / "rig.json"
+    if not rig_json.is_file():
+        return defaults
+
+    try:
+        raw = json.loads(rig_json.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid rig.json at {rig_json}: {exc}") from exc
+
+    if not isinstance(raw, dict):
+        raise ValueError(f"Invalid rig.json at {rig_json}: root must be a JSON object")
+
+    _merge_legacy_rig_config(raw, defaults)
+    _parse_workflow_and_scan_rig_config(raw, defaults)
+    return defaults
+
+
 def _load_traps_rig_defaults(rig_dir: Optional[Path]) -> Dict[str, Any]:
     """Load traps.registry_path and scan defaults from rig.json without circular imports."""
-    try:
-        from stigmerig.db import load_rig_config
-    except ImportError:
-        return {"registry_path": None, "scan": {}}
     cfg = load_rig_config(rig_dir)
     raw_reg = cfg.get("traps", {}).get("registry_path")
     resolved_reg: Optional[Path] = None
@@ -2875,6 +3297,32 @@ def _resolve_default_registry_path(
     return _resolve_validated_registry_path(None, rig_dir)
 
 
+def _validate_receipt_file_arg(args: argparse.Namespace) -> None:
+    """Validate --file receipt path argument upfront before CLI dispatch."""
+    raw_file = getattr(args, "file", None)
+    if not isinstance(raw_file, str) or not raw_file.strip() or "\x00" in raw_file or any(not c.isprintable() for c in raw_file):
+        raise ValueError("--file must be a non-empty printable path")
+    cand = Path(raw_file)
+    if _is_link_or_junction(cand) or any(_bad_trap_path_part(part) for part in cand.parts):
+        raise ValueError(f"Receipt path '{raw_file}' is denied or traverses a symlink")
+
+
+def _validate_trap_scan_paths(raw_paths: Sequence[Any], rig_dir: Optional[Path]) -> None:
+    """Validate explicit trap scan/freshness target paths against symlinks and .git/.env."""
+    safe_ancs = _safe_ancestor_roots(rig_dir)
+    for raw_p in raw_paths:
+        s_path = str(os.fspath(raw_p))
+        if not s_path.strip() or "\x00" in s_path or any(not c.isprintable() for c in s_path):
+            raise ValueError("scan path must not be empty, whitespace, or contain control characters")
+        cand, abs_cand = Path(s_path), Path(os.path.abspath(s_path))
+        if _is_link_or_junction(cand) or _is_link_or_junction(abs_cand):
+            raise ValueError(f"Scan path '{s_path}' must not be a symlink or junction")
+        if any(_is_link_or_junction(anc) for anc in (*cand.parents, *abs_cand.parents) if anc not in safe_ancs):
+            raise ValueError(f"Scan path '{s_path}' must not traverse a symlink or junction")
+        if any(_bad_trap_path_part(part) for part in (*cand.parts, *abs_cand.parts)):
+            raise ValueError(f"Scan path '{s_path}' must not target '.git' or '.env' paths")
+
+
 def validate_traps_cli_args(args: argparse.Namespace, rig_dir: Optional[Path] = None) -> Path:
     """Validate `stigmerig traps` CLI arguments before touching disk or state."""
     reg_path = _resolve_default_registry_path(args, rig_dir)
@@ -2898,26 +3346,11 @@ def validate_traps_cli_args(args: argparse.Namespace, rig_dir: Optional[Path] = 
             raise ValueError("--target-globs must not be empty or contain whitespace-only entries")
 
     subcommand = getattr(args, "subcommand", None)
+    if subcommand == "verify-receipt":
+        _validate_receipt_file_arg(args)
+        return reg_path
     if subcommand in ("scan", "freshness"):
-        raw_paths = getattr(args, "paths", None) or []
-        safe_ancs = _safe_ancestor_roots(rig_dir)
-        for raw_p in raw_paths:
-            s_path = str(os.fspath(raw_p))
-            if not s_path.strip() or "\x00" in s_path or any(not c.isprintable() for c in s_path):
-                raise ValueError("scan path must not be empty, whitespace, or contain control characters")
-            cand = Path(s_path)
-            abs_cand = Path(os.path.abspath(s_path))
-            if _is_link_or_junction(cand) or _is_link_or_junction(abs_cand):
-                raise ValueError(f"Scan path '{s_path}' must not be a symlink or junction")
-            if any(
-                _is_link_or_junction(anc)
-                for anc in (*cand.parents, *abs_cand.parents)
-                if anc not in safe_ancs
-            ):
-                raise ValueError(f"Scan path '{s_path}' must not traverse a symlink or junction")
-            if any(_bad_trap_path_part(part) for part in (*cand.parts, *abs_cand.parts)):
-                raise ValueError(f"Scan path '{s_path}' must not target '.git' or '.env' paths")
-
+        _validate_trap_scan_paths(getattr(args, "paths", None) or [], rig_dir)
         if subcommand == "scan":
             raw_write_baseline = getattr(args, "write_baseline", None)
             raw_baseline = getattr(args, "baseline", None)
@@ -2938,6 +3371,20 @@ def validate_traps_cli_args(args: argparse.Namespace, rig_dir: Optional[Path] = 
                 raise ValueError("--stale-days must be a positive integer")
 
     return reg_path
+
+
+def _add_freshness_and_receipt_parsers(traps_sub: Any) -> None:
+    """Register `traps freshness` and `traps verify-receipt` subparsers."""
+    p_fresh = traps_sub.add_parser("freshness", help="Check annotation expiration and stale tracked files")
+    p_fresh.add_argument("paths", nargs="*", default=None, help="Files or directories to check (defaults to repo root if omitted)")
+    p_fresh.add_argument("--targets-json", default=None, dest="targets_json", help="Path to platform targets / freshness override JSON file")
+    p_fresh.add_argument("--stale-days", type=int, default=None, dest="stale_days", help="Threshold in days for flagging untouched tracked files as stale")
+    p_fresh.add_argument("--fail-on-expired", action="store_true", dest="fail_on_expired", help="Exit with code 1 when expired annotations are found")
+    p_fresh.add_argument("--json", action="store_true", help="Emit structured JSON freshness report")
+
+    p_vr = traps_sub.add_parser("verify-receipt", help="Validate a Hunter-Verifier AppSec receipt JSON file")
+    p_vr.add_argument("--file", required=True, help="Path to Hunter-Verifier receipt JSON")
+    p_vr.add_argument("--json", action="store_true", help="Emit structured JSON validation result")
 
 
 def add_traps_parser(subparsers: Any) -> None:
@@ -3013,8 +3460,8 @@ def add_traps_parser(subparsers: Any) -> None:
     p_seed.add_argument(
         "--pack",
         required=True,
-        choices=[*STARTER_TRAP_PACKS.keys(), "all"],
-        help="Starter pack to seed (generic, python, typescript, rust, go, verification, all)",
+        choices=[*STARTER_TRAP_PACKS.keys(), *OPT_IN_TRAP_PACKS.keys(), "all"],
+        help="Starter pack to seed (generic, python, typescript, rust, go, verification, appsec, all)",
     )
     p_seed.add_argument(
         "--status",
@@ -3190,40 +3637,7 @@ def add_traps_parser(subparsers: Any) -> None:
         help="Emit structured JSON dismissal result",
     )
 
-    p_fresh = traps_sub.add_parser(
-        "freshness",
-        help="Check annotation expiration and stale tracked files",
-    )
-    p_fresh.add_argument(
-        "paths",
-        nargs="*",
-        default=None,
-        help="Files or directories to check (defaults to repo root if omitted)",
-    )
-    p_fresh.add_argument(
-        "--targets-json",
-        default=None,
-        dest="targets_json",
-        help="Path to platform targets / freshness override JSON file",
-    )
-    p_fresh.add_argument(
-        "--stale-days",
-        type=int,
-        default=None,
-        dest="stale_days",
-        help="Threshold in days for flagging untouched tracked files as stale",
-    )
-    p_fresh.add_argument(
-        "--fail-on-expired",
-        action="store_true",
-        dest="fail_on_expired",
-        help="Exit with code 1 when expired annotations are found",
-    )
-    p_fresh.add_argument(
-        "--json",
-        action="store_true",
-        help="Emit structured JSON freshness report",
-    )
+    _add_freshness_and_receipt_parsers(traps_sub)
 
 
 def _entry_lacks_code_fixtures(reg_path: Path, trap_id: str) -> bool:
@@ -3433,6 +3847,7 @@ def _run_traps_scan_with_rig(
         if args.paths
         else (_resolve_existing_default_targets(rig_scan, ws_root) or ["."])
     )
+    eff_rel_prefixes: Sequence[str] = () if args.paths else rig_scan.get("exclude_rel_prefixes", ())
     total_scanned = 0
     all_violations: List[Dict[str, Any]] = []
     fingerprinted_violations: List[Tuple[Dict[str, Any], Tuple[str, str, str]]] = []
@@ -3446,7 +3861,7 @@ def _run_traps_scan_with_rig(
             traps,
             repo_root=eff_root,
             extra_pruned_dirs=rig_scan.get("exclude_dirs", ()),
-            extra_pruned_rel_prefixes=rig_scan.get("exclude_rel_prefixes", ()),
+            extra_pruned_rel_prefixes=eff_rel_prefixes,
             sentinel_files=rig_scan.get("sentinel_files", ()),
             excluded_paths=excluded_scan_paths,
         )
@@ -3473,15 +3888,171 @@ def _run_freshness_with_rig(
         if raw_paths
         else (_resolve_existing_default_targets(rig_scan, ws_root) or None)
     )
+    eff_rel_prefixes: Sequence[str] = () if raw_paths else rig_scan.get("exclude_rel_prefixes", ())
     return run_freshness_scan(
         eff_paths,
         rig_dir=rig_dir,
         targets_json=targets_json_path,
         stale_days=getattr(args, "stale_days", None),
         extra_pruned_dirs=rig_scan.get("exclude_dirs", ()),
-        extra_pruned_rel_prefixes=rig_scan.get("exclude_rel_prefixes", ()),
+        extra_pruned_rel_prefixes=eff_rel_prefixes,
         sentinel_files=rig_scan.get("sentinel_files", ()),
     )
+
+
+def _apply_zero_scanned_warning(report: Optional[Dict[str, Any]], total_scanned: int) -> None:
+    """Attach JSON warning or emit stderr warning when a trap scan inspects zero files."""
+    if total_scanned != 0:
+        return
+    msg = "Zero files scanned; check target paths or scan exclusions."
+    if report is not None:
+        report["warnings"] = [msg]
+    else:
+        print(f"[WARN] {msg}", file=sys.stderr)
+
+
+_RECEIPT_FINDING_KEYS: Tuple[str, ...] = (
+    "id",
+    "path",
+    "line",
+    "check_class",
+    "severity",
+    "verifier_model",
+    "verifier_conversation_id",
+    "verdict",
+)
+_RECEIPT_SEVERITIES: frozenset[str] = frozenset({"CRITICAL", "HIGH", "MEDIUM", "LOW"})
+_RECEIPT_VERDICTS: frozenset[str] = frozenset({"CONFIRMED", "DISPROVED", "OUT_OF_SCOPE"})
+
+
+def _validate_receipt_finding(entry: Any, idx: int) -> Tuple[Optional[str], bool]:
+    """Validate one AppSec finding object and return (error_or_none, is_unresolved_high_crit)."""
+    if not isinstance(entry, dict):
+        return f"findings[{idx}] must be an object", False
+    for key in _RECEIPT_FINDING_KEYS:
+        if key not in entry:
+            return f"findings[{idx}] missing required key '{key}'", False
+        if key != "line":
+            val = entry.get(key)
+            if not isinstance(val, str) or not val.strip() or not val.isprintable():
+                return f"findings[{idx}].{key} must be a non-empty printable string", False
+    line_no = entry.get("line")
+    if isinstance(line_no, bool) or not isinstance(line_no, int) or line_no < 1:
+        return f"findings[{idx}].line must be a positive integer", False
+    sev = entry["severity"].strip().upper()
+    verdict = entry["verdict"].strip().upper()
+    if sev not in _RECEIPT_SEVERITIES:
+        return f"findings[{idx}].severity invalid: {entry['severity']!r}", False
+    if verdict not in _RECEIPT_VERDICTS:
+        return f"findings[{idx}].verdict invalid: {entry['verdict']!r}", False
+    return None, (verdict == "CONFIRMED" and sev in {"CRITICAL", "HIGH"})
+
+
+def _load_receipt_doc(receipt_path: Path | str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Load and validate top-level AppSec receipt schema fields."""
+    target = Path(receipt_path)
+    if _is_link_or_junction(target) or not target.is_file():
+        return None, f"Receipt file not found or symlinked: {target}"
+    try:
+        doc = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return None, f"Invalid JSON in receipt: {exc}"
+    if not isinstance(doc, dict):
+        return None, "Receipt root must be a JSON object"
+    sv, hunters, findings = doc.get("schema_version"), doc.get("hunters"), doc.get("findings")
+    if isinstance(sv, bool) or sv != 1:
+        return None, f"Invalid schema_version: {sv!r} (expected 1)"
+    if not isinstance(hunters, list) or not hunters or any(not isinstance(h, (str, dict)) or (isinstance(h, str) and not h.strip()) for h in hunters):
+        return None, "Receipt 'hunters' must be a non-empty list"
+    if not isinstance(findings, list):
+        return None, "Receipt 'findings' must be a list"
+    return doc, None
+
+
+def verify_appsec_receipt(receipt_path: Path | str) -> Dict[str, Any]:
+    """Validate Hunter-Verifier JSON receipt schema and unresolved CRITICAL/HIGH findings."""
+    doc, top_err = _load_receipt_doc(receipt_path)
+    if top_err or doc is None:
+        return {"ok": False, "errors": [top_err or "Invalid receipt"], "unresolved_findings": []}
+    hunters, findings = doc["hunters"], doc["findings"]
+    errors: List[str] = []
+    unresolved: List[str] = []
+    for idx, item in enumerate(findings):
+        err, is_high_confirmed = _validate_receipt_finding(item, idx)
+        if err:
+            errors.append(err)
+        elif is_high_confirmed:
+            unresolved.append(str(item["id"]))
+    return {
+        "ok": not errors and not unresolved,
+        "schema_version": 1,
+        "hunters_count": len(hunters),
+        "findings_count": len(findings),
+        "unresolved_findings": unresolved,
+        "errors": errors,
+    }
+
+
+def _run_verify_receipt_cli(args: argparse.Namespace) -> int:
+    """Execute `stigmerig traps verify-receipt` and return exit code."""
+    res = verify_appsec_receipt(args.file)
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=2))
+    elif res["ok"]:
+        print(f"[PASS] Verified AppSec receipt ({res['findings_count']} findings, 0 unresolved CRITICAL/HIGH).")
+    else:
+        for msg in res.get("errors", []):
+            print(f"[ERROR] {msg}", file=sys.stderr)
+        if res.get("unresolved_findings"):
+            print(f"[ERROR] Unresolved CRITICAL/HIGH CONFIRMED findings: {', '.join(res['unresolved_findings'])}", file=sys.stderr)
+    return 0 if res["ok"] else 1
+
+
+def _emit_scan_text_result(
+    all_violations: Sequence[Mapping[str, Any]],
+    total_scanned: int,
+    trap_count: int,
+    baseline_path: Optional[Path],
+    suppressed_count: int,
+) -> int:
+    """Print human-readable trap scan output and return CLI exit code."""
+    if all_violations:
+        for v in all_violations:
+            print(f"[VIOLATION] {v['trap_id']} - {v['title']} ({v['file']}:{v['line']})")
+            if v.get("forbidden"):
+                print(f"  Forbidden: {v['forbidden']}")
+            print(f"  Snippet: {v['snippet']}")
+            if v.get("remediation"):
+                print(f"  Remediation: {v['remediation']}")
+        print(f"[ERROR] Trap scan found {len(all_violations)} violation(s) across {total_scanned} file(s)", file=sys.stderr)
+        return 1
+    _apply_zero_scanned_warning(None, total_scanned)
+    if baseline_path is not None:
+        print(f"[PASS] Scanned {total_scanned} file(s) against {trap_count} active trap(s): zero new violations ({suppressed_count} suppressed by baseline).")
+        return 0
+    print(f"[PASS] Scanned {total_scanned} file(s) against {trap_count} active trap(s): zero violations.")
+    return 0
+
+
+def _run_freshness_cli(args: argparse.Namespace, rig_dir: Path) -> int:
+    """Execute `stigmerig traps freshness` and emit JSON or text report."""
+    raw_targets_json = getattr(args, "targets_json", None)
+    targets_json_path = _resolve_validated_registry_path(raw_targets_json, rig_dir) if raw_targets_json is not None else None
+    report = _run_freshness_with_rig(args, rig_dir, targets_json_path)
+    fail_on_expired = bool(getattr(args, "fail_on_expired", False))
+    failed = fail_on_expired and bool(report["expired_annotations"])
+    if getattr(args, "json", False):
+        print(json.dumps({**report, "ok": not failed}, indent=2))
+        return 1 if failed else 0
+    expired, deprecated, stale = report["expired_annotations"], report["deprecated_unscheduled"], report["stale_files"]
+    print(f"Freshness report: {len(expired)} expired, {len(deprecated)} deprecated unscheduled, {len(stale)} stale files (>{report['stale_threshold_days']}d)")
+    for item in expired:
+        print(f"  [EXPIRED] {item['file']}:{item['line']} ({item['trap_id']}) {item['forbidden']}")
+    for item in deprecated:
+        print(f"  [DEPRECATED-UNSCHEDULED] {item['file']}:{item['line']}")
+    for path_str in stale:
+        print(f"  [STALE] {path_str}")
+    return 1 if failed else 0
 
 
 def run_traps_command(args: argparse.Namespace, rig_dir: Path) -> int:
@@ -3581,34 +4152,11 @@ def run_traps_command(args: argparse.Namespace, rig_dir: Path) -> int:
             if baseline_path is not None:
                 report["baseline"] = str(baseline_path)
                 report["suppressed_violations"] = suppressed_count
+            _apply_zero_scanned_warning(report, total_scanned)
             print(json.dumps(report, indent=2))
             return 1 if all_violations else 0
 
-        if all_violations:
-            for v in all_violations:
-                print(f"[VIOLATION] {v['trap_id']} - {v['title']} ({v['file']}:{v['line']})")
-                if v.get("forbidden"):
-                    print(f"  Forbidden: {v['forbidden']}")
-                print(f"  Snippet: {v['snippet']}")
-                if v.get("remediation"):
-                    print(f"  Remediation: {v['remediation']}")
-            print(
-                f"[ERROR] Trap scan found {len(all_violations)} violation(s) across {total_scanned} file(s)",
-                file=sys.stderr,
-            )
-            return 1
-
-        if baseline_path is not None:
-            print(
-                f"[PASS] Scanned {total_scanned} file(s) against {len(traps)} active trap(s): "
-                f"zero new violations ({suppressed_count} suppressed by baseline)."
-            )
-            return 0
-
-        print(
-            f"[PASS] Scanned {total_scanned} file(s) against {len(traps)} active trap(s): zero violations."
-        )
-        return 0
+        return _emit_scan_text_result(all_violations, total_scanned, len(traps), baseline_path, suppressed_count)
 
     if sub == "verify":
         ok, errors, count = verify_trap_fixtures(
@@ -3727,38 +4275,10 @@ def run_traps_command(args: argparse.Namespace, rig_dir: Path) -> int:
         return 0
 
     if sub == "freshness":
-        raw_targets_json = getattr(args, "targets_json", None)
-        targets_json_path = (
-            _resolve_validated_registry_path(raw_targets_json, rig_dir)
-            if raw_targets_json is not None
-            else None
-        )
-        report = _run_freshness_with_rig(args, rig_dir, targets_json_path)
-        fail_on_expired = bool(getattr(args, "fail_on_expired", False))
-        failed = fail_on_expired and bool(report["expired_annotations"])
-        if getattr(args, "json", False):
-            payload = dict(report)
-            payload["ok"] = not failed
-            print(json.dumps(payload, indent=2))
-        else:
-            expired = report["expired_annotations"]
-            deprecated = report["deprecated_unscheduled"]
-            stale = report["stale_files"]
-            print(
-                f"Freshness report: {len(expired)} expired, "
-                f"{len(deprecated)} deprecated unscheduled, "
-                f"{len(stale)} stale files (>{report['stale_threshold_days']}d)"
-            )
-            for item in expired:
-                print(
-                    f"  [EXPIRED] {item['file']}:{item['line']} "
-                    f"({item['trap_id']}) {item['forbidden']}"
-                )
-            for item in deprecated:
-                print(f"  [DEPRECATED-UNSCHEDULED] {item['file']}:{item['line']}")
-            for path_str in stale:
-                print(f"  [STALE] {path_str}")
-        return 1 if failed else 0
+        return _run_freshness_cli(args, rig_dir)
+
+    if sub == "verify-receipt":
+        return _run_verify_receipt_cli(args)
 
     raise ValueError(f"Unknown traps subcommand: {sub}")
 
@@ -3768,6 +4288,7 @@ __all__ = [
     "DEFAULT_PRUNED_DIRS",
     "MAX_FILE_SIZE",
     "MAX_PATTERN_LENGTH",
+    "OPT_IN_TRAP_PACKS",
     "POLYGLOT_EXTENSIONS",
     "STARTER_TRAP_PACKS",
     "TRAP_EVG_001_REMEDIATION",
@@ -3793,5 +4314,6 @@ __all__ = [
     "trap_file_lock",
     "validate_trap_payload",
     "validate_traps_cli_args",
+    "verify_appsec_receipt",
     "verify_trap_fixtures",
 ]
