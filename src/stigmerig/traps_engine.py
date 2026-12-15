@@ -87,6 +87,8 @@ DEFAULT_PRUNED_DIRS: frozenset[str] = frozenset({
 
 DEFAULT_EXCLUDED_FILENAMES: Tuple[str, ...] = ("traps.json", "stigmerig.traps.json", "Trap_Invariants.json")
 MAX_PATTERN_LENGTH: int = 200
+MAX_GLOB_LENGTH: int = 512
+MAX_VIOLATIONS_PER_FILE: int = 500
 MAX_FILE_SIZE: int = 2 * 1024 * 1024
 
 _NON_PRESCRIPTIVE_PLACEHOLDERS: frozenset[str] = frozenset({"n/a", "na", "none", "tbd"})
@@ -102,6 +104,14 @@ _LINK_REPARSE_TAGS: frozenset[int] = frozenset({
 })
 
 from stigmerig.traps_packs import OPT_IN_TRAP_PACKS, STARTER_TRAP_PACKS, _NON_TEST_CODE_GLOBS
+
+_BUNDLED_TRAP_PATTERNS: frozenset[str] = frozenset(
+    str(trap.get("trigger_pattern") or "")
+    for pack_group in (STARTER_TRAP_PACKS, OPT_IN_TRAP_PACKS)
+    for traps_seq in pack_group.values()
+    for trap in traps_seq
+    if trap.get("trigger_pattern")
+)
 
 
 def _is_link_or_junction(path: Path) -> bool:
@@ -150,15 +160,26 @@ def resolve_traps_registry_path(registry_path: Optional[Path | str] = None) -> P
 def discover_repo_trap_registries(repo_root: Optional[Path], rig_dir: Path) -> List[Path]:
     """Discover tracked team policy registries plus local rig traps.json in merge order."""
     candidates: List[Path] = []
-    trust_repo_traps = os.environ.get("STIGMERIG_TRUST_REPO_TRAPS", "1") != "0"
+    trust_repo_traps = os.environ.get("STIGMERIG_TRUST_REPO_TRAPS", "1").strip() != "0"
     repo_resolved = repo_root.resolve() if repo_root is not None else None
-    if repo_root is not None and trust_repo_traps:
-        for repo_cand in (repo_root / "stigmerig.traps.json", repo_root / ".github" / "traps.json"):
-            try:
-                if repo_resolved is not None and repo_cand.resolve().is_relative_to(repo_resolved):
-                    candidates.append(repo_cand)
-            except OSError:
-                continue
+    if repo_root is not None:
+        repo_cands = (repo_root / "stigmerig.traps.json", repo_root / ".github" / "traps.json")
+        if trust_repo_traps:
+            for repo_cand in repo_cands:
+                try:
+                    if repo_resolved is not None and repo_cand.resolve().is_relative_to(repo_resolved):
+                        candidates.append(repo_cand)
+                except OSError:
+                    continue
+        else:
+            skipped = [str(c) for c in repo_cands if c.is_file()]
+            if skipped:
+                print(
+                    "[WARN] Skipped repository trap registry because STIGMERIG_TRUST_REPO_TRAPS=0 "
+                    f"({', '.join(skipped)}). Set STIGMERIG_TRUST_REPO_TRAPS=1 or configure "
+                    "traps.registry_path to opt in.",
+                    file=sys.stderr,
+                )
     candidates.append(rig_dir / "traps.json")
 
     found: List[Path] = []
@@ -252,48 +273,63 @@ def _scan_glob_bracket(pat: str, i: int) -> Tuple[str, int]:
     return f"[{inner.replace(chr(92), chr(92) * 2)}]", j + 1
 
 
-@lru_cache(maxsize=512)
-def compile_glob_regex(glob_pat: str) -> re.Pattern[str]:
-    """Compile a POSIX glob pattern into a non-ambiguous segment-aware regular expression."""
+def _normalize_glob_pattern(glob_pat: str) -> str:
+    """Normalize slashes, strip ./ prefixes, and collapse redundant ** runs."""
     pat = glob_pat.strip().replace("\\", "/")
     while pat.startswith("./"):
         pat = pat[2:]
+    while "***" in pat:
+        pat = pat.replace("***", "**")
+    pat = re.sub(r"(?:\*\*/){2,}", "**/", pat)
+    while "**/**" in pat:
+        pat = pat.replace("**/**", "**")
+    return pat
+
+
+def _consume_glob_token(pat: str, i: int, n: int) -> Tuple[str, int]:
+    """Translate one glob token starting at index i into regex fragment and next index."""
+    if pat.startswith("**/", i):
+        while pat.startswith("**/", i):
+            i += 3
+        return r"(?:[^/]+/)*", i
+    if pat.startswith("/**", i) and i + 3 == n:
+        return r"(?:/.*)?", i + 3
+    if pat.startswith("/**", i) and i + 3 < n and pat[i + 3] == "/":
+        i += 4
+        while pat.startswith("**/", i):
+            i += 3
+        return r"/(?:[^/]+/)*", i
+    if pat.startswith("**", i):
+        return r".*", i + 2
+    ch = pat[i]
+    if ch == "*":
+        return r"[^/]*", i + 1
+    if ch == "?":
+        return r"[^/]", i + 1
+    if ch == "[":
+        return _scan_glob_bracket(pat, i)
+    return re.escape(ch), i + 1
+
+
+@lru_cache(maxsize=512)
+def compile_glob_regex(glob_pat: str) -> re.Pattern[str]:
+    """Compile a POSIX glob pattern into a non-ambiguous segment-aware regular expression."""
+    pat = _normalize_glob_pattern(glob_pat)
+    if len(pat) > MAX_GLOB_LENGTH:
+        return re.compile(r"(?!)")
     if pat == "**":
         return re.compile(r"\A.*\Z")
 
     parts: List[str] = [r"\A"]
     i, n = 0, len(pat)
     while i < n:
-        if pat.startswith("**/", i):
-            while pat.startswith("**/", i):
-                i += 3
-            parts.append(r"(?:[^/]+/)*")
-        elif pat.startswith("/**", i) and i + 3 == n:
-            parts.append(r"(?:/.*)?")
-            i += 3
-        elif pat.startswith("/**", i) and i + 3 < n and pat[i + 3] == "/":
-            i += 4
-            while pat.startswith("**/", i):
-                i += 3
-            parts.append(r"/(?:[^/]+/)*")
-        elif pat.startswith("**", i):
-            parts.append(r".*")
-            i += 2
-        elif pat[i] == "*":
-            parts.append(r"[^/]*")
-            i += 1
-        elif pat[i] == "?":
-            parts.append(r"[^/]")
-            i += 1
-        elif pat[i] == "[":
-            token, i = _scan_glob_bracket(pat, i)
-            parts.append(token)
-        else:
-            parts.append(re.escape(pat[i]))
-            i += 1
-
+        token, i = _consume_glob_token(pat, i, n)
+        parts.append(token)
     parts.append(r"\Z")
-    return re.compile("".join(parts))
+    try:
+        return re.compile("".join(parts))
+    except re.error:
+        return re.compile(r"(?!)")
 
 
 def _normalize_rel_prefixes(prefixes: Sequence[str]) -> Tuple[str, ...]:
@@ -646,7 +682,73 @@ def _is_quoted_literal_seq(items: Any, parser_mod: Any) -> bool:
     )
 
 
-def _ast_has_nested_repeat(items: Any, inside_repeat: bool, depth: int, parser_mod: Any) -> bool:
+def _expand_in_leading_chars(in_items: Any, parser_mod: Any) -> Optional[frozenset[int]]:
+    """Return leading code points for a non-negated IN node, or None if wildcard/negated."""
+    if not in_items or in_items[0][0] == parser_mod.NEGATE:
+        return None
+    chars: set[int] = set()
+    for sub_op, sub_av in in_items:
+        if sub_op == parser_mod.LITERAL:
+            chars.add(sub_av)
+        elif sub_op == parser_mod.RANGE:
+            lo, hi = sub_av
+            if hi - lo > 256:
+                return None
+            chars.update(range(lo, hi + 1))
+        else:
+            return None
+    return frozenset(chars)
+
+
+def _branch_has_overlapping_alts(branches: Sequence[Any], parser_mod: Any) -> bool:
+    """Return True if a repeated BRANCH has wildcard or first-character overlapping alternatives."""
+    seen_chars: set[int] = set()
+    for branch in branches:
+        if not branch:
+            return True
+        op0, av0 = branch[0]
+        if op0 == parser_mod.LITERAL:
+            leading: Optional[frozenset[int]] = frozenset((av0,))
+        elif op0 == parser_mod.IN:
+            leading = _expand_in_leading_chars(av0, parser_mod)
+        else:
+            return True
+        if leading is None or (seen_chars & leading):
+            return True
+        seen_chars.update(leading)
+    return False
+
+
+def _branch_node_has_hazard(
+    branches: Sequence[Any],
+    effective_inside: bool,
+    depth: int,
+    parser_mod: Any,
+    check_branch_overlap: bool,
+) -> bool:
+    """Check repeated BRANCH overlap and recurse into alternative AST branches."""
+    if check_branch_overlap and effective_inside and _branch_has_overlapping_alts(branches, parser_mod):
+        return True
+    return any(
+        _ast_has_nested_repeat(
+            b,
+            effective_inside,
+            depth + 1,
+            parser_mod,
+            check_branch_overlap=check_branch_overlap,
+        )
+        for b in branches
+    )
+
+
+def _ast_has_nested_repeat(
+    items: Any,
+    inside_repeat: bool,
+    depth: int,
+    parser_mod: Any,
+    *,
+    check_branch_overlap: bool = True,
+) -> bool:
     """Walk parsed regex AST nodes and detect nested unbounded quantifiers or excess depth."""
     if depth > 16:
         return True
@@ -655,21 +757,29 @@ def _ast_has_nested_repeat(items: Any, inside_repeat: bool, depth: int, parser_m
         if op in (parser_mod.MAX_REPEAT, parser_mod.MIN_REPEAT):
             is_multi = av[1] == parser_mod.MAXREPEAT or av[1] > 1
             if (effective_inside and is_multi) or _ast_has_nested_repeat(
-                av[2], effective_inside or is_multi, depth + 1, parser_mod
+                av[2],
+                effective_inside or is_multi,
+                depth + 1,
+                parser_mod,
+                check_branch_overlap=check_branch_overlap,
             ):
                 return True
         elif op == parser_mod.SUBPATTERN and _ast_has_nested_repeat(
-            av[3], effective_inside, depth + 1, parser_mod
+            av[3],
+            effective_inside,
+            depth + 1,
+            parser_mod,
+            check_branch_overlap=check_branch_overlap,
         ):
             return True
-        elif op == parser_mod.BRANCH and any(
-            _ast_has_nested_repeat(b, effective_inside, depth + 1, parser_mod) for b in av[1]
+        elif op == parser_mod.BRANCH and _branch_node_has_hazard(
+            av[1], effective_inside, depth, parser_mod, check_branch_overlap
         ):
             return True
     return False
 
 
-def _has_nested_quantifier_redos(pattern: str) -> bool:
+def _has_nested_quantifier_redos(pattern: str, *, check_branch_overlap: Optional[bool] = None) -> bool:
     """Return True if regex pattern exceeds length bounds or contains nested quantifier hazards."""
     if len(pattern) > MAX_PATTERN_LENGTH:
         return True
@@ -681,7 +791,8 @@ def _has_nested_quantifier_redos(pattern: str) -> bool:
         parsed = _re_parser.parse(pattern)
     except Exception:
         return False
-    return _ast_has_nested_repeat(parsed, False, 0, _re_parser)
+    check_overlap = (pattern not in _BUNDLED_TRAP_PATTERNS) if check_branch_overlap is None else check_branch_overlap
+    return _ast_has_nested_repeat(parsed, False, 0, _re_parser, check_branch_overlap=check_overlap)
 
 
 def _safe_compile_trap_regex(pattern: str, match_mode: str) -> Optional[re.Pattern[str]]:
@@ -1041,6 +1152,28 @@ def _cfg_predicate_targets_test(pred: str) -> bool:
     return matched and pos == len(tokens)
 
 
+def _scan_cfg_paren_end(content: str, pred_start: int, n: int) -> Optional[int]:
+    """Scan balanced #[cfg(...)] parentheses, failing fast on invalid attribute delimiters."""
+    j = pred_start
+    paren_depth = 1
+    while j < n and paren_depth > 0:
+        nxt = _skip_rust_non_code_token(content, j, n)
+        if nxt > j:
+            j = nxt
+            continue
+        ch = content[j]
+        if ch in ("#", "{", "}", ";", "[", "]"):
+            return None
+        if ch == "(":
+            paren_depth += 1
+        elif ch == ")":
+            paren_depth -= 1
+            if paren_depth == 0:
+                return j
+        j += 1
+    return None
+
+
 def _match_cfg_test_attribute(content: str, hash_idx: int, n: int) -> Optional[int]:
     j = _skip_rust_trivia(content, hash_idx + 1, n)
     if j >= n or content[j] != "[":
@@ -1056,33 +1189,12 @@ def _match_cfg_test_attribute(content: str, hash_idx: int, n: int) -> Optional[i
         return None
 
     pred_start = j + 1
-    j = pred_start
-    paren_depth = 1
-    while j < n and paren_depth > 0:
-        nxt = _skip_rust_non_code_token(content, j, n)
-        if nxt > j:
-            j = nxt
-            continue
-        ch = content[j]
-        if ch == "(":
-            paren_depth += 1
-        elif ch == ")":
-            paren_depth -= 1
-            if paren_depth == 0:
-                break
-        j += 1
-
-    if paren_depth != 0:
+    pred_end = _scan_cfg_paren_end(content, pred_start, n)
+    if pred_end is None:
         return None
-
-    pred_end = j
-    j = _skip_rust_trivia(content, j + 1, n)
-    if j >= n or content[j] != "]":
+    j = _skip_rust_trivia(content, pred_end + 1, n)
+    if j >= n or content[j] != "]" or not _cfg_predicate_targets_test(content[pred_start:pred_end]):
         return None
-
-    if not _cfg_predicate_targets_test(content[pred_start:pred_end]):
-        return None
-
     return j + 1
 
 
@@ -1138,12 +1250,16 @@ def _mask_rust_cfg_test_blocks(content: str) -> str:
     if "#" not in content or "cfg" not in content:
         return content
 
+    last_bracket = content.rfind("]")
+    if last_bracket == -1:
+        return content
+
     n = len(content)
     chunks: List[str] = []
     last_emit = 0
     i = 0
 
-    while i < n:
+    while i <= last_bracket:
         nxt = _skip_rust_non_code_token(content, i, n)
         if nxt > i:
             i = nxt
@@ -1174,6 +1290,59 @@ def _mask_rust_cfg_test_blocks(content: str) -> str:
     return "".join(chunks)
 
 
+def _is_rust_trap_mask_target(f_path: Optional[Path], target_globs: Sequence[str]) -> bool:
+    """Return True if trap targets Rust source and excludes test directories."""
+    is_rust = (f_path is not None and f_path.suffix.lower() == ".rs") or (
+        f_path is None
+        and any(str(g).strip().lower().endswith(".rs") for g in target_globs if not str(g).strip().startswith("!"))
+    )
+    if not is_rust:
+        return False
+    return any(
+        str(g).strip().startswith("!") and ("test" in str(g).lower() or "bench" in str(g).lower())
+        for g in target_globs
+    )
+
+
+def _collect_single_trap_hits(
+    trap: Mapping[str, Any],
+    compiled: re.Pattern[str],
+    match_mode: str,
+    scan_ctx: Tuple[str, Sequence[str], str, Sequence[str], str],
+    violations: List[Dict[str, Any]],
+) -> None:
+    """Append matching trap violations into violations list up to MAX_VIOLATIONS_PER_FILE."""
+    scan_content, scan_lines, orig_content, orig_lines, file_path = scan_ctx
+    trap_id = _extract_trap_id(trap) or "TRAP-UNKNOWN"
+    title, domain = str(trap.get("title") or ""), str(trap.get("domain") or "")
+    forbidden, remediation = _extract_forbidden(trap), _extract_remediation(trap)
+    if match_mode == "multiline":
+        line_no, last_pos = 1, 0
+        for match in compiled.finditer(scan_content):
+            if len(violations) >= MAX_VIOLATIONS_PER_FILE:
+                break
+            start = match.start()
+            line_no += scan_content.count("\n", last_pos, start)
+            last_pos = start
+            snippet = re.sub(r"\s+", " ", orig_content[start:match.end()]).strip()[:100]
+            violations.append({
+                "trap_id": trap_id, "title": title, "domain": domain,
+                "forbidden": forbidden, "remediation": remediation,
+                "file": file_path, "line": line_no, "snippet": snippet,
+            })
+        return
+    for line_no, line in enumerate(scan_lines, 1):
+        if len(violations) >= MAX_VIOLATIONS_PER_FILE:
+            break
+        if compiled.search(line):
+            orig_line = orig_lines[line_no - 1] if 0 <= line_no - 1 < len(orig_lines) else line
+            violations.append({
+                "trap_id": trap_id, "title": title, "domain": domain,
+                "forbidden": forbidden, "remediation": remediation,
+                "file": file_path, "line": line_no, "snippet": orig_line.strip()[:100],
+            })
+
+
 def audit_content_for_traps(
     content: str,
     traps: Sequence[Mapping[str, Any]],
@@ -1192,90 +1361,32 @@ def audit_content_for_traps(
     _masked_lines: Optional[List[str]] = None
 
     for trap in traps:
+        if len(violations) >= MAX_VIOLATIONS_PER_FILE:
+            break
         raw_globs = trap.get("target_globs")
         target_globs: Sequence[str] = raw_globs if isinstance(raw_globs, list) else ()
         if f_path is not None and not is_target_applicable(
-            f_path,
-            target_globs,
-            repo_root=repo_root,
+            f_path, target_globs, repo_root=repo_root,
             extra_pruned_dirs=extra_pruned_dirs,
             extra_pruned_rel_prefixes=extra_pruned_rel_prefixes,
-            sentinel_files=sentinel_files,
-            excluded_filenames=excluded_filenames,
+            sentinel_files=sentinel_files, excluded_filenames=excluded_filenames,
         ):
             continue
-
-        pattern = str(trap.get("trigger_pattern") or "")
         match_mode = str(trap.get("match_mode") or "line")
-        compiled = _safe_compile_trap_regex(pattern, match_mode)
+        compiled = _safe_compile_trap_regex(str(trap.get("trigger_pattern") or ""), match_mode)
         if compiled is None:
             continue
-
-        is_rust_target = (
-            (f_path is not None and f_path.suffix.lower() == ".rs")
-            or (
-                f_path is None
-                and any(
-                    str(g).strip().lower().endswith(".rs")
-                    for g in target_globs
-                    if not str(g).strip().startswith("!")
-                )
-            )
-        )
-        negates_tests = any(
-            str(g).strip().startswith("!")
-            and ("test" in str(g).lower() or "bench" in str(g).lower())
-            for g in target_globs
-        )
-        if is_rust_target and negates_tests:
+        if _is_rust_trap_mask_target(f_path, target_globs):
             if _masked_content is None:
                 _masked_content = _mask_rust_cfg_test_blocks(content)
             scan_content = _masked_content
-            if match_mode != "multiline":
-                if _masked_lines is None:
-                    _masked_lines = lines if _masked_content == content else _masked_content.splitlines()
-                scan_lines = _masked_lines
-            else:
-                scan_lines = lines
+            if match_mode != "multiline" and _masked_lines is None:
+                _masked_lines = lines if _masked_content == content else _masked_content.splitlines()
+            scan_lines = _masked_lines if match_mode != "multiline" and _masked_lines is not None else lines
         else:
-            scan_content = content
-            scan_lines = lines
-
-        trap_id = _extract_trap_id(trap) or "TRAP-UNKNOWN"
-        title = str(trap.get("title") or "")
-        domain = str(trap.get("domain") or "")
-        forbidden = _extract_forbidden(trap)
-        remediation = _extract_remediation(trap)
-
-        if match_mode == "multiline":
-            for match in compiled.finditer(scan_content):
-                line_no = scan_content.count("\n", 0, match.start()) + 1
-                raw_match = content[match.start():match.end()]
-                snippet = re.sub(r"\s+", " ", raw_match).strip()[:100]
-                violations.append({
-                    "trap_id": trap_id,
-                    "title": title,
-                    "domain": domain,
-                    "forbidden": forbidden,
-                    "remediation": remediation,
-                    "file": file_path,
-                    "line": line_no,
-                    "snippet": snippet,
-                })
-        else:
-            for line_no, line in enumerate(scan_lines, 1):
-                if compiled.search(line):
-                    orig_line = lines[line_no - 1] if 0 <= line_no - 1 < len(lines) else line
-                    violations.append({
-                        "trap_id": trap_id,
-                        "title": title,
-                        "domain": domain,
-                        "forbidden": forbidden,
-                        "remediation": remediation,
-                        "file": file_path,
-                        "line": line_no,
-                        "snippet": orig_line.strip()[:100],
-                    })
+            scan_content, scan_lines = content, lines
+        scan_ctx = (scan_content, scan_lines, content, lines, file_path)
+        _collect_single_trap_hits(trap, compiled, match_mode, scan_ctx, violations)
 
     return violations
 

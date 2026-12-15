@@ -7,8 +7,10 @@ import fnmatch
 import hashlib
 import math
 import os
+import posixpath
 import re
 import stat
+import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -423,7 +425,7 @@ def resolve_model_id(model_id: Optional[str] = None) -> Optional[str]:
 
 def _extract_agent_principal(ident: str) -> str:
     """Extract normalized leaf principal token from an agent identity string."""
-    cleaned = ident.strip().lower().split("@", 1)[0]
+    cleaned = ident.strip().lstrip("@").lower().split("@", 1)[0]
     parts = [p for p in re.split(r"[/:]+", cleaned) if p]
     return parts[-1] if parts else ""
 
@@ -520,6 +522,35 @@ _TEST_LOCK_MODES: frozenset[str] = _traps_mod._TEST_LOCK_MODES
 
 _WAIVER_METRICS: frozenset[str] = frozenset({"loc", "cc", "params"})
 
+def _canonicalize_rel_posix_path(raw_path: str) -> str:
+    """Normalize a relative POSIX path and reject escaping '..' or '.' segments."""
+    cleaned = raw_path.strip().replace("\\", "/").lstrip("/")
+    if not cleaned:
+        raise ValueError(f"Invalid empty relative path: {raw_path!r}")
+    norm = posixpath.normpath(cleaned)
+    if norm in (".", "..") or norm.startswith("../"):
+        raise ValueError(f"Invalid escaping or dot relative path: {raw_path!r}")
+    return norm
+
+
+def _git_head_exists_or_error(root: Path) -> bool:
+    """Return False only when git cleanly reports missing HEAD (unborn repo); fail closed otherwise."""
+    clean_env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
+    try:
+        proc = subprocess.run(
+            ["git", "-c", "core.fsmonitor=false", "rev-parse", "--verify", "--quiet", "HEAD"],
+            cwd=str(root),
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return proc.returncode not in (1, 128)
+
+
 _GIT_ENV_STRIP: frozenset[str] = frozenset({
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -527,6 +558,11 @@ _GIT_ENV_STRIP: frozenset[str] = frozenset({
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_COMMON_DIR",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
 })
 
 _parse_rig_governance_scalars = _traps_mod._parse_rig_governance_scalars
@@ -582,11 +618,14 @@ def _validate_waiver_payback_title(raw_title: str) -> str:
         raise ValueError("--waiver-payback must be 1..240 characters")
     if "@remove-when" not in title.lower():
         raise ValueError("--waiver-payback must include an '\x40remove-when' payback horizon (<=90d)")
+    matched_horizon = False
     if day_m := re.search(r"@remove-when(?::|\s)+(\d+)\s*d\b", title, re.IGNORECASE):
+        matched_horizon = True
         days = int(day_m.group(1))
         if days < 1 or days > 90:
             raise ValueError(f"--waiver-payback horizon {days}d exceeds 90d maximum")
     if date_m := re.search(r"@remove-when(?::|\s)+(\d{4}-\d{2}-\d{2})\b", title, re.IGNORECASE):
+        matched_horizon = True
         try:
             due = datetime.date.fromisoformat(date_m.group(1))
         except ValueError as exc:
@@ -594,6 +633,8 @@ def _validate_waiver_payback_title(raw_title: str) -> str:
         delta_days = (due - datetime.datetime.now(datetime.timezone.utc).date()).days
         if delta_days < 0 or delta_days > 90:
             raise ValueError(f"--waiver-payback date {due.isoformat()} must be within 0..90 days")
+    if not matched_horizon:
+        raise ValueError("--waiver-payback '\x40remove-when' requires a '<N>d' (1..90d) or 'YYYY-MM-DD' horizon")
     return title
 
 def build_health_waiver_request(

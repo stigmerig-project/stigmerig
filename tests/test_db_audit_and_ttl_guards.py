@@ -1,11 +1,20 @@
 """Hermetic tests for Tier B audit/queue readiness guards, TTL bounds, blank verifiers, and create_task field errors."""
 
+import datetime
 import hashlib
 import json
 import sqlite3
+import subprocess
 from pathlib import Path
 import pytest
+from stigmerig import db as db_mod
+from stigmerig import db_helpers
 from stigmerig.db import StigmeRigDB
+from stigmerig.db_helpers import (
+    _extract_agent_principal,
+    _is_self_approval,
+    _validate_waiver_payback_title,
+)
 from stigmerig.telemetry import TelemetryExporter
 
 
@@ -118,4 +127,110 @@ def test_create_task_field_specific_errors_and_tags_validation(tmp_path: Path) -
     assert db.list_tasks() == [] and not db.get_task_file("TSK-1").exists() and db.verify_audit_chain() == (True, "Audit log is empty")
     created = db.create_task("TSK-1", "Line 1\nLine 2", parent_id="EPIC-1", tags="core, test, v2", author="lead:arch", priority=0)
     assert created["tags"] == "core, test, v2" and created["parent_id"] == "EPIC-1" and db.verify_audit_chain()[0] is True
+
+
+def test_v030_s3_04_touched_path_canonicalization_and_git_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """V030-S3-04: canonicalize ./ and .. segments and fail closed when git ls-tree/rev-parse fails or times out."""
+    assert StigmeRigDB._validate_touched_paths(["./tests/test_x.py", "src/../tests/test_x.py"]) == (
+        "tests/test_x.py",
+        "tests/test_x.py",
+    )
+    for bad in ("../tests/test_x.py", ".", "..", ""):
+        with pytest.raises(ValueError):
+            StigmeRigDB._validate_touched_paths([bad])
+
+    repo = tmp_path / "repo"
+    rig_dir = repo / ".stigmerig"
+    rig_dir.mkdir(parents=True)
+    (repo / ".git").mkdir()
+    (rig_dir / "rig.json").write_text(
+        json.dumps({"version": "1.0.0", "test_lock_mode": "existing_only"}),
+        encoding="utf-8",
+    )
+    db = StigmeRigDB(rig_dir=rig_dir)
+    db.init_rig(scaffold_icm=False)
+
+    def _timeout_run(*args, **kwargs):
+        raise subprocess.TimeoutExpired(args[0], 5)
+
+    monkeypatch.setattr(db_mod.subprocess, "run", _timeout_run)
+    monkeypatch.setattr(db_helpers.subprocess, "run", _timeout_run)
+    assert db.resolve_locked_test_paths(["./tests/test_x.py", "src/../tests/test_x.py"]) == ["tests/test_x.py"]
+
+    def _ls_fail_unborn(cmd, **kwargs):
+        if "rev-parse" in cmd:
+            return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="fatal: Needed a single revision")
+        return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="fatal: Not a valid object name HEAD")
+
+    monkeypatch.setattr(db_mod.subprocess, "run", _ls_fail_unborn)
+    monkeypatch.setattr(db_helpers.subprocess, "run", _ls_fail_unborn)
+    assert db.resolve_locked_test_paths(["./tests/test_x.py"]) == []
+
+
+def test_v030_s3_05_transition_status_blocks_terminal_and_foreign_active_lease(tmp_path: Path) -> None:
+    """V030-S3-05: transition_status rejects transitions from terminal states and non-owner active leases."""
+    db = StigmeRigDB(rig_dir=tmp_path / "rig" / ".stigmerig")
+    db.init_rig(scaffold_icm=False)
+
+    db.create_task("TSK-DONE", "Done task")
+    db.claim_task("TSK-DONE", "alice")
+    assert db.complete_task("TSK-DONE", "alice", verifier="bob")[0] is True
+    with pytest.raises(PermissionError):
+        db.transition_status("TSK-DONE", "todo", "alice", "reopen")
+
+    db.create_task("TSK-CAN", "Cancelled task")
+    assert db.transition_status("TSK-CAN", "cancelled", "alice", "no longer needed") == (True, "cancelled")
+    with pytest.raises(PermissionError):
+        db.transition_status("TSK-CAN", "todo", "alice", "reopen")
+
+    db.create_task("TSK-ARC", "Archived task")
+    assert db.transition_status("TSK-ARC", "archived", "alice", "archive old") == (True, "archived")
+    with pytest.raises(PermissionError):
+        db.transition_status("TSK-ARC", "blocked", "alice", "unarchive")
+
+    db.create_task("TSK-LEASE", "Leased task")
+    assert db.claim_task("TSK-LEASE", "alice", ttl_seconds=600) is True
+    with pytest.raises(PermissionError):
+        db.transition_status("TSK-LEASE", "blocked", "mallory", "hijack")
+    assert db.transition_status("TSK-LEASE", "blocked", "alice", "owner pause") == (True, "blocked")
+
+
+def test_v030_s3_06_extract_agent_principal_strips_at_handles(tmp_path: Path) -> None:
+    """V030-S3-06: _extract_agent_principal strips leading '@' so '@alice' vs 'alice' fails self-approval."""
+    assert _extract_agent_principal("@alice") == "alice"
+    assert _extract_agent_principal("@Alice@corp") == "alice"
+    assert _extract_agent_principal("team/alice") == "alice"
+    assert _is_self_approval("@alice", "alice") is True
+    assert _is_self_approval("alice", "@Alice") is True
+
+    db = StigmeRigDB(rig_dir=tmp_path / "rig" / ".stigmerig")
+    db.init_rig(scaffold_icm=False)
+    db.create_task("TSK-SELF", "Self approval test")
+    db.claim_task("TSK-SELF", "@alice")
+    with pytest.raises(PermissionError, match="Self-approval"):
+        db.complete_task("TSK-SELF", "@alice", verifier="alice")
+
+
+def test_v030_s3_09_10_waiver_payback_requires_remove_when_horizon() -> None:
+    """V030-S3-09/10: _validate_waiver_payback_title requires '@remove-when' with <=90d day or date horizon."""
+    due = (datetime.datetime.now(datetime.timezone.utc).date() + datetime.timedelta(days=15)).isoformat()
+    assert _validate_waiver_payback_title("Refactor helper @remove-when: 30d") == "Refactor helper @remove-when: 30d"
+    assert _validate_waiver_payback_title(f"Clean shim @remove-when {due}") == f"Clean shim @remove-when {due}"
+
+    far_date = (datetime.datetime.now(datetime.timezone.utc).date() + datetime.timedelta(days=120)).isoformat()
+    past_date = (datetime.datetime.now(datetime.timezone.utc).date() - datetime.timedelta(days=1)).isoformat()
+    for bad_title in (
+        "Refactor helper without tag",
+        "Refactor helper @remove-when",
+        "Refactor helper @remove-when: soon",
+        "Refactor helper @remove-when: 0d",
+        "Refactor helper @remove-when: 91d",
+        f"Refactor helper @remove-when: {far_date}",
+        f"Refactor helper @remove-when: {past_date}",
+    ):
+        with pytest.raises(ValueError):
+            _validate_waiver_payback_title(bad_title)
 

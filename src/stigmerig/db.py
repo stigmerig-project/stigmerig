@@ -16,6 +16,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -80,6 +81,8 @@ from stigmerig.db_helpers import (
     _TEST_LOCK_MODES,
     _WAIVER_METRICS,
     _GIT_ENV_STRIP,
+    _canonicalize_rel_posix_path,
+    _git_head_exists_or_error,
     _parse_rig_governance_scalars,
     _parse_rig_friction_fields,
     _parse_rig_model_mappings,
@@ -282,7 +285,7 @@ class StigmeRigDB:
             s = str(item).strip()
             if not s or not s.isprintable():
                 raise ValueError(f"Invalid touched path: {item!r}")
-            normalized.append(s.replace("\\", "/"))
+            normalized.append(_canonicalize_rel_posix_path(s))
         return tuple(normalized)
 
     def _matches_intentional_friction(self, task: Dict[str, Any], touched_paths: Sequence[str]) -> bool:
@@ -326,6 +329,22 @@ class StigmeRigDB:
         task_tags = {t.strip().lower() for t in str(task.get("tags") or "").split(",") if t.strip()}
         return "lock-tests" in task_tags
 
+    @staticmethod
+    def _filter_existing_git_test_paths(root: Path, cands: List[str], base_ref: str) -> List[str]:
+        """Filter candidate test paths against git ls-tree HEAD, failing closed on error."""
+        clean_env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
+        try:
+            proc = subprocess.run(
+                ["git", "-c", "core.fsmonitor=false", "ls-tree", "-r", "--name-only", base_ref],
+                cwd=str(root), env=clean_env, capture_output=True, text=True, timeout=5, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return cands if _git_head_exists_or_error(root) else []
+        if proc.returncode != 0:
+            return cands if _git_head_exists_or_error(root) else []
+        existing = {ln.strip().replace("\\", "/").lstrip("/") for ln in proc.stdout.splitlines() if ln.strip()}
+        return [p for p in cands if p in existing]
+
     def resolve_locked_test_paths(
         self,
         touched_paths: Sequence[str],
@@ -337,28 +356,21 @@ class StigmeRigDB:
             return []
         cfg = self._load_rig_config()
         excludes: Tuple[str, ...] = cfg.get("test_lock_exclude_globs") or ()
-        cands = sorted({
-            p for p in touched_paths
-            if _is_test_path(p) and not any(_match_segment_glob(p, pat) for pat in excludes)
-        })
+        canon_cands: List[str] = []
+        for raw_p in touched_paths:
+            try:
+                cp = _canonicalize_rel_posix_path(str(raw_p))
+            except ValueError:
+                continue
+            if _is_test_path(cp) and not any(_match_segment_glob(cp, pat) for pat in excludes):
+                canon_cands.append(cp)
+        cands = sorted(set(canon_cands))
         if not cands or cfg.get("test_lock_mode", "all") != "existing_only":
             return cands
         root = Path(repo_root or self.rig_dir.parent).resolve()
         if not (root / ".git").exists():
             return cands
-        clean_env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
-        proc = subprocess.run(
-            ["git", "ls-tree", "-r", "--name-only", base_ref],
-            cwd=str(root),
-            env=clean_env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode != 0:
-            return []
-        existing = {ln.strip().replace("\\", "/").lstrip("/") for ln in proc.stdout.splitlines() if ln.strip()}
-        return [p for p in cands if p.strip().replace("\\", "/").lstrip("/") in existing]
+        return self._filter_existing_git_test_paths(root, cands, base_ref)
 
     def detect_dirty_locked_tests(self, repo_root: Optional[Path] = None) -> List[str]:
         """Return sorted modified test files that enforce_test_lock would lock."""
@@ -369,10 +381,11 @@ class StigmeRigDB:
             return []
         clean_env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
         touched: List[str] = []
-        for git_args in (["diff", "--name-only", "HEAD", "--", "."], ["ls-files", "--others", "--exclude-standard"]):
+        for git_args in (["diff", "--no-ext-diff", "--name-only", "HEAD", "--", "."], ["ls-files", "--others", "--exclude-standard"]):
             try:
                 proc = subprocess.run(
-                    ["git", *git_args], cwd=str(root), env=clean_env, capture_output=True, text=True, timeout=5, check=False
+                    ["git", "-c", "core.fsmonitor=false", *git_args],
+                    cwd=str(root), env=clean_env, capture_output=True, text=True, timeout=5, check=False,
                 )
             except (OSError, subprocess.SubprocessError):
                 return []
@@ -1477,6 +1490,35 @@ Add task details and acceptance criteria here.
 
         return created
 
+    _NO_OPEN_CHILDREN_SQL = (
+        " AND NOT EXISTS (SELECT 1 FROM tasks c WHERE c.parent_id = tasks.id "
+        "AND LOWER(TRIM(c.status)) NOT IN ('done', 'cancelled', 'canceled', 'archived'))"
+    )
+
+    def _find_open_child_ids(self, conn: sqlite3.Connection, task_id: str) -> List[str]:
+        """Return IDs of non-terminal child tasks using the caller's transaction connection."""
+        rows = conn.execute(
+            "SELECT id FROM tasks WHERE parent_id = ? "
+            "AND LOWER(TRIM(status)) NOT IN ('done', 'cancelled', 'canceled', 'archived')",
+            (task_id,),
+        ).fetchall()
+        return [str(r["id"]) for r in rows]
+
+    def _precheck_completion_tx(
+        self,
+        conn: sqlite3.Connection,
+        task: Mapping[str, Any],
+        event_payload: Mapping[str, Any],
+    ) -> Optional[str]:
+        """Check open children and epic waiver limit inside the completion write lock."""
+        task_id = str(task["id"])
+        open_child_ids = self._find_open_child_ids(conn, task_id)
+        if open_child_ids:
+            return f"Cannot complete {task_id}: open child tasks remain ({', '.join(open_child_ids)})"
+        if "health_waiver_approved" in event_payload:
+            self._enforce_epic_waiver_limit(task, conn=conn)
+        return None
+
     def _commit_completion_and_follow_ups(
         self,
         *,
@@ -1495,45 +1537,36 @@ Add task details and acceptance criteria here.
         success_msg: str,
     ) -> Tuple[bool, str]:
         """Execute CAS completion, optional follow-up inserts, scaffolds, and audit logs."""
-        task_id = str(task["id"])
-        origin_parent_id = task.get("parent_id")
+        task_id, origin_parent_id = str(task["id"]), task.get("parent_id")
         created_fu_records: List[Tuple[str, str, Path]] = []
+        tx_fail_msg = cas_fail_msg
 
         def _queue_fn(conn: sqlite3.Connection, tx_now: str) -> Optional[List[Tuple[str, str, str, str, str]]]:
+            nonlocal tx_fail_msg
+            if block_msg := self._precheck_completion_tx(conn, task, event_payload):
+                tx_fail_msg = block_msg
+                return None
             cur = conn.cursor()
             cur.execute(cas_sql, cas_params)
             if cur.rowcount != 1:
                 return None
-
             if norm_follow_ups:
-                inserted = self._insert_follow_up_tasks(
-                    conn,
-                    origin_task_id=task_id,
-                    origin_parent_id=origin_parent_id,
-                    fu_author=fu_author,
-                    follow_ups=norm_follow_ups,
-                    now=tx_now,
-                )
-                created_fu_records.extend(inserted)
-                created_fu_ids = [fu_id for fu_id, _, _ in created_fu_records]
-                if created_fu_ids:
+                created_fu_records.extend(self._insert_follow_up_tasks(
+                    conn, origin_task_id=task_id, origin_parent_id=origin_parent_id,
+                    fu_author=fu_author, follow_ups=norm_follow_ups, now=tx_now,
+                ))
+                if created_fu_ids := [fu_id for fu_id, _, _ in created_fu_records]:
                     event_payload["follow_up_ids"] = list(created_fu_ids)
-
             payload_json = json.dumps(event_payload)
             stage_spec = ("Approved", success_msg) if "approved" in success_msg.lower() else None
             self._record_task_and_stage_event(conn, task_id, event_agent, tx_now, ("completed", payload_json, stage_spec))
-
-            audit_specs = self._build_completion_audit_specs(
-                task,
-                (audit_agent, verification_status, payload_json, fu_author),
-                event_payload,
-                created_fu_records,
+            return self._build_completion_audit_specs(
+                task, (audit_agent, verification_status, payload_json, fu_author), event_payload, created_fu_records,
             )
-            return audit_specs
 
         ok, _ = self._run_coupled_queue_audit_tx(_queue_fn, now=now)
         if not ok:
-            return False, cas_fail_msg
+            return False, tx_fail_msg
         self._scaffold_follow_up_files(task_id, fu_author, now, created_fu_records)
         if follow_up_ids_out is not None and created_fu_records:
             follow_up_ids_out.extend(fu_id for fu_id, _, _ in created_fu_records)
@@ -1686,18 +1719,12 @@ Add task details and acceptance criteria here.
 
         return self._commit_completion_and_follow_ups(
             task=task,
-            cas_sql="""
-                UPDATE tasks
-                SET status = 'done',
-                    lease_until = NULL,
-                    version = version + 1,
-                    updated_at = ?
-                WHERE id = ?
-                  AND status = 'working'
-                  AND claimed_by = ?
-                  AND version = ?
-                  AND (lease_until IS NULL OR lease_until >= ?)
-            """,
+            cas_sql=(
+                "UPDATE tasks SET status = 'done', lease_until = NULL, version = version + 1, "
+                "updated_at = ? WHERE id = ? AND status = 'working' AND claimed_by = ? "
+                "AND version = ? AND (lease_until IS NULL OR lease_until >= ?)"
+                + self._NO_OPEN_CHILDREN_SQL
+            ),
             cas_params=(now, task_id, agent, version, now),
             cas_fail_msg=f"Concurrent modification detected or lease lost on task '{task_id}' (expected version {version})",
             event_agent=agent,
@@ -1733,36 +1760,44 @@ Add task details and acceptance criteria here.
         self._enforce_epic_waiver_limit(task)
         return waiver
 
-    def _enforce_epic_waiver_limit(self, task: Mapping[str, Any]) -> None:
+    def _check_sibling_waiver(self, conn: sqlite3.Connection, parent_id: str, sib: Mapping[str, Any]) -> None:
+        """Raise PermissionError if a sibling task holds an active or approved epic health waiver."""
+        sid = str(sib["id"])
+        rows = conn.execute(
+            "SELECT event_type, payload FROM task_events WHERE task_id = ? "
+            "AND event_type IN ('review_submitted', 'completed') ORDER BY id DESC",
+            (sid,),
+        ).fetchall()
+        for row in rows:
+            try:
+                payload = json.loads(row["payload"] or "{}")
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            if sib["status"] == "done" and payload.get("health_waiver_approved"):
+                raise PermissionError(f"Epic '{parent_id}' already used its 1 health waiver on task '{sid}'.")
+            if sib["status"] == "review" and row["event_type"] == "review_submitted":
+                if payload.get("health_waiver_request"):
+                    raise PermissionError(f"Epic '{parent_id}' already has an active health waiver on task '{sid}'.")
+                break
+
+    def _enforce_epic_waiver_limit(self, task: Mapping[str, Any], conn: Optional[sqlite3.Connection] = None) -> None:
         """Enforce at most 1 active/approved health waiver per parent_id epic."""
         parent_id = task.get("parent_id")
         if not parent_id:
             return
         task_id = str(task.get("id") or "")
-        with self.get_queue_conn() as conn:
+        if conn is not None:
             sibs = conn.execute(
                 "SELECT id, status FROM tasks WHERE parent_id = ? AND id != ? AND status IN ('review', 'done')",
                 (parent_id, task_id),
             ).fetchall()
             for sib in sibs:
-                sid = str(sib["id"])
-                rows = conn.execute(
-                    "SELECT event_type, payload FROM task_events WHERE task_id = ? AND event_type IN ('review_submitted', 'completed') ORDER BY id DESC",
-                    (sid,),
-                ).fetchall()
-                for row in rows:
-                    try:
-                        payload = json.loads(row["payload"] or "{}")
-                    except json.JSONDecodeError:
-                        continue
-                    if not isinstance(payload, dict):
-                        continue
-                    if sib["status"] == "done" and payload.get("health_waiver_approved"):
-                        raise PermissionError(f"Epic '{parent_id}' already used its 1 health waiver on task '{sid}'.")
-                    if sib["status"] == "review" and row["event_type"] == "review_submitted":
-                        if payload.get("health_waiver_request"):
-                            raise PermissionError(f"Epic '{parent_id}' already has an active health waiver on task '{sid}'.")
-                        break
+                self._check_sibling_waiver(conn, str(parent_id), sib)
+            return
+        with self.get_queue_conn() as local_conn:
+            self._enforce_epic_waiver_limit(task, conn=local_conn)
 
     @staticmethod
     def _extract_valid_evidence(raw_ev: Any) -> List[Dict[str, Any]]:
@@ -1933,40 +1968,7 @@ Add task details and acceptance criteria here.
         cas_lost = False
 
         def _queue_fn(conn: sqlite3.Connection, tx_now: str) -> Optional[List[Tuple[str, str, str, str, str]]]:
-            nonlocal cas_lost
-            cur = conn.cursor()
-            cur.execute(
-                """
-                UPDATE tasks
-                SET status = 'review',
-                    lease_until = NULL,
-                    version = version + 1,
-                    updated_at = ?
-                WHERE id = ?
-                  AND status = 'working'
-                  AND claimed_by = ?
-                  AND version = ?
-                  AND (lease_until IS NULL OR lease_until >= ?)
-                """,
-                (tx_now, task_id, agent, version, tx_now),
-            )
-            if cur.rowcount != 1:
-                cas_lost = True
-                return None
-
-            payload_json = json.dumps(event_payload)
-            self._record_task_and_stage_event(
-                conn, task_id, agent, tx_now, ("review_submitted", payload_json, ("Review", summary.strip()[:80]))
-            )
-            return [
-                (
-                    task_id,
-                    "task_review_submitted",
-                    agent.replace("\r", " ").replace("\n", " "),
-                    "pending_review",
-                    payload_json,
-                )
-            ]
+            return self._apply_review_submission_tx(conn, task, (agent, summary.strip(), version, tx_now), event_payload)
 
         ok, _ = self._run_coupled_queue_audit_tx(_queue_fn, now=now)
         if not ok or cas_lost:
@@ -1974,6 +1976,29 @@ Add task details and acceptance criteria here.
 
         self.sync_board()
         return True, "Task submitted for review"
+
+    def _apply_review_submission_tx(
+        self,
+        conn: sqlite3.Connection,
+        task: Mapping[str, Any],
+        tx_meta: Tuple[str, str, int, str],
+        event_payload: Mapping[str, Any],
+    ) -> Optional[List[Tuple[str, str, str, str, str]]]:
+        """Enforce atomic waiver cap and CAS transition to review inside BEGIN IMMEDIATE."""
+        agent, summary_text, version, tx_now = tx_meta
+        task_id = str(task["id"])
+        if "health_waiver_request" in event_payload:
+            self._enforce_epic_waiver_limit(task, conn=conn)
+        cur = conn.execute(
+            "UPDATE tasks SET status = 'review', lease_until = NULL, version = version + 1, updated_at = ? "
+            "WHERE id = ? AND status = 'working' AND claimed_by = ? AND version = ? AND (lease_until IS NULL OR lease_until >= ?)",
+            (tx_now, task_id, agent, version, tx_now),
+        )
+        if cur.rowcount != 1:
+            return None
+        payload_json = json.dumps(event_payload)
+        self._record_task_and_stage_event(conn, task_id, agent, tx_now, ("review_submitted", payload_json, ("Review", summary_text[:80])))
+        return [(task_id, "task_review_submitted", agent.replace("\r", " ").replace("\n", " "), "pending_review", payload_json)]
 
     def approve_review(
         self,
@@ -2084,16 +2109,11 @@ Add task details and acceptance criteria here.
 
         return self._commit_completion_and_follow_ups(
             task=task,
-            cas_sql="""
-                UPDATE tasks
-                SET status = 'done',
-                    lease_until = NULL,
-                    version = version + 1,
-                    updated_at = ?
-                WHERE id = ?
-                  AND status = 'review'
-                  AND version = ?
-            """,
+            cas_sql=(
+                "UPDATE tasks SET status = 'done', lease_until = NULL, version = version + 1, "
+                "updated_at = ? WHERE id = ? AND status = 'review' AND version = ?"
+                + self._NO_OPEN_CHILDREN_SQL
+            ),
             cas_params=(now, task_id, version),
             cas_fail_msg=f"Concurrent modification detected on task '{task_id}' (expected version {version})",
             event_agent=verifier,
@@ -2258,6 +2278,23 @@ Add task details and acceptance criteria here.
             logging.getLogger(__name__).warning("Failed to persist trap for %s: %s", task_id, exc)
         return True
 
+    @staticmethod
+    def _assert_transition_allowed(task: Mapping[str, Any], task_id: str, agent: str, now: str) -> None:
+        """Reject terminal-status mutations and non-owner active-lease overwrites."""
+        status = str(task.get("status") or "")
+        if status in ("done", "cancelled", "canceled", "archived"):
+            raise PermissionError(f"Cannot transition task '{task_id}' in terminal status '{status}'.")
+        claimed_by = task.get("claimed_by")
+        lease_until = task.get("lease_until")
+        if (
+            status == "working"
+            and claimed_by is not None
+            and str(claimed_by).strip() != ""
+            and claimed_by != agent
+            and (lease_until is None or not str(lease_until).strip() or lease_until >= now)
+        ):
+            raise PermissionError(f"Task '{task_id}' is actively leased by '{claimed_by}'; '{agent}' cannot transition it.")
+
     def transition_status(
         self,
         task_id: str,
@@ -2277,6 +2314,8 @@ Add task details and acceptance criteria here.
         task = self.get_task(task_id)
         if not task:
             return False, f"Task {task_id} not found"
+        now = utc_now_iso()
+        self._assert_transition_allowed(task, task_id, agent, now)
         tags = str(task.get("tags") or "")
         if extra_tag and extra_tag.lower() not in tags.lower():
             tags = f"{tags}, {extra_tag}" if tags else extra_tag
@@ -2287,8 +2326,11 @@ Add task details and acceptance criteria here.
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, tags = ?, updated_at = ?, "
                 "claimed_by = NULL, lease_until = NULL, version = version + 1 "
-                "WHERE id = ? AND version = ?",
-                (new_status, tags or None, tx_now, task_id, expected_ver),
+                "WHERE id = ? AND version = ? "
+                "AND status NOT IN ('done', 'cancelled', 'canceled', 'archived') "
+                "AND NOT (status = 'working' AND claimed_by IS NOT NULL AND TRIM(claimed_by) != '' "
+                "AND claimed_by != ? AND (lease_until IS NULL OR TRIM(lease_until) = '' OR lease_until >= ?))",
+                (new_status, tags or None, tx_now, task_id, expected_ver, agent, tx_now),
             )
             if cur.rowcount != 1:
                 return None
@@ -2299,7 +2341,7 @@ Add task details and acceptance criteria here.
             )
             return [(task_id, f"status_{new_status}", agent, "verified", payload_json)]
 
-        ok, _ = self._run_coupled_queue_audit_tx(_queue_fn)
+        ok, _ = self._run_coupled_queue_audit_tx(_queue_fn, now=now)
         if not ok:
             return False, "CAS_CONFLICT"
         self.sync_board()
@@ -2689,31 +2731,191 @@ Add task details and acceptance criteria here.
                 entries.append(parsed)
         return entries[-limit:]
 
+    @staticmethod
+    def _is_doc_lock_child(row: Mapping[str, Any]) -> bool:
+        """Return True if an epic child row represents a doc-lock closing task."""
+        tags = {t.strip().lower() for t in str(row.get("tags") or "").split(",") if t.strip()}
+        if "doc-lock" in tags:
+            return True
+        title = str(row.get("title") or "").lower()
+        return "doc-lock" in title or "doc lock" in title
+
+    @staticmethod
+    def _merge_wave_tags(epic_tags: Optional[str], task_tags: Sequence[str]) -> Optional[str]:
+        """Inherit non-epic tags from parent epic and merge per-task tags."""
+        merged: list[str] = []
+        seen: set[str] = set()
+        raw_parts = [t.strip() for t in str(epic_tags or "").split(",") if t.strip()]
+        for tok in (*raw_parts, *(str(t).strip() for t in task_tags if str(t).strip())):
+            low = tok.lower()
+            if low == "epic" or low in seen:
+                continue
+            seen.add(low)
+            merged.append(tok)
+        return ",".join(merged) or None
+
+    @staticmethod
+    def _validate_single_wave_spec(spec: Mapping[str, Any]) -> Dict[str, Any]:
+        """Validate and normalize a single task spec for seed_epic_wave."""
+        title = str(spec.get("title") or "")
+        arch = str(spec.get("archetype") or "diff_synthesizer")
+        pri = spec.get("priority", 100)
+        if not title.strip() or not title.replace("\t", " ").replace("\n", " ").replace("\r", " ").isprintable():
+            raise ValueError("Invalid title: must be a non-empty string without control characters")
+        if not arch.strip() or not arch.isprintable():
+            raise ValueError("Invalid archetype: must be a non-empty printable string")
+        if isinstance(pri, bool) or not isinstance(pri, int) or not (-(1 << 63) <= pri < (1 << 63)):
+            raise ValueError("Invalid priority: must be a 64-bit signed integer")
+        tags = tuple(str(t).strip() for t in (spec.get("tags") or ()) if str(t).strip())
+        return {"title": title, "archetype": arch, "priority": pri, "tags": tags}
+
+    def _prepare_wave_task_specs(
+        self,
+        specs: Sequence[Mapping[str, Any]],
+        author: str,
+    ) -> List[Dict[str, Any]]:
+        """Validate normalized task specs and author string."""
+        if not isinstance(author, str) or not author.strip() or not author.isprintable():
+            raise ValueError("Invalid author: must be a non-empty printable string")
+        return [self._validate_single_wave_spec(spec) for spec in specs]
+
+    def _check_wave_seed_capacity(
+        self,
+        conn: sqlite3.Connection,
+        epic_id: str,
+        requested: int,
+        max_wave_tasks: int,
+    ) -> Tuple[Optional[sqlite3.Row], Optional[Dict[str, Any]]]:
+        """Verify epic exists, no blocking children remain, and wave fits capacity."""
+        epic = conn.execute("SELECT * FROM tasks WHERE id = ?", (epic_id,)).fetchone()
+        if not epic:
+            return None, {"ok": False, "error": f"Epic '{epic_id}' not found"}
+        children = conn.execute("SELECT * FROM tasks WHERE parent_id = ?", (epic_id,)).fetchall()
+        done_set = {"done", "cancelled", "canceled", "archived"}
+        active = [dict(c) for c in children if str(c["status"] or "").strip().lower() not in done_set]
+        blocking = [c for c in active if not self._is_doc_lock_child(c)]
+        if blocking:
+            return None, {"ok": False, "error": "ACTIVE_TASKS_REMAIN", "active_tasks": [c["id"] for c in blocking]}
+        cap = max(0, int(max_wave_tasks) - (len(active) - len(blocking)))
+        if requested > cap:
+            return None, {"ok": False, "error": "ROLLING_WAVE_CAP_EXCEEDED", "available_capacity": cap, "requested": requested}
+        return epic, None
+
+    def _insert_wave_row(
+        self,
+        conn: sqlite3.Connection,
+        meta: Tuple[str, str, Optional[str], str],
+        spec: Mapping[str, Any],
+        tx_now: str,
+    ) -> Tuple[str, str, Dict[str, Any]]:
+        """Resolve context path, insert task + created event row, and return (tid, ctx_p, row)."""
+        tid, epic_id, merged_tags, author = meta
+        self._validate_task_id(tid)
+        task_file = self.get_task_file(tid)
+        tasks_root = self.tasks_dir.resolve()
+        resolved_file = task_file.resolve()
+        if not resolved_file.is_relative_to(tasks_root):
+            raise ValueError(f"Task file traversal detected: '{task_file}' escapes '{tasks_root}'")
+        context_path = str(resolved_file.relative_to(self.rig_dir.parent.resolve()))
+        conn.execute(
+            "INSERT INTO tasks (id, title, status, priority, created_at, updated_at, "
+            "claimed_by, lease_until, version, context_path, parent_id, tags, author, archetype) "
+            "VALUES (?, ?, 'todo', ?, ?, ?, NULL, NULL, 0, ?, ?, ?, ?, ?)",
+            (tid, spec["title"], spec["priority"], tx_now, tx_now, context_path, epic_id, merged_tags, author, spec["archetype"]),
+        )
+        conn.execute(
+            "INSERT INTO task_events (task_id, event_type, agent, payload, timestamp) VALUES (?, 'created', ?, ?, ?)",
+            (tid, author or "system", json.dumps({"title": spec["title"], "archetype": spec["archetype"]}), tx_now),
+        )
+        return tid, context_path, {
+            "id": tid, "title": spec["title"], "parent_id": epic_id,
+            "tags": merged_tags, "author": author, "archetype": spec["archetype"],
+            "priority": spec["priority"], "created_at": tx_now,
+        }
+
+    def seed_epic_wave(
+        self,
+        *,
+        epic_id: str,
+        specs: Sequence[Mapping[str, Any]],
+        author: str = "stigmerig",
+        max_wave_tasks: int = 5,
+    ) -> Dict[str, Any]:
+        """Atomically verify epic children, allocate TSK-NNN IDs, and seed a wave."""
+        self._validate_task_id(epic_id)
+        cleaned = self._prepare_wave_task_specs(specs, author)
+        self._ensure_queue_ready()
+        self._ensure_audit_ready()
+        err_result: Optional[Dict[str, Any]] = None
+        seeded_meta: List[Tuple[str, str, Dict[str, Any]]] = []
+
+        def _queue_fn(conn: sqlite3.Connection, tx_now: str) -> Optional[List[Tuple[str, str, str, str, str]]]:
+            nonlocal err_result
+            epic, cap_err = self._check_wave_seed_capacity(conn, epic_id, len(cleaned), max_wave_tasks)
+            if cap_err is not None or epic is None:
+                err_result = cap_err
+                return None
+            max_num = max((int(m.group(1)) for r in conn.execute("SELECT id FROM tasks").fetchall()
+                           if (m := re.fullmatch(r"TSK-(\d+)", str(r["id"] or ""), re.IGNORECASE))), default=0)
+            audit_specs: List[Tuple[str, str, str, str, str]] = []
+            for idx, spec in enumerate(cleaned, 1):
+                merged_tags = self._merge_wave_tags(epic["tags"], spec["tags"])
+                tid, ctx_p, row_meta = self._insert_wave_row(conn, (f"TSK-{max_num + idx:03d}", epic_id, merged_tags, author), spec, tx_now)
+                seeded_meta.append((tid, ctx_p, row_meta))
+                audit_specs.append((tid, "task_created", author or "system", "unverified", json.dumps({"title": spec["title"], "parent_id": epic_id})))
+            return audit_specs
+
+        ok, _ = self._run_coupled_queue_audit_tx(_queue_fn, now=utc_now_iso())
+        if not ok:
+            return err_result or {"ok": False, "error": "Wave seed transaction aborted"}
+        for tid, _, meta in seeded_meta:
+            t_file = self.get_task_file(tid)
+            if not t_file.exists() and not _is_link_or_junction(t_file):
+                scaffold = f"# {tid}: {meta['title']}\n\n- **Parent**: {epic_id}\n- **Archetype**: `{meta['archetype']}`\n- **Tags**: {meta['tags'] or 'None'}\n- **Author**: {author or 'unknown'}\n- **Created**: {meta['created_at']}\n\n## Description\n\nAdd task details and acceptance criteria here.\n"
+                _atomic_write_text(t_file, scaffold)
+        self.sync_board()
+        return {"ok": True, "epic_id": epic_id, "seeded_count": len(seeded_meta), "tasks": [self.get_task(tid) or m for tid, _, m in seeded_meta]}
+
     def archive_friction(self) -> Dict[str, Any]:
-        """Rotate active friction entries to friction.archived.jsonl and clear friction.jsonl."""
+        """Rotate active friction entries to friction.archived.jsonl via atomic os.replace staging."""
         with self._lock:
             if _is_link_or_junction(self.friction_path) or _is_link_or_junction(self.friction_archive_path):
                 raise ValueError("Refusing symlink or junction during friction log archive")
-            if not self.friction_path.is_file():
+            staging_path = self.rig_dir / f".friction.{os.getpid()}.{time.time_ns()}.archiving"
+            moved = False
+            for attempt in range(6):
+                try:
+                    os.replace(self.friction_path, staging_path)
+                    moved = True
+                    break
+                except FileNotFoundError:
+                    return {"archived_count": 0, "archive_path": str(self.friction_archive_path)}
+                except PermissionError:
+                    if attempt == 5:
+                        raise
+                    time.sleep(0.01 * (attempt + 1))
+            if not moved:
                 return {"archived_count": 0, "archive_path": str(self.friction_archive_path)}
             archived_at = utc_now_iso()
             records: List[Dict[str, Any]] = []
-            for raw_line in self.friction_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                line = raw_line.strip()
-                if not line:
-                    continue
-                try:
-                    parsed = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(parsed, dict):
-                    item = dict(parsed)
-                    item["archived_at"] = archived_at
-                    records.append(item)
-            if records:
-                self.rig_dir.mkdir(parents=True, exist_ok=True)
-                payload = "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n"
-                with self.friction_archive_path.open("a", encoding="utf-8") as fh:
-                    fh.write(payload)
-            self.friction_path.unlink()
+            try:
+                for raw_line in staging_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        parsed = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(parsed, dict):
+                        item = dict(parsed)
+                        item["archived_at"] = archived_at
+                        records.append(item)
+                if records:
+                    self.rig_dir.mkdir(parents=True, exist_ok=True)
+                    payload = "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n"
+                    with self.friction_archive_path.open("a", encoding="utf-8") as fh:
+                        fh.write(payload)
+            finally:
+                staging_path.unlink(missing_ok=True)
             return {"archived_count": len(records), "archive_path": str(self.friction_archive_path)}

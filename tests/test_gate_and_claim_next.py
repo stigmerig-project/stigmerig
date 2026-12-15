@@ -18,10 +18,10 @@ SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from stigmerig import cli, traps_cache, traps_engine  # noqa: E402
+from stigmerig import cli, db_helpers, gate, traps_cache, traps_engine  # noqa: E402
 from stigmerig.db import StigmeRigDB, estimate_text_tokens  # noqa: E402
 from stigmerig.db_helpers import select_next_claimable_task  # noqa: E402
-from stigmerig.gate import run_gate  # noqa: E402
+from stigmerig.gate import _collect_mode_paths, _scan_locked_diff, run_gate  # noqa: E402
 from stigmerig.telemetry import TelemetryExporter  # noqa: E402
 from stigmerig.traps_cache import fast_walk_targets  # noqa: E402
 
@@ -364,3 +364,80 @@ def test_guide_l1_golden_path_and_gate_topic(tmp_path: Path) -> None:
     assert spec_payload["tier"] == "L2"
     assert spec_payload["topic"] == "gate"
     assert "stigmerig gate --changed --json" in spec_payload["spec"]["commands"]
+
+
+def test_v030_s3_01_gate_fails_closed_on_git_error_and_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """V030-S3-01: _collect_mode_paths/run_gate fail closed on git error/timeout; success keeps exact 5 gates."""
+    repo, rig_dir = _make_git_rig(tmp_path)
+
+    clean_res = run_gate(rig_dir, mode="changed")
+    assert clean_res["ok"] is True
+    assert set(clean_res["gates"].keys()) == {"secrets", "traps", "health_diff", "test_lock", "high_friction"}
+    assert "git_enum" not in clean_res["gates"]
+
+    def _fail_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args[0], 128, stdout="", stderr="fatal: git error")
+
+    monkeypatch.setattr(gate.subprocess, "run", _fail_run)
+    for mode in ("changed", "staged"):
+        assert _collect_mode_paths(repo, mode) is None
+    for mode in ("changed", "staged", "full"):
+        res = run_gate(rig_dir, mode=mode)
+        assert res["ok"] is False
+        assert res["gates"]["git_enum"] is False
+        assert any(v["gate"] == "git_enum" for v in res["violations"])
+
+    def _timeout_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(args[0], 5)
+
+    monkeypatch.setattr(gate.subprocess, "run", _timeout_run)
+    for mode in ("changed", "staged"):
+        assert _collect_mode_paths(repo, mode) is None
+        res = run_gate(rig_dir, mode=mode)
+        assert res["ok"] is False
+        assert res["gates"]["git_enum"] is False
+
+
+def test_v030_s3_02_no_ext_diff_and_git_env_strip_in_gate_and_db_helpers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """V030-S3-02: git diff uses --no-ext-diff (never git status) and _GIT_ENV_STRIP strips dangerous git env vars."""
+    expected_stripped = {
+        "GIT_EXTERNAL_DIFF",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+    }
+    assert expected_stripped <= gate._GIT_ENV_STRIP
+    assert expected_stripped <= db_helpers._GIT_ENV_STRIP
+
+    repo, _ = _make_git_rig(tmp_path)
+    recorded: List[tuple[List[str], Dict[str, str]]] = []
+
+    def _spy_run(cmd: List[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded.append((list(cmd), dict(kwargs.get("env") or {})))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    for var in expected_stripped:
+        monkeypatch.setenv(var, f"injected-{var}")
+    monkeypatch.setattr(gate.subprocess, "run", _spy_run)
+    monkeypatch.setattr(db_helpers.subprocess, "run", _spy_run)
+
+    _scan_locked_diff(repo, "changed", ["tests/test_sample.py"])
+    _scan_locked_diff(repo, "staged", ["tests/test_sample.py"])
+    _collect_mode_paths(repo, "staged")
+    _collect_mode_paths(repo, "changed")
+    db_helpers._git_head_exists_or_error(repo)
+
+    assert len(recorded) == 5
+    for cmd, env in recorded:
+        assert expected_stripped.isdisjoint(env.keys())
+        if "diff" in cmd:
+            assert "--no-ext-diff" in cmd
+        if "status" in cmd:
+            assert "--no-ext-diff" not in cmd

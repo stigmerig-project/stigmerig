@@ -24,6 +24,7 @@ if str(SRC_DIR) not in sys.path:
 
 from stigmerig import cli  # noqa: E402
 from stigmerig.db import StigmeRigDB  # noqa: E402
+from stigmerig import ui_actions, ui_lifecycle, ui_server  # noqa: E402
 from stigmerig.ui_actions import (  # noqa: E402
     apply_ui_status_transition,
     apply_ui_task_edit,
@@ -31,7 +32,6 @@ from stigmerig.ui_actions import (  # noqa: E402
     build_telemetry_summary,
     query_public_tasks,
 )
-from stigmerig import ui_lifecycle  # noqa: E402
 from stigmerig.ui_lifecycle import (  # noqa: E402
     _acquire_ui_lock,
     _check_sentinel_guard,
@@ -44,7 +44,14 @@ from stigmerig.ui_lifecycle import (  # noqa: E402
     resolve_hook_rig_dir,
     stop_ui_server,
 )
-from stigmerig.ui_server import ServerHooks, StigmeRigUIHandler, StigmeRigUIServer, create_ui_server, resolve_ui_dir  # noqa: E402
+from stigmerig.ui_server import (  # noqa: E402
+    ServerHooks,
+    StigmeRigUIHandler,
+    StigmeRigUIServer,
+    create_ui_server,
+    is_loopback_hdr_url,
+    resolve_ui_dir,
+)
 
 
 def _init_rig(base: Path, name: str = "repo") -> StigmeRigDB:
@@ -133,12 +140,23 @@ def test_ui_actions_status_transitions_and_done_rejection(tmp_path: Path) -> Non
     code_bad, _ = apply_ui_status_transition(rig.rig_dir, "TASK-201", "unknown_state")
     assert code_bad == 400
 
-    for target in ("blocked", "todo", "archived", "cancelled"):
+    for target in ("blocked", "todo", "archived"):
         code, body = apply_ui_status_transition(rig.rig_dir, "TASK-201", target, reason=f"Move to {target}")
         assert code == 200
         assert body["ok"] is True
         assert body["status"] == target
         assert rig.get_task("TASK-201")["status"] == target
+
+    code_term, body_term = apply_ui_status_transition(rig.rig_dir, "TASK-201", "todo", reason="Leave terminal")
+    assert code_term == 403
+    assert body_term["ok"] is False
+
+    rig.create_task("TASK-202", "Cancel Task")
+    code, body = apply_ui_status_transition(rig.rig_dir, "TASK-202", "cancelled", reason="Move to cancelled")
+    assert code == 200
+    assert body["ok"] is True
+    assert body["status"] == "cancelled"
+    assert rig.get_task("TASK-202")["status"] == "cancelled"
 
     code_miss, _ = apply_ui_status_transition(rig.rig_dir, "TASK-999", "todo")
     assert code_miss == 404
@@ -217,7 +235,7 @@ def test_ui_server_get_endpoints_headers_and_static_csp(tmp_path: Path) -> None:
         st, _, body = _http_req(port, "GET", "/api/telemetry/summary")
         assert st == 200 and json.loads(body)["active_wip"] == 1
 
-        st, hdrs, body = _http_req(port, "GET", "/api/events/stream?once=1")
+        st, hdrs, body = _http_req(port, "GET", f"/api/events/stream?once=1&token={sess['csrf_token']}")
         assert st == 200 and "text/event-stream" in hdrs.get("content-type", "")
         text_sse = body.decode("utf-8")
         assert text_sse.startswith("event: sync\ndata: ") and text_sse.endswith("\n\n")
@@ -467,3 +485,143 @@ def test_ui_server_rejects_non_loopback_bind_hosts(tmp_path: Path) -> None:
     for bad_host in ("0.0.0.0", "", "::", "192.168.1.10"):
         with pytest.raises(ValueError, match="Non-loopback UI bind host forbidden"):
             StigmeRigUIServer((bad_host, 0), StigmeRigUIHandler, rig_dir=rig.rig_dir)
+
+
+def test_v030_s1_01_sse_token_slots_and_cross_site_fetch_guard(tmp_path: Path) -> None:
+    """V030-S1-01: SSE requires token without leaking _SSE_SLOTS; cross-site API fetches return 403."""
+    rig = _init_rig(tmp_path)
+    rig.create_task("TSK-S101", "SSE Guard Task")
+    srv, port, thr = _start_ui(rig.rig_dir)
+    try:
+        st_s, _, sess_raw = _http_req(port, "GET", "/api/session")
+        assert st_s == 200
+        csrf = json.loads(sess_raw)["csrf_token"]
+
+        for _ in range(ui_server._MAX_SSE_CLIENTS + 2):
+            assert _http_req(port, "GET", "/api/events/stream?once=1")[0] == 403
+            assert _http_req(port, "GET", "/api/events/stream?once=1&token=wrong-tok")[0] == 403
+
+        st_ok, hdrs_ok, body_ok = _http_req(port, "GET", f"/api/events/stream?once=1&token={csrf}")
+        assert st_ok == 200 and "text/event-stream" in hdrs_ok.get("content-type", "")
+        assert body_ok.decode("utf-8").startswith("event: sync\ndata: ")
+
+        cs_hdrs = {"Sec-Fetch-Site": "cross-site"}
+        assert _http_req(port, "GET", "/api/tasks", headers=cs_hdrs)[0] == 403
+        assert _http_req(port, "GET", f"/api/events/stream?once=1&token={csrf}", headers=cs_hdrs)[0] == 403
+        assert _http_req(port, "GET", "/", headers=cs_hdrs)[0] == 200
+    finally:
+        _stop_ui(srv, thr)
+
+
+def test_v030_s1_02_terminal_status_lock_and_value_error_422(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """V030-S1-02: Terminal statuses reject exit with 403 and ValueError maps cleanly to 422 JSON."""
+    rig = _init_rig(tmp_path)
+    rig.create_task("TSK-DONE", "Done Task")
+    assert rig.claim_task("TSK-DONE", "dev-a") is True
+    assert rig.complete_task("TSK-DONE", "dev-a", verifier="rev-a")[0] is True
+
+    rig.create_task("TSK-CAN", "Cancel Task")
+    assert apply_ui_status_transition(rig.rig_dir, "TSK-CAN", "cancelled")[0] == 200
+    rig.create_task("TSK-ARC", "Archive Task")
+    assert apply_ui_status_transition(rig.rig_dir, "TSK-ARC", "archived")[0] == 200
+
+    for tid, cur_st in (("TSK-DONE", "done"), ("TSK-CAN", "cancelled"), ("TSK-ARC", "archived")):
+        code, body = apply_ui_status_transition(rig.rig_dir, tid, "todo")
+        assert code == 403 and body["ok"] is False and body["status"] == cur_st
+
+    rig.create_task("TSK-VAL", "ValueError Task")
+    monkeypatch.setattr(ui_actions, "_dispatch_native_transition", lambda *_a, **_k: (_ for _ in ()).throw(ValueError("bad transition state")))
+    code_v, body_v = apply_ui_status_transition(rig.rig_dir, "TSK-VAL", "blocked")
+    assert code_v == 422 and body_v["ok"] is False and "bad transition state" in body_v["error"]
+
+    srv, port, thr = _start_ui(rig.rig_dir)
+    try:
+        csrf = json.loads(_http_req(port, "GET", "/api/session")[2])["csrf_token"]
+        hdrs = {"Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json", "X-CSRF-Token": csrf}
+        st, _, raw = _http_req(port, "POST", "/api/tasks/status", json.dumps({"task_id": "TSK-VAL", "status": "blocked"}).encode("utf-8"), hdrs)
+        parsed = json.loads(raw)
+        assert st == 422 and parsed["ok"] is False and "bad transition state" in parsed["error"]
+    finally:
+        _stop_ui(srv, thr)
+
+
+def test_v030_s1_03_atomic_state_file_no_tmp_remnants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """V030-S1-03: _write_state_file_atomic writes ui.json cleanly and leaves zero .tmp files on success or failure."""
+    rig_dir = tmp_path / "repo" / ".stigmerig"
+    out = _write_state_file_atomic(rig_dir, {"port": 8765, "rig_dir": str(rig_dir)})
+    assert out == rig_dir / "ui.json"
+    assert json.loads(out.read_text(encoding="utf-8"))["port"] == 8765
+    assert [p for p in rig_dir.iterdir() if ".tmp" in p.name] == []
+
+    monkeypatch.setattr(os, "replace", lambda *_a: (_ for _ in ()).throw(OSError("simulated replace failure")))
+    with pytest.raises(OSError, match="simulated replace failure"):
+        _write_state_file_atomic(rig_dir, {"port": 9999})
+    assert json.loads(out.read_text(encoding="utf-8"))["port"] == 8765
+    assert [p for p in rig_dir.iterdir() if ".tmp" in p.name] == []
+
+
+def _serve_raw_once(payload: bytes, hold_event: Optional[threading.Event] = None) -> tuple[int, threading.Thread]:
+    """Bind a disposable loopback socket that sends payload once and optionally holds open."""
+    srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv_sock.bind(("127.0.0.1", 0))
+    srv_sock.listen(1)
+    port = int(srv_sock.getsockname()[1])
+
+    def _run() -> None:
+        try:
+            conn, _ = srv_sock.accept()
+            with conn:
+                conn.settimeout(1.0)
+                try:
+                    conn.recv(1024)
+                except OSError:
+                    pass
+                conn.sendall(payload)
+                if hold_event is not None:
+                    hold_event.wait(timeout=1.5)
+        finally:
+            srv_sock.close()
+
+    thr = threading.Thread(target=_run, daemon=True)
+    thr.start()
+    return port, thr
+
+
+def test_v030_s1_04_probe_health_socket_rejects_oversized_and_slow_drip() -> None:
+    """V030-S1-04: _probe_health_socket returns None on >65536-byte payloads and slow-drip timeouts."""
+    oversized = b'HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{"ok":true,"app":"stigmerig-ui","pad":"' + (b"x" * 70000) + b'"}'
+    port_big, thr_big = _serve_raw_once(oversized)
+    assert _probe_health_socket(port_big, timeout=0.5) is None
+    thr_big.join(timeout=1.5)
+
+    hold = threading.Event()
+    port_slow, thr_slow = _serve_raw_once(b'HTTP/1.0 200 OK\r\n\r\n{"ok":', hold_event=hold)
+    try:
+        assert _probe_health_socket(port_slow, timeout=0.1) is None
+    finally:
+        hold.set()
+        thr_slow.join(timeout=1.5)
+
+
+def test_v030_s1_05_malformed_port_in_host_or_origin_returns_403(tmp_path: Path) -> None:
+    """V030-S1-05: Out-of-range or non-numeric ports in Host/Origin return 403 and False without ValueError."""
+    assert is_loopback_hdr_url("http://127.0.0.1:99999", 8765) is False
+    assert is_loopback_hdr_url("http://127.0.0.1:badport", 8765) is False
+
+    rig = _init_rig(tmp_path)
+    rig.create_task("TSK-S105", "Port Guard Task")
+    srv, port, thr = _start_ui(rig.rig_dir)
+    try:
+        csrf = json.loads(_http_req(port, "GET", "/api/session")[2])["csrf_token"]
+        assert _http_req(port, "GET", "/api/tasks", headers={"Host": "127.0.0.1:99999"})[0] == 403
+        assert _http_req(port, "GET", "/api/tasks", headers={"Origin": "http://127.0.0.1:99999"})[0] == 403
+
+        payload = b""
+        assert _http_req(port, "POST", "/api/tasks/status", payload, {"Origin": "http://127.0.0.1:99999", "Content-Type": "application/json", "X-CSRF-Token": csrf})[0] == 403
+        assert _http_req(port, "POST", "/api/tasks/status", payload, {"Host": "127.0.0.1:99999", "Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json", "X-CSRF-Token": csrf})[0] == 403
+    finally:
+        _stop_ui(srv, thr)

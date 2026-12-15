@@ -306,3 +306,49 @@ def test_resolve_safe_repo_path_rejects_symlink_escape_real_and_mocked(
 
     with pytest.raises(AirgapViolation):
         resolve_safe_repo_path(cfg, "link_out/secret.txt")
+
+
+@pytest.mark.parametrize(
+    "raw_content",
+    [
+        "{invalid json",
+        '["not", "an", "object"]',
+        json.dumps({"mcp": ["not", "a", "dict"]}),
+        json.dumps({"mcp": "invalid-str"}),
+        json.dumps({"mcp": {"blocked_dirs": "Restricted"}}),
+        json.dumps({"mcp": {"blocked_dirs": {"dir": "Restricted"}}}),
+        json.dumps({"mcp": {"blocked_dirs": [123]}}),
+        json.dumps({"mcp": {"sentinel_files": "SENTINEL.md"}}),
+        json.dumps({"mcp": {"sentinel_files": {"file": "SENTINEL.md"}}}),
+        json.dumps({"mcp": {"sentinel_files": [None]}}),
+    ],
+)
+def test_v030_s2_02_load_guard_config_fails_closed_on_malformed_rig_json(
+    tmp_path: Path,
+    raw_content: str,
+) -> None:
+    """V030-S2-02: invalid JSON or wrong mcp/blocked_dirs/sentinel_files types raise AirgapViolation."""
+    root = tmp_path / "repo"
+    rig_dir = root / ".stigmerig"
+    rig_dir.mkdir(parents=True, exist_ok=True)
+    (rig_dir / "rig.json").write_text(raw_content, encoding="utf-8")
+
+    with pytest.raises(AirgapViolation):
+        load_guard_config(root)
+
+
+def test_v030_s2_02_custom_sentinel_files_always_union_defaults(tmp_path: Path) -> None:
+    """V030-S2-02: custom sentinel_files in rig.json always retain DEFAULT_SENTINEL_FILES."""
+    root = tmp_path / "repo"
+    _write_rig_json(root, {"mcp": {"sentinel_files": ["CUSTOM_STOP.md"]}})
+    cfg = load_guard_config(root)
+    assert cfg.sentinel_files == ("DO_NOT_READ_UNLESS_REQUESTED.md", "CUSTOM_STOP.md")
+
+    (root / "secret" / "sub").mkdir(parents=True)
+    (root / "secret" / "DO_NOT_READ_UNLESS_REQUESTED.md").write_text("stop", encoding="utf-8")
+    with pytest.raises(AirgapViolation):
+        resolve_safe_repo_path(cfg, "secret/sub/note.txt")
+
+    _write_rig_json(root, {"mcp": {"sentinel_files": []}})
+    cfg_empty = load_guard_config(root)
+    assert cfg_empty.sentinel_files == DEFAULT_SENTINEL_FILES

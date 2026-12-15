@@ -346,6 +346,12 @@ def advance_plan_phase(
     if dry_run:
         return {"ok": True, "dry_run": True, "epic_id": epic_id, "phase": target_phase, "available_capacity": cap, "tasks_to_seed": extracted}
 
+    if hasattr(rig, "seed_epic_wave"):
+        res = rig.seed_epic_wave(epic_id=epic_id, specs=extracted, author=author, max_wave_tasks=5)
+        if not res.get("ok"):
+            return res
+        return {"ok": True, "epic_id": epic_id, "phase": target_phase, "seeded_count": res["seeded_count"], "tasks": res["tasks"]}
+
     new_ids = _next_sequential_task_ids(rig, len(extracted))
     seeded = [
         rig.create_task(

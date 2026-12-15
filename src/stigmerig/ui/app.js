@@ -555,13 +555,15 @@
     } catch (_) {}
   }
 
-  function connectSSE() {
+  async function connectSSE() {
     if (typeof EventSource === 'undefined') {
       if (!state.fallbackTimer) state.fallbackTimer = setInterval(fetchTasks, 5000);
       return;
     }
+    if (!state.session.csrf_token) await initSession();
     if (state.sseSource) state.sseSource.close();
-    state.sseSource = new EventSource('/api/events/stream');
+    const token = encodeURIComponent(state.session.csrf_token || '');
+    state.sseSource = new EventSource(`/api/events/stream?token=${token}`);
     const dot = document.getElementById('sse-dot');
     const onEvent = ev => {
       state.sseBackoffMs = 1000;
@@ -582,7 +584,10 @@
       if (!state.fallbackTimer) state.fallbackTimer = setInterval(fetchTasks, 5000);
       const wait = state.sseBackoffMs;
       state.sseBackoffMs = Math.min(15000, state.sseBackoffMs * 2);
-      setTimeout(connectSSE, wait);
+      setTimeout(async () => {
+        await initSession();
+        connectSSE();
+      }, wait);
     };
   }
 

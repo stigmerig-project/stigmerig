@@ -15,6 +15,11 @@ _GIT_ENV_STRIP = frozenset({
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_COMMON_DIR",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
 })
 _GIT_EXCLUDES = (
     ":(exclude).stigmerig",
@@ -32,7 +37,7 @@ def _run_git_lines(ws_root: Path, *git_args: str) -> Optional[List[str]]:
     clean_env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
     try:
         proc = subprocess.run(
-            ["git", *git_args],
+            ["git", "-c", "core.fsmonitor=false", *git_args],
             cwd=str(ws_root),
             env=clean_env,
             capture_output=True,
@@ -70,24 +75,23 @@ def _normalize_git_paths(lines: Sequence[str]) -> List[str]:
     return out
 
 
-def _collect_mode_paths(ws_root: Path, mode: str) -> List[str]:
-    """Collect relative POSIX file paths for changed or staged gate modes."""
+def _collect_mode_paths(ws_root: Path, mode: str) -> Optional[List[str]]:
+    """Collect relative POSIX file paths for changed/staged modes, or None on git failure."""
     if not (ws_root / ".git").exists():
         return []
     if mode == "staged":
-        return _normalize_git_paths(
-            _run_git_lines(ws_root, "diff", "--cached", "--name-only", "--diff-filter=ACMR", "--", ".", *_GIT_EXCLUDES) or ()
-        )
+        lines = _run_git_lines(ws_root, "diff", "--no-ext-diff", "--cached", "--name-only", "--diff-filter=ACMR", "--", ".", *_GIT_EXCLUDES)
+        return None if lines is None else _normalize_git_paths(lines)
     clean_env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
     try:
         proc = subprocess.run(
-            ["git", "status", "--porcelain=v1", "-z", "-uall", "--", ".", *_GIT_EXCLUDES],
+            ["git", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "-uall", "--", ".", *_GIT_EXCLUDES],
             cwd=str(ws_root), env=clean_env, capture_output=True, text=True, timeout=5, check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        return []
+        return None
     if proc.returncode != 0:
-        return []
+        return None
     raw_paths: List[str] = []
     entries = proc.stdout.split("\x00")
     i = 0
@@ -313,15 +317,23 @@ def _check_health_diff_gate(
 
 def _resolve_locked_paths(ws_root: Path, rel_paths: Sequence[str], cfg: Mapping[str, Any]) -> List[str]:
     """Identify touched test files covered by test_lock_mode and excludes."""
-    from stigmerig.db_helpers import _is_test_path, _match_segment_glob
+    from stigmerig.db_helpers import _canonicalize_rel_posix_path, _git_head_exists_or_error, _is_test_path, _match_segment_glob
 
     excludes = cfg.get("test_lock_exclude_globs") or ()
-    cands = sorted({p for p in rel_paths if _is_test_path(p) and not any(_match_segment_glob(p, pat) for pat in excludes)})
+    canon_cands: List[str] = []
+    for p in rel_paths:
+        try:
+            cp = _canonicalize_rel_posix_path(p)
+        except ValueError:
+            cp = p.strip().replace("\\", "/").lstrip("/")
+        if _is_test_path(cp) and not any(_match_segment_glob(cp, pat) for pat in excludes):
+            canon_cands.append(cp)
+    cands = sorted(set(canon_cands))
     if not cands or cfg.get("test_lock_mode", "all") != "existing_only" or not (ws_root / ".git").exists():
         return cands
     ls_lines = _run_git_lines(ws_root, "ls-tree", "-r", "--name-only", "HEAD")
     if ls_lines is None:
-        return cands if _run_git_lines(ws_root, "rev-parse", "--verify", "--quiet", "HEAD") is not None else []
+        return cands if _git_head_exists_or_error(ws_root) else []
     existing = {ln.strip().replace("\\", "/").lstrip("/") for ln in ls_lines if ln.strip()}
     return [p for p in cands if p in existing]
 
@@ -344,9 +356,9 @@ def _scan_locked_diff(
     from stigmerig.wave import _detect_tautological_test_additions, _detect_test_assertion_deletions
 
     diff_args = (
-        ("--literal-pathspecs", "diff", "--cached", "-U0", "--", *locked)
+        ("--literal-pathspecs", "diff", "--cached", "-U0", "--no-ext-diff", "--", *locked)
         if mode == "staged"
-        else ("--literal-pathspecs", "diff", "-U0", "HEAD", "--", *locked)
+        else ("--literal-pathspecs", "diff", "-U0", "--no-ext-diff", "HEAD", "--", *locked)
     )
     diff_text = _run_git_text(ws_root, *diff_args)
     locked_set = set(locked)
@@ -426,6 +438,13 @@ def _run_gate_clean_fast(resolved_rig: Path, mode: str, task_id: Optional[str]) 
     return {"ok": True, "mode": mode, "scanned_files": 0, "gates": gates, "high_friction_matches": friction_matches, "violations": [], "next_action": _next_gate_action(True, friction_matches)}
 
 
+def _run_gate_git_failure(mode: str) -> Dict[str, Any]:
+    """Fail-closed truth table when git file enumeration errors or times out."""
+    gates = {"secrets": True, "traps": True, "health_diff": True, "test_lock": True, "high_friction": True, "git_enum": False}
+    viol = [{"gate": "git_enum", "path": ".", "line": 1, "message": "Git file enumeration failed or timed out"}]
+    return {"ok": False, "mode": mode, "scanned_files": 0, "gates": gates, "high_friction_matches": [], "violations": viol, "next_action": _next_gate_action(False, ())}
+
+
 def run_gate(
     rig_dir: Path | str,
     *,
@@ -437,10 +456,14 @@ def run_gate(
     ws_root = resolved_rig.parent.resolve()
     if mode != "full":
         rel_paths = _collect_mode_paths(ws_root, mode)
+        if rel_paths is None:
+            return _run_gate_git_failure(mode)
         if not rel_paths:
             return _run_gate_clean_fast(resolved_rig, mode, task_id)
     else:
         rel_paths = _collect_mode_paths(ws_root, "changed")
+        if rel_paths is None:
+            return _run_gate_git_failure(mode)
 
     from stigmerig.traps_config import load_rig_config
 

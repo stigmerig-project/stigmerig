@@ -366,6 +366,12 @@ def _normalize_string_items(key: str, value: Any, allow_empty: bool = False) -> 
     return items
 
 
+def _assert_no_flag_prefix(key: str, value: str) -> None:
+    """Reject leading-dash values on path and list fields to prevent option injection."""
+    if value.strip().startswith("-"):
+        raise ValueError(f"Argument '{key}' cannot start with '-'")
+
+
 def _append_field_args(argv: list[str], spec: ToolSpec, key: str, value: Any) -> None:
     """Append CLI flags for a single validated schema field."""
     if value is None:
@@ -380,15 +386,25 @@ def _append_field_args(argv: list[str], spec: ToolSpec, key: str, value: Any) ->
             argv.append(flag)
         return
     if key in spec.multi_value_flags:
-        argv.extend([flag, *_normalize_string_items(key, value, allow_empty=False)])
+        items = _normalize_string_items(key, value, allow_empty=False)
+        for item in items:
+            _assert_no_flag_prefix(key, item)
+        argv.extend([flag, *items])
         return
     if key in spec.repeatable_flags:
         for item in _normalize_string_items(key, value, allow_empty=True):
+            _assert_no_flag_prefix(key, item)
             argv.extend([flag, item])
         return
     if isinstance(value, bool):
         raise ValueError(f"Argument '{key}' cannot be boolean")
-    argv.extend([flag, str(value)])
+    sval = str(value)
+    if key in spec.path_fields:
+        _assert_no_flag_prefix(key, sval)
+    if not isinstance(value, int) and sval.startswith("-"):
+        argv.append(f"{flag}={sval}")
+    else:
+        argv.extend([flag, sval])
 
 
 def build_argv(
@@ -419,6 +435,8 @@ def build_argv(
     for key in spec.flag_map:
         if key in arguments:
             _append_field_args(argv, spec, key, arguments[key])
+    if tool_name == "stigmerig_secrets_scan":
+        argv.extend(["--root", str(resolved_rig.parent)])
     if spec.json_flag:
         argv.append("--json")
     if spec.pass_session_id and session_id:

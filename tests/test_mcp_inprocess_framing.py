@@ -22,6 +22,9 @@ from stigmerig.db import StigmeRigDB  # noqa: E402
 from stigmerig.mcp_guard import GuardConfig, load_guard_config  # noqa: E402
 from stigmerig.mcp_server import (  # noqa: E402
     _INPROCESS_TOOLS,
+    MAX_INPUT_BYTES,
+    MAX_OUTPUT_BYTES,
+    _run_subprocess_tool,
     handle_jsonrpc_message,
     run_stdio_server,
 )
@@ -323,3 +326,69 @@ def test_explicit_runner_callback_is_honored(tmp_path: Path) -> None:
     assert recorded[0][0][5:7] == ["task", "list"]
     assert recorded[1][0][5:7] == ["traps", "scan"]
     assert all(kw["cwd"] == str(repo.resolve()) and kw["shell"] is False for _, kw in recorded)
+
+
+def test_v030_s2_03_stdio_rejects_oversized_line_drains_and_continues(tmp_path: Path) -> None:
+    """V030-S2-03: run_stdio_server rejects >MAX_INPUT_BYTES lines with -32600, drains remainder, and keeps serving."""
+    repo = tmp_path / "repo"
+    _init_temp_rig(repo)
+    config = load_guard_config(repo)
+
+    assert MAX_INPUT_BYTES == 1048576
+    oversized_nl = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping", "pad": "x" * (MAX_INPUT_BYTES + 2048)})
+    valid_ping = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"})
+    oversized_eof = "y" * (MAX_INPUT_BYTES + 512)
+
+    in_stream = io.StringIO(f"{oversized_nl}\n{valid_ping}\n{oversized_eof}")
+    out_stream = io.StringIO()
+    err_stream = io.StringIO()
+
+    rc = run_stdio_server(config, stdin=in_stream, stdout=out_stream, stderr=err_stream)
+    assert rc == 0
+    assert err_stream.getvalue() == ""
+
+    responses = [json.loads(line) for line in out_stream.getvalue().splitlines() if line.strip()]
+    assert len(responses) == 3
+    assert responses[0]["error"]["code"] == -32600
+    assert responses[1] == {"jsonrpc": "2.0", "id": 2, "result": {}}
+    assert responses[2]["error"]["code"] == -32600
+
+
+def test_v030_s2_03_deeply_nested_json_returns_clean_invalid_request(tmp_path: Path) -> None:
+    """V030-S2-03: deeply nested JSON triggering RecursionError returns JSON-RPC -32600 cleanly."""
+    repo = tmp_path / "repo"
+    _init_temp_rig(repo)
+    config = load_guard_config(repo)
+
+    deep_payload = ("[" * 50000) + ("]" * 50000)
+    resp = handle_jsonrpc_message(deep_payload, config, session_id="mcp-deep-test")
+    assert resp is not None
+    assert resp["jsonrpc"] == "2.0"
+    assert resp["id"] is None
+    assert resp["error"]["code"] == -32600
+    assert "nesting depth" in resp["error"]["message"].lower()
+
+
+def test_v030_s2_04_subprocess_tool_caps_output_at_max_output_bytes(tmp_path: Path) -> None:
+    """V030-S2-04: _run_subprocess_tool with runner=None caps large stdout/stderr cleanly at MAX_OUTPUT_BYTES."""
+    script = (
+        "import sys; "
+        "sys.stdout.write('A' * 90000); sys.stdout.flush(); "
+        "sys.stderr.write('B' * 90000); sys.stderr.flush()"
+    )
+    resp = _run_subprocess_tool(
+        req_id=42,
+        argv=[sys.executable, "-c", script],
+        cwd=tmp_path,
+        timeout=10,
+        runner=None,
+    )
+    assert resp["jsonrpc"] == "2.0"
+    assert resp["id"] == 42
+    result = resp["result"]
+    assert result["isError"] is False
+    text = result["content"][0]["text"]
+    marker = "\n... [OUTPUT TRUNCATED AT 64KB]"
+    assert text.endswith(marker)
+    clipped = text[: -len(marker)]
+    assert len(clipped.encode("utf-8")) == MAX_OUTPUT_BYTES

@@ -142,3 +142,134 @@ def test_coupled_queue_and_audit_rollback_on_audit_abort(tmp_path: Path) -> None
     with pytest.raises(PermissionError, match="actively leased"):
         db.fail_task("TSK-ABT-2", "intruder", "nope")
     assert db.verify_audit_chain()[0] is True
+
+
+def _inject_child_during_close(
+    rig: StigmeRigDB, parent_id: str, child_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Inject a concurrent child insert between pre-read and BEGIN IMMEDIATE close."""
+    injected = False
+    orig_resolve = rig.resolve_task_model
+
+    def _racy_resolve(arch_or_seat: str | None) -> str | None:
+        nonlocal injected
+        if not injected:
+            injected = True
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(StigmeRigDB(rig.rig_dir).create_task, child_id, f"Child {child_id}", parent_id=parent_id).result()
+        return orig_resolve(arch_or_seat)
+
+    monkeypatch.setattr(rig, "resolve_task_model", _racy_resolve)
+
+
+def test_v030_s3_07_parent_close_and_approve_fail_closed_on_concurrent_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """V030-S3-07: Concurrent child creation blocks complete_task and approve_review atomically."""
+    db = StigmeRigDB(rig_dir=tmp_path / "parent_race")
+    db.init_rig(scaffold_icm=False)
+    db.create_task("TSK-PAR-1", "Parent Complete")
+    assert db.claim_task("TSK-PAR-1", "dev-1") is True
+    _inject_child_during_close(db, "TSK-PAR-1", "TSK-CHD-1", monkeypatch)
+    ok_comp, msg_comp = db.complete_task("TSK-PAR-1", "dev-1", verifier="rev-1")
+    assert ok_comp is False and "open child tasks remain" in msg_comp
+    assert db.get_task("TSK-PAR-1")["status"] == "working"
+    assert db.get_task("TSK-CHD-1")["status"] == "todo"
+
+    db2 = StigmeRigDB(db.rig_dir)
+    db2.create_task("TSK-PAR-2", "Parent Approve")
+    assert db2.claim_task("TSK-PAR-2", "dev-2") is True
+    assert db2.submit_for_review("TSK-PAR-2", "dev-2", summary="Ready")[0] is True
+    _inject_child_during_close(db2, "TSK-PAR-2", "TSK-CHD-2", monkeypatch)
+    ok_app, msg_app = db2.approve_review("TSK-PAR-2", verifier="rev-2")
+    assert ok_app is False and "open child tasks remain" in msg_app
+    assert db2.get_task("TSK-PAR-2")["status"] == "review"
+
+    assert db2.claim_task("TSK-CHD-2", "dev-3") is True
+    assert db2.complete_task("TSK-CHD-2", "dev-3", verifier="rev-3")[0] is True
+    assert db2.approve_review("TSK-PAR-2", verifier="rev-2")[0] is True
+    assert db2.get_task("TSK-PAR-2")["status"] == "done"
+    assert db2.verify_audit_chain()[0] is True
+
+
+def test_v030_s3_08_concurrent_epic_health_waivers_single_winner(tmp_path: Path) -> None:
+    """V030-S3-08: Concurrent submit_for_review and approve_review allow at most 1 waiver per epic."""
+    db = StigmeRigDB(rig_dir=tmp_path / "waiver_race")
+    db.init_rig(scaffold_icm=False)
+    db.create_task("EPC-WV", "Waiver Epic", archetype="stigmerig_coordinator", tags="epic")
+    for idx in (1, 2):
+        db.create_task(f"TSK-WV-{idx}", f"Sibling {idx}", parent_id="EPC-WV")
+        assert db.claim_task(f"TSK-WV-{idx}", f"dev-{idx}") is True
+
+    waiver = {
+        "target": "src/mod.py:helper:loc",
+        "reason": "Transitional refactor split scheduled within 14 days",
+        "payback_title": "Split helper module @remove-when 14d",
+    }
+    sub_barrier = threading.Barrier(2, timeout=5.0)
+
+    def _submit(idx: int) -> tuple[str, str]:
+        wdb = StigmeRigDB(db.rig_dir)
+        sub_barrier.wait()
+        try:
+            ok, _ = wdb.submit_for_review(f"TSK-WV-{idx}", f"dev-{idx}", summary="Waiver req", health_waiver=waiver)
+            return ("ok" if ok else "fail", f"TSK-WV-{idx}")
+        except PermissionError:
+            return ("perm_err", f"TSK-WV-{idx}")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        sub_results = [f.result() for f in (pool.submit(_submit, 1), pool.submit(_submit, 2))]
+    winners = [tid for status, tid in sub_results if status == "ok"]
+    assert len(winners) == 1 and sorted(st for st, _ in sub_results) == ["ok", "perm_err"]
+
+    app_barrier = threading.Barrier(2, timeout=5.0)
+    win_tid = winners[0]
+
+    def _approve(rev_idx: int) -> bool:
+        rdb = StigmeRigDB(db.rig_dir)
+        app_barrier.wait()
+        ok, _ = rdb.approve_review(win_tid, verifier=f"rev-{rev_idx}", approve_health_waiver=True)
+        return ok
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        app_results = [f.result() for f in (pool.submit(_approve, 1), pool.submit(_approve, 2))]
+    assert any(app_results) and db.get_task(win_tid)["status"] == "done"
+
+    with db.get_queue_conn() as conn:
+        events = [json.loads(r["payload"]) for r in conn.execute("SELECT payload FROM task_events WHERE event_type IN ('review_submitted', 'completed')")]
+    assert sum(1 for p in events if p.get("health_waiver_request")) == 1
+    assert sum(1 for p in events if p.get("health_waiver_approved")) == 1
+    assert sum(1 for t in db.list_tasks() if "@remove-when" in t["title"]) == 1
+    assert db.verify_audit_chain()[0] is True
+
+
+def test_v030_s3_12_concurrent_record_and_archive_friction_lossless(tmp_path: Path) -> None:
+    """V030-S3-12: Concurrent archive_friction and record_friction lose zero entries and leave no .archiving files."""
+    db = StigmeRigDB(rig_dir=tmp_path / "friction_race")
+    db.init_rig(scaffold_icm=False)
+    barrier = threading.Barrier(7, timeout=5.0)
+
+    def _writer(worker_id: int) -> None:
+        wdb = StigmeRigDB(db.rig_dir)
+        barrier.wait()
+        for step in range(15):
+            assert wdb.record_friction(f"TSK-FR-{worker_id}", f"agent-{worker_id}", "review", [f"fr-w{worker_id}-n{step:02d}"]) == 1
+
+    def _archiver() -> int:
+        adb = StigmeRigDB(db.rig_dir)
+        barrier.wait()
+        return sum(int(adb.archive_friction()["archived_count"]) for _ in range(5))
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=7) as pool:
+        w_futs = [pool.submit(_writer, w) for w in range(4)]
+        a_futs = [pool.submit(_archiver) for _ in range(3)]
+        [f.result() for f in w_futs]
+        archived_total = sum(f.result() for f in a_futs)
+
+    archived_total += int(db.archive_friction()["archived_count"])
+    assert archived_total == 60
+    assert db.read_friction() == [] and not db.friction_path.exists()
+    assert [p for p in db.rig_dir.iterdir() if p.name.endswith(".archiving")] == []
+    notes = [json.loads(ln)["note"] for ln in db.friction_archive_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    expected = {f"fr-w{w}-n{i:02d}" for w in range(4) for i in range(15)}
+    assert len(notes) == 60 and set(notes) == expected

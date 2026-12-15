@@ -13,6 +13,8 @@ import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 CACHE_SCHEMA_VERSION: int = 1
+_MAX_WALK_DEPTH: int = 64
+MAX_VIOLATIONS_PER_FILE: int = 500
 _LINK_REPARSE_TAGS: frozenset[int] = frozenset({
     getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
     getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
@@ -272,29 +274,32 @@ def _walk_dir_scandir(
     ctx: Dict[str, Any],
     out: List[Tuple[Path, str, int, int, bool]],
 ) -> None:
-    """Recursively collect scannable files using os.scandir with link/sentinel pruning."""
-    try:
-        with os.scandir(dir_path) as it:
-            entries = sorted(it, key=lambda e: e.name)
-    except OSError:
-        return
+    """Iteratively collect scannable files using os.scandir with link/sentinel pruning and depth cap."""
     sentinels: frozenset[str] = ctx["sentinels"]
-    if sentinels and any(e.name in sentinels for e in entries):
-        return
-    subdirs: List[str] = []
-    for entry in entries:
-        if _should_skip_entry(entry):
+    stack: List[Tuple[str, int]] = [(dir_path, 0)]
+    while stack:
+        cur_dir, depth = stack.pop()
+        if depth > _MAX_WALK_DEPTH:
             continue
-        is_dir = _entry_is_dir(entry)
-        if is_dir:
-            if _dir_allowed(entry, ctx):
-                subdirs.append(entry.path)
-        else:
-            item = _collect_file_entry(entry, ctx)
-            if item is not None:
-                out.append(item)
-    for sub in subdirs:
-        _walk_dir_scandir(sub, ctx, out)
+        try:
+            with os.scandir(cur_dir) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            continue
+        if sentinels and any(e.name in sentinels for e in entries):
+            continue
+        subdirs: List[Tuple[str, int]] = []
+        for entry in entries:
+            if _should_skip_entry(entry):
+                continue
+            if _entry_is_dir(entry):
+                if depth < _MAX_WALK_DEPTH and _dir_allowed(entry, ctx):
+                    subdirs.append((entry.path, depth + 1))
+            else:
+                item = _collect_file_entry(entry, ctx)
+                if item is not None:
+                    out.append(item)
+        stack.extend(reversed(subdirs))
 
 
 def _should_skip_entry(entry: os.DirEntry[str]) -> bool:
@@ -481,11 +486,18 @@ def _scan_multiline(
     scan_content: str,
     orig_content: str,
     file_path: str,
+    max_hits: int = MAX_VIOLATIONS_PER_FILE,
 ) -> List[Dict[str, Any]]:
     hits: List[Dict[str, Any]] = []
+    line_no = 1
+    last_pos = 0
     for match in pt["compiled"].finditer(scan_content):
-        line_no = scan_content.count("\n", 0, match.start()) + 1
-        snippet = re.sub(r"\s+", " ", orig_content[match.start():match.end()]).strip()[:100]
+        if len(hits) >= max_hits:
+            break
+        start = match.start()
+        line_no += scan_content.count("\n", last_pos, start)
+        last_pos = start
+        snippet = re.sub(r"\s+", " ", orig_content[start:match.end()]).strip()[:100]
         hits.append(_make_violation(pt, file_path, line_no, snippet))
     return hits
 
@@ -495,10 +507,13 @@ def _scan_lines(
     scan_lines: Sequence[str],
     orig_lines: Sequence[str],
     file_path: str,
+    max_hits: int = MAX_VIOLATIONS_PER_FILE,
 ) -> List[Dict[str, Any]]:
     hits: List[Dict[str, Any]] = []
     compiled = pt["compiled"]
     for line_no, line in enumerate(scan_lines, 1):
+        if len(hits) >= max_hits:
+            break
         if compiled.search(line):
             orig = orig_lines[line_no - 1] if 0 <= line_no - 1 < len(orig_lines) else line
             hits.append(_make_violation(pt, file_path, line_no, orig.strip()[:100]))
@@ -551,17 +566,20 @@ def audit_file_prepared(
     state: Dict[str, Any] = {"lines": None, "masked": None, "masked_lines": None}
     violations: List[Dict[str, Any]] = []
     for pt in prepared_traps:
+        remaining = MAX_VIOLATIONS_PER_FILE - len(violations)
+        if remaining <= 0:
+            break
         if not _trap_applies(pt, glob_ctx, hooks["compile_glob"]):
             continue
         scan_content = _select_scan_content(pt, content, is_rs, state, hooks["mask_rust"])
         if pt["match_mode"] == "multiline":
-            violations.extend(_scan_multiline(pt, scan_content, content, str(f_path)))
+            violations.extend(_scan_multiline(pt, scan_content, content, str(f_path), max_hits=remaining))
             continue
         pre = pt["compiled_ml"]
         if pre is not None and pre.search(scan_content) is None:
             continue
         orig_lines, scan_lines = _select_scan_lines(pt, content, scan_content, is_rs, state)
-        violations.extend(_scan_lines(pt, scan_lines, orig_lines, str(f_path)))
+        violations.extend(_scan_lines(pt, scan_lines, orig_lines, str(f_path), max_hits=remaining))
     return violations
 
 
@@ -597,11 +615,21 @@ def _select_scan_lines(
 
 
 def _cache_entry_valid(cached: Any, mtime_ns: int, size: int) -> bool:
-    return (
-        isinstance(cached, dict)
-        and cached.get("mtime_ns") == mtime_ns
-        and cached.get("size") == size
-        and isinstance(cached.get("violations"), list)
+    if not isinstance(cached, dict):
+        return False
+    c_mtime = cached.get("mtime_ns")
+    c_size = cached.get("size")
+    viols = cached.get("violations")
+    if type(c_mtime) is not int or type(c_size) is not int:
+        return False
+    if c_mtime != mtime_ns or c_size != size or not isinstance(viols, list):
+        return False
+    return all(
+        isinstance(v, dict)
+        and isinstance(v.get("trap_id"), str)
+        and isinstance(v.get("file"), str)
+        and type(v.get("line")) is int
+        for v in viols
     )
 
 

@@ -79,7 +79,10 @@ def is_loopback_hdr_url(hdr_val: str, expected_port: int) -> bool:
     host = (parsed.hostname or "").lower()
     if (parsed.scheme or "").lower() != "http" or host not in _LOOPBACK_HOSTS:
         return False
-    eff_port = parsed.port if parsed.port is not None else 80
+    try:
+        eff_port = parsed.port if parsed.port is not None else 80
+    except ValueError:
+        return False
     return eff_port == expected_port
 
 
@@ -201,13 +204,20 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
             port = srv.server_address[1]
         return int(port or DEFAULT_UI_PORT)
 
+    def _is_cross_site_fetch(self) -> bool:
+        """Return True if browser explicitly labeled request Sec-Fetch-Site: cross-site."""
+        return (self.headers.get("Sec-Fetch-Site") or "").strip().lower() == "cross-site"
+
     def _check_loopback_origin(self, require_origin: bool = False) -> bool:
         expected_port = self._expected_port()
         host_hdr = self.headers.get("Host")
         if host_hdr:
-            parsed_host = urllib.parse.urlparse(f"http://{host_hdr}")
-            host_name = (parsed_host.hostname or "").lower()
-            host_port = parsed_host.port if parsed_host.port is not None else 80
+            try:
+                parsed_host = urllib.parse.urlparse(f"http://{host_hdr}")
+                host_name = (parsed_host.hostname or "").lower()
+                host_port = parsed_host.port if parsed_host.port is not None else 80
+            except ValueError:
+                return False
             if host_name not in _LOOPBACK_HOSTS or host_port != expected_port:
                 return False
         seen_origin = False
@@ -365,7 +375,17 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
             code, payload = build_review_card(conn, rig_dir, task_id)
         self._send_json(code, payload)
 
+    def _check_sse_token(self, parsed: urllib.parse.ParseResult) -> bool:
+        expected = getattr(getattr(self, "server", None), "csrf_token", None)
+        if not expected:
+            return True
+        provided = urllib.parse.parse_qs(parsed.query).get("token", [""])[0]
+        return bool(provided) and hmac.compare_digest(str(provided), str(expected))
+
     def _handle_events_stream(self, parsed: urllib.parse.ParseResult) -> None:
+        if not self._check_sse_token(parsed):
+            self._send_json(403, {"error": "Invalid or missing SSE token"})
+            return
         if not _SSE_SLOTS.acquire(blocking=False):
             self._send_json(503, {"error": "SSE connection limit reached"})
             return
@@ -434,10 +454,13 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
         return True
 
     def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path.startswith("/api/") and self._is_cross_site_fetch():
+            self._send_json(403, {"error": "Cross-site API request forbidden"})
+            return
         if not self._check_loopback_origin():
             self._send_json(403, {"error": "Cross-origin request forbidden"})
             return
-        parsed = urllib.parse.urlparse(self.path)
         if self._dispatch_api_get(parsed):
             return
         super().do_GET()
@@ -504,7 +527,7 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
         threading.Thread(target=srv.shutdown, daemon=True).start()
 
     def do_POST(self) -> None:
-        if not self._check_loopback_origin(require_origin=True):
+        if self._is_cross_site_fetch() or not self._check_loopback_origin(require_origin=True):
             self._send_json(403, {"error": "Cross-origin or non-JSON POST request forbidden"})
             return
         parsed = urllib.parse.urlparse(self.path)

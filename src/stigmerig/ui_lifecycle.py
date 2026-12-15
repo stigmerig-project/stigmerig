@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import socket
 import sys
+import tempfile
 import time
 from typing import Any, Optional, Sequence
 
@@ -88,22 +89,37 @@ def resolve_hook_rig_dir(explicit_rig: Optional[str], stdin_data: dict[str, Any]
     return (Path.cwd() / ".stigmerig").resolve()
 
 
+def _recv_bounded_http(sock: socket.socket, deadline: float, max_bytes: int = 65536) -> Optional[bytes]:
+    """Read HTTP socket payload up to max_bytes within monotonic deadline."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return None
+        sock.settimeout(remaining)
+        buf = sock.recv(4096)
+        if not buf:
+            return b"".join(chunks)
+        total += len(buf)
+        if total > max_bytes:
+            return None
+        chunks.append(buf)
+
+
 def _probe_health_socket(port: int, timeout: float = 0.35) -> Optional[dict[str, Any]]:
-    """Probe 127.0.0.1:<port>/api/health using raw socket without urllib overhead."""
+    """Probe 127.0.0.1:<port>/api/health using raw socket with size and deadline caps."""
+    deadline = time.monotonic() + max(0.05, float(timeout))
     try:
         with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout) as sock:
             sock.settimeout(timeout)
             req = f"GET /api/health HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
             sock.sendall(req.encode("ascii"))
-            chunks: list[bytes] = []
-            while True:
-                buf = sock.recv(4096)
-                if not buf:
-                    break
-                chunks.append(buf)
+            raw = _recv_bounded_http(sock, deadline, max_bytes=65536)
     except OSError:
         return None
-    raw = b"".join(chunks)
+    if raw is None:
+        return None
     sep = raw.find(b"\r\n\r\n")
     if sep == -1:
         return None
@@ -148,11 +164,14 @@ def _read_state_file(rig_dir: Path) -> Optional[dict[str, Any]]:
 def _write_state_file_atomic(rig_dir: Path, payload: dict[str, Any]) -> Path:
     rig_dir.mkdir(parents=True, exist_ok=True)
     state_path = rig_dir / "ui.json"
-    tmp_path = rig_dir / f".ui.{os.getpid()}.tmp"
-    tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    if os.name != "nt":
-        os.chmod(tmp_path, 0o600)
-    os.replace(tmp_path, state_path)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".ui.{os.getpid()}.", suffix=".tmp", dir=str(rig_dir))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, indent=2) + "\n")
+        os.replace(tmp_name, state_path)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
     return state_path
 
 

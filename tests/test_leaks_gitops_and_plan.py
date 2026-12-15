@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 
 import pytest
 
@@ -270,3 +272,40 @@ def test_plan_wip_cap_config_cli_and_refocus(tmp_path: Path) -> None:
     fail_payload = json.loads(proc_fail.stdout)
     assert fail_payload["ok"] is False
     assert fail_payload["active_count"] == 3
+
+
+def test_v030_s3_11_concurrent_advance_plan_phase_no_duplicate_wave(tmp_path: Path) -> None:
+    """V030-S3-11: Concurrent advance_plan_phase on the same epic seeds once with zero ID collisions."""
+    ws = tmp_path / "race_ws"
+    ws.mkdir()
+    rig = sr_db.StigmeRigDB(rig_dir=ws / ".stigmerig")
+    rig.init_rig(scaffold_icm=False)
+    rig.create_task("EP-RACE", "Race Epic", archetype="stigmerig_coordinator", tags="epic")
+
+    plan_md = ws / "PLAN.md"
+    plan_md.write_text(
+        "# Race Plan\n\n### Phase 1: Wave One\n"
+        "- [ ] Step Alpha\n- [ ] Step Beta\n- [ ] Step Gamma\n",
+        encoding="utf-8",
+    )
+
+    barrier = threading.Barrier(2, timeout=5.0)
+
+    def _advance() -> dict[str, object]:
+        w_rig = sr_db.StigmeRigDB(rig_dir=rig.rig_dir)
+        barrier.wait()
+        return plan.advance_plan_phase(w_rig, "EP-RACE", plan_md)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        results = [f.result() for f in (pool.submit(_advance), pool.submit(_advance))]
+
+    winners = [r for r in results if r.get("ok") is True]
+    losers = [r for r in results if r.get("ok") is False]
+    assert len(winners) == 1 and len(losers) == 1
+    assert winners[0]["seeded_count"] == 3
+    assert losers[0]["error"] == "ACTIVE_TASKS_REMAIN"
+
+    children = rig.list_tasks(parent_id="EP-RACE")
+    assert len(children) == 3
+    assert len({c["id"] for c in children}) == 3
+    assert rig.verify_audit_chain()[0] is True

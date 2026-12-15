@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from typing import Any, Callable, Mapping, Optional, Sequence
 import uuid
 
@@ -22,6 +23,7 @@ from stigmerig.mcp_tools import TOOL_SPECS, ToolSpec, build_argv, list_tool_defi
 
 SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("2024-11-05", "2025-03-26", "2025-06-18")
 MAX_OUTPUT_BYTES: int = 65536
+MAX_INPUT_BYTES: int = 1048576
 
 
 def negotiate_protocol_version(client_version: Optional[str]) -> str:
@@ -40,9 +42,10 @@ def _jsonrpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
 
 
 def _truncate_output(text: str, limit_bytes: int = MAX_OUTPUT_BYTES) -> str:
-    """Bound UTF-8 output size to limit_bytes without breaking characters."""
-    encoded = text.encode("utf-8", errors="replace")
-    if len(encoded) <= limit_bytes:
+    """Bound UTF-8 output size to limit_bytes without encoding huge payloads."""
+    snippet = text if len(text) <= limit_bytes else text[: limit_bytes + 1]
+    encoded = snippet.encode("utf-8", errors="replace")
+    if len(encoded) <= limit_bytes and len(text) <= limit_bytes:
         return text
     clipped = encoded[:limit_bytes].decode("utf-8", errors="ignore")
     return clipped + "\n... [OUTPUT TRUNCATED AT 64KB]"
@@ -254,6 +257,50 @@ def _dispatch_inprocess(tool_name: str, arguments: Mapping[str, Any], resolved_r
         return _format_inproc_result(1, f"[ERROR] {exc}")
 
 
+def _run_bounded_popen(
+    argv: list[str],
+    cwd: Path,
+    timeout: int,
+    env: dict[str, str],
+) -> subprocess.CompletedProcess[str]:
+    """Execute subprocess via Popen and cap buffered output bytes incrementally."""
+    proc = subprocess.Popen(
+        argv,
+        cwd=str(cwd),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        shell=False,
+        env=env,
+    )
+    chunks: list[bytes] = []
+    collected = 0
+
+    def _drain() -> None:
+        nonlocal collected
+        assert proc.stdout is not None
+        while True:
+            buf = proc.stdout.read(8192)
+            if not buf:
+                break
+            keep = max(0, (MAX_OUTPUT_BYTES + 1) - collected)
+            if keep > 0:
+                chunks.append(buf[:keep])
+                collected += min(len(buf), keep)
+
+    reader = threading.Thread(target=_drain, daemon=True)
+    reader.start()
+    try:
+        rc = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        reader.join(timeout=1.0)
+        raise
+    reader.join(timeout=2.0)
+    text = b"".join(chunks).decode("utf-8", errors="replace")
+    return subprocess.CompletedProcess(argv, rc, stdout=text, stderr="")
+
+
 def _run_subprocess_tool(
     req_id: Any,
     argv: list[str],
@@ -261,13 +308,15 @@ def _run_subprocess_tool(
     timeout: int,
     runner: Optional[Callable[..., subprocess.CompletedProcess[str]]],
 ) -> dict[str, Any]:
-    exec_fn = runner or subprocess.run
     env = {**os.environ, "PYTHONUTF8": "1"}
     try:
-        proc = exec_fn(
-            argv, cwd=str(cwd), capture_output=True, text=True,
-            encoding="utf-8", errors="replace", shell=False, timeout=timeout, env=env,
-        )
+        if runner is not None:
+            proc = runner(
+                argv, cwd=str(cwd), capture_output=True, text=True,
+                encoding="utf-8", errors="replace", shell=False, timeout=timeout, env=env,
+            )
+        else:
+            proc = _run_bounded_popen(argv, cwd, timeout, env)
     except subprocess.TimeoutExpired:
         return _jsonrpc_result(req_id, {"content": [{"type": "text", "text": f"Command timed out after {timeout}s"}], "isError": True})
     return _jsonrpc_result(req_id, _format_tool_output(proc))
@@ -327,6 +376,8 @@ def handle_jsonrpc_message(
         msg = json.loads(raw_line)
     except json.JSONDecodeError as exc:
         return _jsonrpc_error(None, -32700, f"Parse error: {exc}")
+    except RecursionError:
+        return _jsonrpc_error(None, -32600, "JSON nesting depth exceeded")
 
     if not isinstance(msg, Mapping) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
         req_id = msg.get("id") if isinstance(msg, Mapping) else None
@@ -364,6 +415,21 @@ def handle_jsonrpc_message(
     return _jsonrpc_error(req_id, -32601, f"Method not found: {method}")
 
 
+def _read_bounded_line(in_stream: Any, max_bytes: int = MAX_INPUT_BYTES) -> tuple[str, bool]:
+    """Read one stdio line up to max_bytes, draining oversized lines to newline or EOF."""
+    raw = in_stream.readline(max_bytes + 1)
+    if raw == "":
+        return "", False
+    if len(raw) <= max_bytes:
+        return raw, False
+    if not raw.endswith("\n"):
+        while True:
+            chunk = in_stream.readline(max_bytes)
+            if not chunk or chunk.endswith("\n"):
+                break
+    return "", True
+
+
 def run_stdio_server(
     config: GuardConfig,
     *,
@@ -383,7 +449,15 @@ def run_stdio_server(
         out_stream.reconfigure(encoding="utf-8")
 
     session_id = f"mcp-{uuid.uuid4().hex[:12]}"
-    for raw_line in in_stream:
+    while True:
+        raw_line, oversized = _read_bounded_line(in_stream)
+        if oversized:
+            err_resp = _jsonrpc_error(None, -32600, "Request exceeds maximum line size")
+            out_stream.write(json.dumps(err_resp, separators=(",", ":")) + "\n")
+            out_stream.flush()
+            continue
+        if raw_line == "":
+            break
         if not raw_line.strip():
             continue
         try:

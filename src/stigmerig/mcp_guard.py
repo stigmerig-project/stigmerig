@@ -100,26 +100,39 @@ def _resolve_contained(
     return resolved
 
 
+def _parse_rig_str_list(raw: Any, label: str) -> list[str]:
+    """Validate an optional JSON list of non-empty strings inside rig.json."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or any(not isinstance(item, str) for item in raw):
+        raise AirgapViolation(f"rig.json '{label}' must be a list of strings")
+    return [item.strip() for item in raw if item.strip()]
+
+
 def _read_rig_mcp_settings(root: Path) -> tuple[frozenset[str], tuple[str, ...]]:
     """Read optional mcp.blocked_dirs and mcp.sentinel_files from <root>/.stigmerig/rig.json."""
     rig_json = root / ".stigmerig" / "rig.json"
-    if not rig_json.is_file():
+    if rig_json.is_symlink():
+        raise AirgapViolation(f"Symlinked rig.json is not allowed: {rig_json}")
+    if not rig_json.exists():
         return frozenset(), DEFAULT_SENTINEL_FILES
+    if not rig_json.is_file():
+        raise AirgapViolation(f"Invalid rig.json path: {rig_json}")
     try:
         data = json.loads(rig_json.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise AirgapViolation(f"Failed to parse rig.json: {exc}") from exc
+    if not isinstance(data, dict):
+        raise AirgapViolation("rig.json root must be a JSON object")
+    mcp_cfg = data.get("mcp")
+    if mcp_cfg is None:
         return frozenset(), DEFAULT_SENTINEL_FILES
-    mcp_cfg = data.get("mcp") if isinstance(data, dict) else None
     if not isinstance(mcp_cfg, dict):
-        return frozenset(), DEFAULT_SENTINEL_FILES
+        raise AirgapViolation("rig.json 'mcp' must be a JSON object")
 
-    raw_blocked = mcp_cfg.get("blocked_dirs") or ()
-    blocked = frozenset(str(item).strip().casefold() for item in raw_blocked if str(item).strip())
-    raw_sentinels = mcp_cfg.get("sentinel_files")
-    if isinstance(raw_sentinels, list) and any(str(s).strip() for s in raw_sentinels):
-        sentinels = tuple(str(s).strip() for s in raw_sentinels if str(s).strip())
-    else:
-        sentinels = DEFAULT_SENTINEL_FILES
+    blocked = frozenset(item.casefold() for item in _parse_rig_str_list(mcp_cfg.get("blocked_dirs"), "mcp.blocked_dirs"))
+    custom_sentinels = _parse_rig_str_list(mcp_cfg.get("sentinel_files"), "mcp.sentinel_files")
+    sentinels = tuple(dict.fromkeys([*DEFAULT_SENTINEL_FILES, *custom_sentinels]))
     return blocked, sentinels
 
 

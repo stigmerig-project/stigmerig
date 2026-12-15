@@ -440,3 +440,73 @@ def test_build_argv_task_lifecycle_flag_mappings(tmp_path: Path, case: FlagCase)
 def test_build_argv_audit_and_gate_flag_mappings(tmp_path: Path, case: FlagCase) -> None:
     """build_argv maps Audit and Gate arguments to exact CLI flags."""
     _assert_flag_case(tmp_path / ".stigmerig", case)
+
+
+def test_v030_s2_01_rejects_leading_dash_in_paths_and_repeatable_fields(tmp_path: Path) -> None:
+    """V030-S2-01: reject leading '-' in multi_value paths, repeatable fields, and path fields."""
+    resolved_rig = tmp_path / ".stigmerig"
+
+    with pytest.raises(ValueError, match="cannot start with '-'"):
+        build_argv(
+            "stigmerig_secrets_scan",
+            {"paths": ["README.md", "--root=/etc"]},
+            resolved_rig,
+        )
+
+    for field in ("touched", "follow_up", "evidence"):
+        with pytest.raises(ValueError, match="cannot start with '-'"):
+            build_argv(
+                "stigmerig_task_approve",
+                {"id": "TSK-1", "verifier": "rev", field: ["ok.txt", " --inject"]},
+                resolved_rig,
+            )
+
+    with pytest.raises(ValueError, match="cannot start with '-'"):
+        build_argv(
+            "stigmerig_task_done",
+            {"id": "TSK-1", "agent": "dev", "touched": "-bad-flag"},
+            resolved_rig,
+        )
+
+    with pytest.raises(ValueError, match="cannot start with '-'"):
+        build_argv(
+            "stigmerig_plan_phases",
+            {"plan": "--evil"},
+            resolved_rig,
+        )
+
+
+def test_v030_s2_01_single_value_leading_dash_uses_equals_syntax(tmp_path: Path) -> None:
+    """V030-S2-01: emit single-value string options starting with '-' as '--flag=value'."""
+    resolved_rig = tmp_path / ".stigmerig"
+
+    review_argv = build_argv(
+        "stigmerig_task_review",
+        {"id": "TSK-1", "agent": "dev", "summary": "- leading dash"},
+        resolved_rig,
+    )
+    assert "--summary=- leading dash" in review_argv
+    assert "--summary" not in review_argv
+
+    fail_argv = build_argv(
+        "stigmerig_task_fail",
+        {"id": "TSK-1", "agent": "dev", "reason": "- dash"},
+        resolved_rig,
+    )
+    assert "--reason=- dash" in fail_argv
+    assert "--reason" not in fail_argv
+
+
+def test_v030_s2_01_secrets_scan_binds_root_without_double_dash_before_paths(tmp_path: Path) -> None:
+    """V030-S2-01: stigmerig_secrets_scan binds --root explicitly and omits '--' before --paths."""
+    resolved_rig = (tmp_path / "repo" / ".stigmerig").resolve()
+    argv = build_argv(
+        "stigmerig_secrets_scan",
+        {"paths": ["src", "tests/test_a.py"], "staged": True},
+        resolved_rig,
+    )
+    assert "--" not in argv
+    assert _has_pair(argv, "--root", str(resolved_rig.parent))
+    idx = argv.index("--paths")
+    assert argv[idx : idx + 3] == ["--paths", "src", "tests/test_a.py"]
+    assert "--json" in argv

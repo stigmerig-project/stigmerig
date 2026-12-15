@@ -30,8 +30,8 @@ StigmeRig runs locally on the Python 3.10+ standard library so multiple AI codin
 Install StigmeRig from GitHub with `pip` or `uv`:
 
 ```bash
-pip install "git+https://github.com/stigmerig-project/stigmerig.git@v0.3.0"
-uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v0.3.0"
+pip install "git+https://github.com/stigmerig-project/stigmerig.git@v0.3.1"
+uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v0.3.1"
 stigmerig --help
 ```
 
@@ -94,6 +94,15 @@ StigmeRig enforces operational security and concurrency invariants across all wo
 - **Forensic Worktree Retention**: When an action raises an exception, StigmeRig marks the task `blocked`. The runner retains the isolated worktree on disk for inspection.
 - **Coupled Queue-Audit Transactions**: Single-connection `ATTACH DATABASE` writes roll back `queue.db` and `audit.db` together on runtime exceptions. SQLite WAL mode keeps multi-file commits atomic per file during `SIGKILL` crashes or power loss.
 - **Cooperative Trust Boundary**: CLI flags such as `--agent` and `--verifier` enforce workflow separation across cooperative local agents.
+
+## v0.3.1 Security Notes
+
+StigmeRig `v0.3.1` hardens traps, gates, SQLite transactions, MCP stdio/guard checks, and the loopback UI board:
+
+- **Repository Traps Opt-Out & ReDoS Guard**: Repository trap auto-discovery preserves backwards compatibility when `STIGMERIG_TRUST_REPO_TRAPS` is unset (`1`). Setting `STIGMERIG_TRUST_REPO_TRAPS=0` skips `stigmerig.traps.json` and `.github/traps.json`, emits one stderr warning naming `STIGMERIG_TRUST_REPO_TRAPS=1` and `traps.registry_path`, and continues honoring explicit `--registry` flags. Non-bundled registries reject overlapping or wildcard repeated regex alternations, and per-file matches cap at `500`.
+- **Loopback SSE & Origin Hardening (`stigmerig ui`)**: API `GET` and `POST` handlers reject `Sec-Fetch-Site: cross-site` (`403`), validate malformed ports fail-closed, and require `?token=<csrf_token>` from `/api/session` on `/api/events/stream` before acquiring an SSE slot. Transitions out of terminal states (`done`, `cancelled`, `archived`) return HTTP `403`.
+- **Fail-Closed Gate Git Enumeration**: `stigmerig gate` fails closed when `git` status or diff enumeration fails or times out inside a git repository, adding `"git_enum": false` to `gates` on failure while leaving success keys unchanged.
+- **Cross-Model Receipt Enforcement (`traps verify-receipt`)**: Rejects empty/nameless `hunters` objects, blocks `verifier_model` matching any hunter model family (`qwen`, `gpt`, `gemma`, `claude`, `gemini`, `deepseek`, `llama`, or normalized fallback string), validates `check_class` against the allowed allowlist, and enforces `2 MiB` file limits.
 
 ## Core Features
 

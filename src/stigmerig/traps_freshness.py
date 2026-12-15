@@ -88,6 +88,28 @@ def _find_closing_triple(line: str, start: int, triple: str) -> int:
     return -1
 
 
+def _advance_quoted_span(
+    line: str,
+    idx: int,
+    is_python: bool,
+    unclosed_quotes: set[str],
+) -> Optional[Tuple[int, Optional[str]]]:
+    """Handle triple or single-line quote token; return (new_idx, new_in_triple) or None."""
+    if is_python and (line.startswith('"""', idx) or line.startswith("'''", idx)):
+        triple = line[idx : idx + 3]
+        end_triple = _find_closing_triple(line, idx + 3, triple)
+        return (len(line), triple) if end_triple == -1 else (end_triple, None)
+    ch = line[idx]
+    if ch not in ('"', "'", "`"):
+        return None
+    if ch not in unclosed_quotes:
+        end_q = _find_closing_quote(line, idx + 1, ch)
+        if end_q != -1:
+            return end_q, None
+        unclosed_quotes.add(ch)
+    return idx + 1, None
+
+
 def _scan_line_comments(
     line: str,
     *,
@@ -98,8 +120,8 @@ def _scan_line_comments(
     """Extract (kind, text) comment segments from a single line while tracking multiline state."""
     segments: List[Tuple[str, str]] = []
     has_code = False
-    n = len(line)
-    idx = 0
+    unclosed_quotes: set[str] = set()
+    n, idx = len(line), 0
 
     while idx < n:
         if in_triple is not None:
@@ -107,40 +129,24 @@ def _scan_line_comments(
             end_triple = _find_closing_triple(line, idx, in_triple)
             if end_triple == -1:
                 break
-            in_triple = None
-            idx = end_triple
+            in_triple, idx = None, end_triple
             continue
-
         if in_block:
             end_block = line.find("*/", idx)
             if end_block == -1:
                 segments.append(("/*", line[idx:]))
                 break
             segments.append(("/*", line[idx:end_block]))
-            in_block = False
-            idx = end_block + 2
+            in_block, idx = False, end_block + 2
             continue
-
-        if is_python and (line.startswith('"""', idx) or line.startswith("'''", idx)):
+        quoted = _advance_quoted_span(line, idx, is_python, unclosed_quotes)
+        if quoted is not None:
             has_code = True
-            triple = line[idx : idx + 3]
-            end_triple = _find_closing_triple(line, idx + 3, triple)
-            if end_triple == -1:
-                in_triple = triple
+            idx, new_triple = quoted
+            if new_triple is not None:
+                in_triple = new_triple
                 break
-            idx = end_triple
             continue
-
-        ch = line[idx]
-        if ch in ('"', "'", "`"):
-            has_code = True
-            end_q = _find_closing_quote(line, idx + 1, ch)
-            if end_q != -1:
-                idx = end_q
-                continue
-            idx += 1
-            continue
-
         if line.startswith("/*", idx):
             end_block = line.find("*/", idx + 2)
             if end_block == -1:
@@ -150,15 +156,13 @@ def _scan_line_comments(
             segments.append(("/*", line[idx + 2 : end_block]))
             idx = end_block + 2
             continue
-
+        ch = line[idx]
         if ch == "#":
             segments.append(("#", line[idx + 1 :]))
             break
-
         if line.startswith("//", idx) or line.startswith("--", idx):
             segments.append((line[idx : idx + 2], line[idx + 2 :]))
             break
-
         if not ch.isspace():
             has_code = True
         idx += 1

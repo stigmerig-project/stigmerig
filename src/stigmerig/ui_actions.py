@@ -290,8 +290,16 @@ def apply_ui_status_transition(
     task = rig.get_task(task_id)
     if not task:
         return 404, {"error": "Task not found"}
-    ok, msg = _dispatch_native_transition(rig, task, norm, agent, reason)
+    cur_status = str(task.get("status") or "").strip().lower()
+    if cur_status in ("done", "cancelled", "archived"):
+        return 403, {"ok": False, "task_id": task_id, "status": cur_status, "error": f"Cannot transition terminal task from {cur_status!r}"}
     out_status = "blocked" if norm == "human_hold" else norm
+    try:
+        ok, msg = _dispatch_native_transition(rig, task, norm, agent, reason)
+    except PermissionError as exc:
+        return 403, {"ok": False, "task_id": task_id, "status": cur_status, "error": str(exc)}
+    except ValueError as exc:
+        return 422, {"ok": False, "task_id": task_id, "status": cur_status, "error": str(exc)}
     return (200 if ok else 422), {"ok": bool(ok), "task_id": task_id, "status": out_status, "error": None if ok else msg}
 
 
