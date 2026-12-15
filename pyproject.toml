@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stigmerig"
-version = "0.2.3"
+version = "0.3.0"
 description = "Sovereign, local-first multi-agent stigmergy coordination engine"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -45,7 +45,7 @@ stigmerig = "stigmerig.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-stigmerig = ["skills/**/*.md", "skills/**/*.yaml"]
+stigmerig = ["skills/**/*.md", "skills/**/*.yaml", "ui/*.html", "ui/*.css", "ui/*.js", "ui/*.json", "ui/*.svg", "ui/fonts/*"]
 
 # For parallel runs, cap workers to avoid barrier starvation: pytest -n 2
 [tool.pytest.ini_options]

@@ -22,15 +22,29 @@
       "stigmerig-architecture.png": [
         1440,
         810
+      ],
+      "stigmerig-ui-daylight.png": [
+        1440,
+        900
+      ],
+      "stigmerig-ui-obsidian.png": [
+        1440,
+        900
       ]
     },
-    "renderer": "chromium-playwright"
+    "renderer": "chromium-playwright",
+    "source_scripts": [
+      "scripts/build_branding.py",
+      "scripts/build_ui_screenshots.py"
+    ]
   },
-  "timestamp": "2026-11-12T14:46:09.559862+00:00",
+  "timestamp": "2026-12-15T12:41:41.367154+00:00",
   "files": {
     "stigmerig-logo.svg": "70b7d49882dee784782412f79bab8683060db795aed29535d2cd6d781010e382",
     "stigmerig-avatar.png": "0c728d0a73695a772405f36dfd5b3033da38ccc4a67ab5eb739e94b7095788eb",
     "stigmerig-social-preview.png": "c1c117958673588476c281109ed2d3e4e92dc0f6f02efde536eda5abb816c879",
-    "stigmerig-architecture.png": "c3c4aade7ac3a7e12c256a5bb165823db987976fecc57cdc36f69f8bfc4e1359"
+    "stigmerig-architecture.png": "c3c4aade7ac3a7e12c256a5bb165823db987976fecc57cdc36f69f8bfc4e1359",
+    "stigmerig-ui-daylight.png": "2abbf3cf8d7b3b95500730c6e98885d5329b9cf8c92ac3f33995dc31fa82a2fa",
+    "stigmerig-ui-obsidian.png": "ae93a1a2532f1484e8e6160afa6316cac59f22245d01ce04f7d60512c1f894c1"
   }
 }

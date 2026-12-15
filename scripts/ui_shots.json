@@ -1,0 +1,89 @@
+{
+  "fixture": {
+    "repo_name": "acme-payments",
+    "high_friction_tags": ["security", "infra"],
+    "max_pending_review": 3,
+    "tasks": [
+      {
+        "id": "API-101",
+        "title": "Add idempotency key header validation",
+        "priority": 20,
+        "tags": "api",
+        "status": "todo"
+      },
+      {
+        "id": "API-102",
+        "title": "Streamline WAL checkpoint batching",
+        "priority": 10,
+        "tags": "perf,storage",
+        "status": "working",
+        "agent": "worker-alpha",
+        "stage": "implement",
+        "stage_detail": "Batching WAL frames inside SQLite lock window"
+      },
+      {
+        "id": "API-103",
+        "title": "Harden CSRF origin checks on mutations",
+        "priority": 5,
+        "tags": "security,ui",
+        "status": "review",
+        "agent": "worker-beta",
+        "summary": "Enforced X-CSRF-Token validation, loopback Origin checks, and WORM Done protection.",
+        "verification_cmd": "pytest tests/test_ui_server_and_lifecycle.py -q",
+        "touched_paths": [
+          "src/payments/csrf.py",
+          "src/payments/server.py"
+        ],
+        "evidence_rel": "evidence/csrf_audit.md",
+        "evidence_text": "# CSRF Security Evidence\n\n- 10 passed in verification suite.\n",
+        "context_markdown": "# API-103 Security Context\n\n- Rejects missing or mismatched `X-CSRF-Token` (`403`)\n- Enforces `script-src 'self'` CSP with zero inline scripts\n\n```bash\npytest tests/test_ui_server_and_lifecycle.py -q\n```\n"
+      },
+      {
+        "id": "API-104",
+        "title": "Investigate Windows pipe timeout edge case",
+        "priority": 30,
+        "tags": "reliability",
+        "status": "blocked",
+        "agent": "worker-gamma",
+        "reason": "Waiting on synthetic CI pipe fixture confirmation"
+      },
+      {
+        "id": "API-105",
+        "title": "Verify local font bundling and CSP headers",
+        "priority": 15,
+        "tags": "ui",
+        "status": "done",
+        "agent": "worker-alpha",
+        "verifier": "reviewer-1"
+      }
+    ]
+  },
+  "shots": [
+    {
+      "id": "ui-daylight",
+      "filename": "stigmerig-ui-daylight.png",
+      "theme": "daylight",
+      "viewport": [1440, 900],
+      "actions": [
+        { "type": "click", "selector": ".card[data-id=\"API-103\"]" },
+        { "type": "wait_for_selector", "selector": "#inspector:not(.hidden)" },
+        { "type": "click", "selector": ".tab-btn[data-tab=\"decision\"]" },
+        { "type": "wait_for_text", "selector": "#insp-body", "contains": "--evidence" }
+      ]
+    },
+    {
+      "id": "ui-obsidian",
+      "filename": "stigmerig-ui-obsidian.png",
+      "theme": "obsidian",
+      "viewport": [1440, 900],
+      "actions": [
+        { "type": "click", "selector": ".card[data-id=\"API-103\"]" },
+        { "type": "wait_for_selector", "selector": "#inspector:not(.hidden)" },
+        { "type": "click", "selector": ".tab-btn[data-tab=\"context\"]" },
+        { "type": "wait_for_text", "selector": "#insp-body", "contains": "API-103 Security Context" },
+        { "type": "click", "selector": "#btn-cmd" },
+        { "type": "wait_for_selector", "selector": "#palette-overlay:not(.hidden)" }
+      ]
+    }
+  ]
+}

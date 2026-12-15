@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 
 from stigmerig.topology import (
     _find_matching_brace,
@@ -450,23 +450,51 @@ def _read_git_content(repo_root: Path, ref: str | None, rel_path: str) -> str | 
     return res.stdout if res.returncode == 0 else None
 
 
+def _filter_subdirs(
+    rel_dir: str, dirnames: list[str], pruned_parts: set[str], pruned_prefs: tuple[str, ...]
+) -> list[str]:
+    """Return sorted child directory names excluding pruned paths."""
+    prefix = f"{rel_dir}/" if rel_dir else ""
+    return sorted(
+        d for d in dirnames if d.lower() not in pruned_parts and not _is_pruned(f"{prefix}{d}", pruned_parts, pruned_prefs)
+    )
+
+
+def _iter_unpruned_source_files(
+    repo_root: Path, base: Path, opts: dict[str, Any]
+) -> Iterator[tuple[Path, str]]:
+    """Yield (path, repo_rel) Core-4 source files while pruning blocked dirs top-down."""
+    if not base.is_dir():
+        return
+    pruned_parts, pruned_prefs, sentinels = _build_filter_sets(opts)
+    if base != repo_root and _path_blocked(
+        repo_root, base.relative_to(repo_root).as_posix(), pruned_parts, pruned_prefs, sentinels
+    ):
+        return
+    for dirpath, dirnames, filenames in os.walk(base):
+        curr = Path(dirpath)
+        rel_dir = "" if curr == repo_root else curr.relative_to(repo_root).as_posix()
+        if sentinels and any(s in filenames for s in sentinels):
+            dirnames[:] = []
+            continue
+        dirnames[:] = _filter_subdirs(rel_dir, dirnames, pruned_parts, pruned_prefs)
+        prefix = f"{rel_dir}/" if rel_dir else ""
+        for fname in sorted(filenames):
+            if Path(fname).suffix.lower() in CODE_HEALTH_EXTENSIONS:
+                yield curr / fname, f"{prefix}{fname}"
+
+
 def _collect_sibling_clone_hashes(
     repo_root: Path, changed_rels: list[str], opts: dict[str, Any]
 ) -> dict[str, set[str]]:
     """Index existing unit clone hashes in sibling non-test directories."""
     top_dirs = {rel.split("/", 1)[0] if "/" in rel else "." for rel in changed_rels if not is_test_source_path(rel)}
-    pruned_parts, pruned_prefs, sentinels = _build_filter_sets(opts)
     min_stmts = int(opts.get("min_clone_stmts", 12))
     hash_files: dict[str, set[str]] = defaultdict(set)
     for top in top_dirs:
         base = repo_root if top == "." else repo_root / top
-        if not base.is_dir():
-            continue
-        for f in base.rglob("*"):
-            if not f.is_file() or f.suffix.lower() not in CODE_HEALTH_EXTENSIONS:
-                continue
-            rel = f.relative_to(repo_root).as_posix()
-            if is_test_source_path(rel) or _path_blocked(repo_root, rel, pruned_parts, pruned_prefs, sentinels):
+        for f, rel in _iter_unpruned_source_files(repo_root, base, opts):
+            if is_test_source_path(rel):
                 continue
             for u in measure_units(f):
                 if u["body_stmts"] >= min_stmts:
@@ -740,15 +768,7 @@ def _run_scan(args: argparse.Namespace) -> int:
 
 def _collect_scan_files(root: Path, opts: dict[str, Any] | None = None) -> list[Path]:
     """Collect non-pruned Core-4 source files under root."""
-    parts, prefs, sentinels = _build_filter_sets(opts or {})
-    files: list[Path] = []
-    for p in sorted(root.rglob("*")):
-        if not p.is_file() or p.suffix.lower() not in CODE_HEALTH_EXTENSIONS:
-            continue
-        rel = p.relative_to(root).as_posix()
-        if not _path_blocked(root, rel, parts, prefs, sentinels):
-            files.append(p)
-    return files
+    return [p for p, _ in _iter_unpruned_source_files(root, root, opts or {})]
 
 
 def _evaluate_orphans_gate(args: argparse.Namespace, graph: Any) -> tuple[list[dict[str, Any]] | None, bool]:

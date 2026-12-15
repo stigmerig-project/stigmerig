@@ -427,7 +427,7 @@ def _resolve_py_relative(
 
 
 def _match_dotted_suffix(dotted: str, dotted_map: dict[str, str], root_name: str = "") -> str | None:
-    """Match an exact, src/-prefixed, or root-stripped dotted Python module name."""
+    """Match an exact, src/-prefixed, or scan-root-stripped dotted Python module name."""
     if dotted in dotted_map:
         return dotted_map[dotted]
     if root_name and dotted.startswith(f"{root_name}."):
@@ -436,6 +436,9 @@ def _match_dotted_suffix(dotted: str, dotted_map: dict[str, str], root_name: str
             return dotted_map[stripped]
     suffix = f".{dotted}"
     matches = [path for key, path in dotted_map.items() if key.endswith(suffix)]
+    if not matches and "." in dotted:
+        # Handle workspace-root imports (e.g. from pkg.sub.mod) when scanning a child subtree (sub.mod).
+        matches = [path for key, path in dotted_map.items() if "." in key and dotted.endswith(f".{key}")]
     if not matches:
         return None
     matches.sort(key=lambda p: (len(p), p))

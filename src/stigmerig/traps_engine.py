@@ -1,0 +1,2000 @@
+"""Polyglot epistemic and static trap invariant engine for StigmeRig."""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+import datetime
+from functools import lru_cache
+import hashlib
+import json
+import math
+import os
+from pathlib import Path, PurePosixPath
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
+
+
+POLYGLOT_EXTENSIONS: frozenset[str] = frozenset({
+    ".py",
+    ".pyi",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".cjs",
+    ".rs",
+    ".go",
+    ".java",
+    ".kt",
+    ".kts",
+    ".c",
+    ".h",
+    ".cc",
+    ".cpp",
+    ".hpp",
+    ".cs",
+    ".rb",
+    ".php",
+    ".swift",
+    ".zig",
+    ".sql",
+    ".sh",
+    ".bash",
+    ".ps1",
+    ".tf",
+    ".hcl",
+    ".toml",
+    ".yaml",
+    ".yml",
+    ".md",
+    ".svelte",
+    ".vue",
+})
+
+DEFAULT_PRUNED_DIRS: frozenset[str] = frozenset({
+    ".git",
+    ".hg",
+    ".svn",
+    ".stigmerig",
+    ".worktrees",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "out",
+    "vendor",
+    ".next",
+    ".nuxt",
+    "bin",
+    "obj",
+    ".gradle",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    "coverage",
+})
+
+DEFAULT_EXCLUDED_FILENAMES: Tuple[str, ...] = ("traps.json", "stigmerig.traps.json", "Trap_Invariants.json")
+MAX_PATTERN_LENGTH: int = 200
+MAX_FILE_SIZE: int = 2 * 1024 * 1024
+
+_NON_PRESCRIPTIVE_PLACEHOLDERS: frozenset[str] = frozenset({"n/a", "na", "none", "tbd"})
+_BARE_ATOM_PATTERN: re.Pattern[str] = re.compile(r"^ATOM-[A-Za-z0-9_-]+$")
+_TRAP_NUM_PATTERN: re.Pattern[str] = re.compile(r"^TRAP-(\d+)$")
+_RUST_CHAR_LITERAL_RE: re.Pattern[str] = re.compile(
+    r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]{1,6}\}|.)|[^'\\\r\n])'"
+)
+
+_LINK_REPARSE_TAGS: frozenset[int] = frozenset({
+    getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
+    getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+})
+
+from stigmerig.traps_packs import OPT_IN_TRAP_PACKS, STARTER_TRAP_PACKS, _NON_TEST_CODE_GLOBS
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    """Return True if path is a symbolic link or Windows junction/reparse mount."""
+    if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISLNK(st.st_mode) or (getattr(st, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS)
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Write UTF-8 text atomically via sibling temporary file and os.replace."""
+    if _is_link_or_junction(path):
+        raise OSError(f"Refusing to write trap registry through symbolic link or junction: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        for attempt in range(6):
+            try:
+                os.replace(tmp_name, path)
+                break
+            except PermissionError:
+                if attempt == 5:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+
+
+def resolve_traps_registry_path(registry_path: Optional[Path | str] = None) -> Path:
+    """Resolve explicit trap registry path or default .stigmerig/traps.json path."""
+    if registry_path is not None:
+        return Path(registry_path)
+    env_root = os.environ.get("STIGMERIG_ROOT")
+    if env_root:
+        return Path(env_root).resolve() / "traps.json"
+    return (Path.cwd() / ".stigmerig").resolve() / "traps.json"
+
+
+def discover_repo_trap_registries(repo_root: Optional[Path], rig_dir: Path) -> List[Path]:
+    """Discover tracked team policy registries plus local rig traps.json in merge order."""
+    candidates: List[Path] = []
+    trust_repo_traps = os.environ.get("STIGMERIG_TRUST_REPO_TRAPS", "1") != "0"
+    repo_resolved = repo_root.resolve() if repo_root is not None else None
+    if repo_root is not None and trust_repo_traps:
+        for repo_cand in (repo_root / "stigmerig.traps.json", repo_root / ".github" / "traps.json"):
+            try:
+                if repo_resolved is not None and repo_cand.resolve().is_relative_to(repo_resolved):
+                    candidates.append(repo_cand)
+            except OSError:
+                continue
+    candidates.append(rig_dir / "traps.json")
+
+    found: List[Path] = []
+    seen: set[Path] = set()
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            resolved = candidate
+        if resolved in seen:
+            continue
+        if candidate.is_file():
+            seen.add(resolved)
+            found.append(resolved)
+    return found
+
+
+@contextmanager
+def trap_file_lock(
+    registry_path: Path,
+    timeout: float = 5.0,
+    stale_after: float = 30.0,
+) -> Iterator[Path]:
+    """Acquire an exclusive stale-recoverable cross-process lockfile (<registry_path>.lock)."""
+    reg_path = Path(registry_path)
+    lock_path = reg_path.with_name(f"{reg_path.name}.lock")
+    reg_path.parent.mkdir(parents=True, exist_ok=True)
+
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    acquired = False
+
+    while not acquired:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                payload = json.dumps({"pid": os.getpid(), "acquired_at": time.time()}) + "\n"
+                os.write(fd, payload.encode("utf-8"))
+            except BaseException:
+                try:
+                    os.close(fd)
+                finally:
+                    lock_path.unlink(missing_ok=True)
+                raise
+            os.close(fd)
+            acquired = True
+        except (FileExistsError, PermissionError) as exc:
+            try:
+                st = lock_path.stat()
+                lock_age = time.time() - st.st_mtime
+            except OSError:
+                lock_age = 0.0
+
+            if stale_after >= 0.0 and lock_age > stale_after:
+                try:
+                    lock_path.unlink()
+                    continue
+                except OSError:
+                    pass
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise TimeoutError(
+                    f"Timed out acquiring trap registry lock {lock_path} after {timeout:.2f}s"
+                ) from exc
+            time.sleep(min(0.02, max(0.002, remaining)))
+
+    try:
+        yield lock_path
+    finally:
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _scan_glob_bracket(pat: str, i: int) -> Tuple[str, int]:
+    """Translate one glob character-class expression `[...]` starting at index `i`."""
+    n = len(pat)
+    j = i + 1
+    if j < n and pat[j] in ("!", "^"):
+        j += 1
+    if j < n and pat[j] == "]":
+        j += 1
+    while j < n and pat[j] != "]":
+        j += 1
+    if j >= n:
+        return re.escape("["), i + 1
+    inner = pat[i + 1 : j]
+    if inner.startswith("!"):
+        inner = "^" + inner[1:]
+    return f"[{inner.replace(chr(92), chr(92) * 2)}]", j + 1
+
+
+@lru_cache(maxsize=512)
+def compile_glob_regex(glob_pat: str) -> re.Pattern[str]:
+    """Compile a POSIX glob pattern into a non-ambiguous segment-aware regular expression."""
+    pat = glob_pat.strip().replace("\\", "/")
+    while pat.startswith("./"):
+        pat = pat[2:]
+    if pat == "**":
+        return re.compile(r"\A.*\Z")
+
+    parts: List[str] = [r"\A"]
+    i, n = 0, len(pat)
+    while i < n:
+        if pat.startswith("**/", i):
+            while pat.startswith("**/", i):
+                i += 3
+            parts.append(r"(?:[^/]+/)*")
+        elif pat.startswith("/**", i) and i + 3 == n:
+            parts.append(r"(?:/.*)?")
+            i += 3
+        elif pat.startswith("/**", i) and i + 3 < n and pat[i + 3] == "/":
+            i += 4
+            while pat.startswith("**/", i):
+                i += 3
+            parts.append(r"/(?:[^/]+/)*")
+        elif pat.startswith("**", i):
+            parts.append(r".*")
+            i += 2
+        elif pat[i] == "*":
+            parts.append(r"[^/]*")
+            i += 1
+        elif pat[i] == "?":
+            parts.append(r"[^/]")
+            i += 1
+        elif pat[i] == "[":
+            token, i = _scan_glob_bracket(pat, i)
+            parts.append(token)
+        else:
+            parts.append(re.escape(pat[i]))
+            i += 1
+
+    parts.append(r"\Z")
+    return re.compile("".join(parts))
+
+
+def _normalize_rel_prefixes(prefixes: Sequence[str]) -> Tuple[str, ...]:
+    normalized: List[str] = []
+    for raw in prefixes:
+        clean = raw.strip().replace("\\", "/")
+        while clean.startswith("./"):
+            clean = clean[2:]
+        clean = clean.strip("/")
+        if clean:
+            normalized.append(clean)
+    return tuple(normalized)
+
+
+def _matches_rel_prefix(rel_posix_str: str, norm_prefixes: Tuple[str, ...], *, is_dir: bool) -> bool:
+    if not norm_prefixes or not rel_posix_str or rel_posix_str == ".":
+        return False
+    check_str = rel_posix_str if is_dir else (rel_posix_str.rsplit("/", 1)[0] if "/" in rel_posix_str else "")
+    if not check_str:
+        return False
+    for prefix in norm_prefixes:
+        if check_str == prefix or check_str.startswith(prefix + "/"):
+            return True
+    return False
+
+
+def _has_sentinel_in_dir(dir_path: Path, sentinel_files: Sequence[str]) -> bool:
+    if not sentinel_files:
+        return False
+    for sentinel in sentinel_files:
+        try:
+            if (dir_path / sentinel).exists():
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _glob_matches(
+    rel_posix: PurePosixPath,
+    name: str,
+    glob_pat: str,
+    *,
+    is_unanchored_abs: bool = False,
+) -> bool:
+    norm_pat = glob_pat.strip().replace("\\", "/")
+    while norm_pat.startswith("./"):
+        norm_pat = norm_pat[2:]
+
+    if norm_pat == "AGENTS.md":
+        return name == "AGENTS.md"
+    if norm_pat == "CONTEXT.md":
+        return name == "CONTEXT.md" and len(rel_posix.parts) == 1 and not is_unanchored_abs
+    if norm_pat == "*/CONTEXT.md":
+        return name == "CONTEXT.md" and len(rel_posix.parts) == 2 and not is_unanchored_abs
+
+    rel_str = rel_posix.as_posix()
+    if compile_glob_regex(norm_pat).match(rel_str) is not None:
+        return True
+
+    if is_unanchored_abs and not norm_pat.startswith("/"):
+        stripped = rel_str.lstrip("/")
+        if norm_pat.startswith("**/"):
+            if compile_glob_regex(norm_pat).match(stripped) is not None:
+                return True
+        else:
+            if compile_glob_regex("**/" + norm_pat).match(stripped) is not None:
+                return True
+
+    return False
+
+
+def is_target_applicable(
+    file_path: Path,
+    target_globs: Sequence[str],
+    repo_root: Optional[Path] = None,
+    extra_pruned_dirs: Sequence[str] = (),
+    extra_pruned_rel_prefixes: Sequence[str] = (),
+    sentinel_files: Sequence[str] = (),
+    excluded_filenames: Sequence[str] = DEFAULT_EXCLUDED_FILENAMES,
+) -> bool:
+    """Check whether file_path is eligible for scanning and matches target_globs."""
+    f_path = Path(file_path)
+    name = f_path.name
+    if name in set(excluded_filenames):
+        return False
+
+    pruned_lower = {d.lower() for d in DEFAULT_PRUNED_DIRS}
+    if extra_pruned_dirs:
+        pruned_lower.update(d.lower() for d in extra_pruned_dirs)
+    norm_prefixes = _normalize_rel_prefixes(extra_pruned_rel_prefixes)
+
+    effective_root: Optional[Path] = None
+    if repo_root is not None:
+        try:
+            effective_root = Path(repo_root).resolve()
+        except OSError:
+            effective_root = Path(repo_root)
+
+    is_unanchored_abs = False
+    check_parts: Tuple[str, ...] = ()
+
+    if f_path.is_absolute():
+        try:
+            resolved_file = f_path.resolve()
+        except OSError:
+            resolved_file = f_path
+
+        anchor_root = effective_root
+        if anchor_root is None:
+            try:
+                cwd_resolved = Path.cwd().resolve()
+                resolved_file.relative_to(cwd_resolved)
+                anchor_root = cwd_resolved
+            except (OSError, ValueError):
+                anchor_root = None
+
+        if anchor_root is not None:
+            try:
+                rel_str = resolved_file.relative_to(anchor_root).as_posix()
+                rel_posix = PurePosixPath(rel_str)
+                check_parts = rel_posix.parts[:-1]
+                cur = resolved_file.parent
+                while True:
+                    if _has_sentinel_in_dir(cur, sentinel_files):
+                        return False
+                    if cur == anchor_root or cur.parent == cur:
+                        break
+                    cur = cur.parent
+            except ValueError:
+                rel_posix = PurePosixPath(f_path.as_posix())
+                is_unanchored_abs = True
+        else:
+            rel_posix = PurePosixPath(f_path.as_posix())
+            is_unanchored_abs = True
+
+        if is_unanchored_abs:
+            stop_dir: Optional[Path] = None
+            try:
+                temp_root = Path(tempfile.gettempdir()).resolve()
+                rel_temp = resolved_file.relative_to(temp_root)
+                check_parts = PurePosixPath(rel_temp.as_posix()).parts[:-1]
+                stop_dir = temp_root
+            except (OSError, ValueError):
+                check_parts = rel_posix.parts[:-1]
+
+            cur = resolved_file.parent
+            while True:
+                if _has_sentinel_in_dir(cur, sentinel_files):
+                    return False
+                if (stop_dir is not None and cur == stop_dir) or cur.parent == cur:
+                    break
+                cur = cur.parent
+    else:
+        raw_posix = f_path.as_posix()
+        while raw_posix.startswith("./"):
+            raw_posix = raw_posix[2:]
+        rel_posix = PurePosixPath(raw_posix)
+        check_parts = rel_posix.parts[:-1]
+
+        if sentinel_files:
+            base_dir = effective_root if effective_root is not None else Path.cwd()
+            accum = base_dir
+            if _has_sentinel_in_dir(accum, sentinel_files):
+                return False
+            for part in check_parts:
+                accum = accum / part
+                if _has_sentinel_in_dir(accum, sentinel_files):
+                    return False
+
+    if any(part.lower() in pruned_lower for part in check_parts):
+        return False
+
+    if norm_prefixes and not is_unanchored_abs:
+        if _matches_rel_prefix(rel_posix.as_posix(), norm_prefixes, is_dir=False):
+            return False
+
+    if not target_globs:
+        return True
+
+    neg_globs = [g[1:] for g in target_globs if g.startswith("!")]
+    pos_globs = [g for g in target_globs if not g.startswith("!")]
+
+    if any(_glob_matches(rel_posix, name, ng, is_unanchored_abs=is_unanchored_abs) for ng in neg_globs):
+        return False
+
+    if not pos_globs:
+        return True
+
+    return any(_glob_matches(rel_posix, name, pg, is_unanchored_abs=is_unanchored_abs) for pg in pos_globs)
+
+
+def _is_walk_dir_pruned(
+    dir_path: Path,
+    pruned_lower: set[str],
+    norm_prefixes: Tuple[str, ...],
+    sentinel_files: Sequence[str],
+    prefix_roots: Sequence[Path],
+) -> bool:
+    if dir_path.name.lower() in pruned_lower:
+        return True
+    if _has_sentinel_in_dir(dir_path, sentinel_files):
+        return True
+    if norm_prefixes:
+        try:
+            resolved_dir = dir_path.resolve()
+        except OSError:
+            resolved_dir = dir_path
+        for root in prefix_roots:
+            try:
+                rel = resolved_dir.relative_to(root).as_posix()
+            except ValueError:
+                continue
+            if _matches_rel_prefix(rel, norm_prefixes, is_dir=True):
+                return True
+    return False
+
+
+def collect_scannable_files(
+    target_path: Path,
+    extensions: Optional[Iterable[str]] = POLYGLOT_EXTENSIONS,
+    extra_pruned_dirs: Sequence[str] = (),
+    extra_pruned_rel_prefixes: Sequence[str] = (),
+    sentinel_files: Sequence[str] = (),
+    repo_root: Optional[Path] = None,
+    excluded_filenames: Sequence[str] = DEFAULT_EXCLUDED_FILENAMES,
+    max_file_size: int = MAX_FILE_SIZE,
+) -> List[Path]:
+    """Discover polyglot source files under target_path with pruning and link safety."""
+    target = Path(target_path)
+    if not target.exists() or _is_link_or_junction(target):
+        return []
+
+    excluded_set = set(excluded_filenames)
+    norm_exts: Optional[frozenset[str]] = None
+    if extensions is not None:
+        norm_exts = frozenset(
+            ext.lower() if ext.startswith(".") else f".{ext.lower()}" for ext in extensions
+        )
+
+    pruned_lower = {d.lower() for d in DEFAULT_PRUNED_DIRS}
+    if extra_pruned_dirs:
+        pruned_lower.update(d.lower() for d in extra_pruned_dirs)
+    norm_prefixes = _normalize_rel_prefixes(extra_pruned_rel_prefixes)
+
+    prefix_roots: List[Path] = []
+    if repo_root is not None:
+        try:
+            prefix_roots.append(Path(repo_root).resolve())
+        except OSError:
+            prefix_roots.append(Path(repo_root))
+
+    if target.is_file():
+        if target.name in excluded_set:
+            return []
+        if norm_exts is not None and target.suffix.lower() not in norm_exts:
+            return []
+        try:
+            if target.stat().st_size > max_file_size:
+                return []
+        except OSError:
+            return []
+        if not is_target_applicable(
+            target,
+            (),
+            repo_root=repo_root,
+            extra_pruned_dirs=extra_pruned_dirs,
+            extra_pruned_rel_prefixes=extra_pruned_rel_prefixes,
+            sentinel_files=sentinel_files,
+            excluded_filenames=excluded_filenames,
+        ):
+            return []
+        return [target]
+
+    try:
+        resolved_target = target.resolve()
+        if resolved_target not in prefix_roots:
+            prefix_roots.append(resolved_target)
+    except OSError:
+        pass
+
+    if _is_walk_dir_pruned(target, pruned_lower, norm_prefixes, sentinel_files, prefix_roots):
+        return []
+
+    if repo_root is not None and sentinel_files:
+        try:
+            resolved_root = Path(repo_root).resolve()
+            cur = target.resolve().parent
+            while True:
+                if _has_sentinel_in_dir(cur, sentinel_files):
+                    return []
+                if cur == resolved_root or cur.parent == cur:
+                    break
+                cur = cur.parent
+        except OSError:
+            pass
+
+    scannable: List[Path] = []
+    for root_str, dirs, files in os.walk(target, topdown=True, followlinks=False):
+        cur_dir = Path(root_str)
+        kept_dirs: List[str] = []
+        for d in sorted(dirs):
+            sub_dir = cur_dir / d
+            if _is_link_or_junction(sub_dir):
+                continue
+            if _is_walk_dir_pruned(sub_dir, pruned_lower, norm_prefixes, sentinel_files, prefix_roots):
+                continue
+            kept_dirs.append(d)
+        dirs[:] = kept_dirs
+
+        for fname in sorted(files):
+            if fname in excluded_set:
+                continue
+            f_path = cur_dir / fname
+            if _is_link_or_junction(f_path):
+                continue
+            if norm_exts is not None and f_path.suffix.lower() not in norm_exts:
+                continue
+            try:
+                if f_path.stat().st_size > max_file_size:
+                    continue
+            except OSError:
+                continue
+            scannable.append(f_path)
+
+    return scannable
+
+
+def is_prescriptive_remediation(text: str) -> bool:
+    """Return True when remediation offers actionable guidance (>= 20 chars, non-stub)."""
+    if not isinstance(text, str):
+        return False
+    stripped = text.strip()
+    if len(stripped) < 20:
+        return False
+    if stripped.lower() in _NON_PRESCRIPTIVE_PLACEHOLDERS:
+        return False
+    if _BARE_ATOM_PATTERN.fullmatch(stripped) is not None:
+        return False
+    return True
+
+
+def _is_quoted_literal_seq(items: Any, parser_mod: Any) -> bool:
+    """Return True when items form a symmetric literal-delimited lexer token such as `"..."`."""
+    return (
+        len(items) >= 3
+        and items[0][0] == parser_mod.LITERAL
+        and items[-1][0] == parser_mod.LITERAL
+        and items[0][1] == items[-1][1]
+    )
+
+
+def _ast_has_nested_repeat(items: Any, inside_repeat: bool, depth: int, parser_mod: Any) -> bool:
+    """Walk parsed regex AST nodes and detect nested unbounded quantifiers or excess depth."""
+    if depth > 16:
+        return True
+    effective_inside = inside_repeat and not _is_quoted_literal_seq(items, parser_mod)
+    for op, av in items:
+        if op in (parser_mod.MAX_REPEAT, parser_mod.MIN_REPEAT):
+            is_multi = av[1] == parser_mod.MAXREPEAT or av[1] > 1
+            if (effective_inside and is_multi) or _ast_has_nested_repeat(
+                av[2], effective_inside or is_multi, depth + 1, parser_mod
+            ):
+                return True
+        elif op == parser_mod.SUBPATTERN and _ast_has_nested_repeat(
+            av[3], effective_inside, depth + 1, parser_mod
+        ):
+            return True
+        elif op == parser_mod.BRANCH and any(
+            _ast_has_nested_repeat(b, effective_inside, depth + 1, parser_mod) for b in av[1]
+        ):
+            return True
+    return False
+
+
+def _has_nested_quantifier_redos(pattern: str) -> bool:
+    """Return True if regex pattern exceeds length bounds or contains nested quantifier hazards."""
+    if len(pattern) > MAX_PATTERN_LENGTH:
+        return True
+    try:
+        import re._parser as _re_parser  # type: ignore[import-not-found]
+    except ImportError:  # pragma: no cover
+        import sre_parse as _re_parser  # type: ignore[no-redef]
+    try:
+        parsed = _re_parser.parse(pattern)
+    except Exception:
+        return False
+    return _ast_has_nested_repeat(parsed, False, 0, _re_parser)
+
+
+def _safe_compile_trap_regex(pattern: str, match_mode: str) -> Optional[re.Pattern[str]]:
+    """Compile a trap regex only when ReDoS complexity bounds hold."""
+    if not pattern or _has_nested_quantifier_redos(pattern):
+        return None
+    flags = re.MULTILINE if match_mode == "multiline" else 0
+    try:
+        return re.compile(pattern, flags)
+    except re.error:
+        return None
+
+
+def validate_trap_payload(
+    pattern: str,
+    pos_fixture: str,
+    neg_fixture: str,
+    match_mode: str = "line",
+) -> Tuple[bool, str]:
+    """Validate trigger regex length, complexity, compilation, and positive/negative fixtures."""
+    if match_mode not in ("line", "multiline"):
+        return False, f"Invalid match_mode: '{match_mode}'. Must be 'line' or 'multiline'."
+
+    if not pattern:
+        return False, "Trigger pattern must not be empty."
+
+    if len(pattern) > MAX_PATTERN_LENGTH:
+        return (
+            False,
+            f"Trigger pattern length ({len(pattern)}) exceeds maximum of {MAX_PATTERN_LENGTH} characters.",
+        )
+
+    if _has_nested_quantifier_redos(pattern):
+        return False, "Trigger pattern rejected: nested quantifier ReDoS complexity hazard."
+
+    try:
+        flags = re.MULTILINE if match_mode == "multiline" else 0
+        compiled = re.compile(pattern, flags)
+    except re.error as exc:
+        return False, f"Trigger pattern failed to compile: {exc}"
+
+    if not compiled.search(pos_fixture):
+        return False, f"Positive fixture failed to match trigger pattern '{pattern}'."
+
+    if compiled.search(neg_fixture):
+        return False, f"Negative fixture falsely matched trigger pattern '{pattern}'."
+
+    return True, "Valid"
+
+
+def _extract_trap_id(trap: Mapping[str, Any]) -> str:
+    return str(trap.get("trap_id") or trap.get("id") or "")
+
+
+def _extract_forbidden(trap: Mapping[str, Any]) -> str:
+    return str(trap.get("forbidden_claim_or_action") or trap.get("reason") or "")
+
+
+def _extract_remediation(trap: Mapping[str, Any]) -> str:
+    rem = str(trap.get("remediation") or "").strip()
+    rem_atom = str(trap.get("remediation_atom") or "").strip()
+    if is_prescriptive_remediation(rem):
+        return rem
+    if is_prescriptive_remediation(rem_atom):
+        return rem_atom
+    return rem or rem_atom
+
+
+def normalize_trap_record(trap: Mapping[str, Any]) -> Dict[str, Any]:
+    """Return a shallow copy exposing both Tier A and Tier B field aliases."""
+    normalized: Dict[str, Any] = dict(trap)
+    t_id = _extract_trap_id(normalized)
+    if t_id:
+        normalized.setdefault("trap_id", t_id)
+        normalized.setdefault("id", t_id)
+
+    forbidden = _extract_forbidden(normalized)
+    if forbidden or "forbidden_claim_or_action" in normalized or "reason" in normalized:
+        normalized.setdefault("forbidden_claim_or_action", forbidden)
+        normalized.setdefault("reason", forbidden)
+
+    rem = _extract_remediation(normalized)
+    if rem or "remediation" in normalized or "remediation_atom" in normalized:
+        normalized.setdefault("remediation", rem)
+        normalized.setdefault("remediation_atom", rem)
+
+    return normalized
+
+
+def verify_trap_fixtures(
+    registry_path: Path,
+    include_candidates: bool = True,
+    require_prescriptive_on_promoted: bool = True,
+) -> Tuple[bool, List[str], int]:
+    """Verify regex patterns, fixtures, and promoted remediation rules across a registry."""
+    reg_path = Path(registry_path)
+    if not reg_path.exists():
+        return False, [f"Registry not found: {reg_path}"], 0
+
+    try:
+        data = json.loads(reg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+        return False, [f"Failed to read/parse {reg_path}: {exc}"], 0
+
+    if not isinstance(data, dict) or not isinstance(data.get("traps"), list):
+        return False, [f"Invalid trap registry structure in {reg_path}: missing 'traps' list."], 0
+
+    raw_traps = [t for t in data["traps"] if isinstance(t, dict)]
+    if not include_candidates:
+        traps = [t for t in raw_traps if t.get("status") == "promoted"]
+    else:
+        traps = raw_traps
+
+    errors: List[str] = []
+    for trap in traps:
+        t_id = _extract_trap_id(trap) or "UNKNOWN"
+        pattern = str(trap.get("trigger_pattern") or "")
+        fixtures = trap.get("fixtures") if isinstance(trap.get("fixtures"), dict) else {}
+        pos = str(fixtures.get("positive") or "")
+        neg = str(fixtures.get("negative") or "")
+
+        if not pattern:
+            errors.append(f"[{t_id}] Missing trigger_pattern.")
+        elif not pos:
+            errors.append(f"[{t_id}] Missing positive fixture.")
+        elif not neg:
+            errors.append(f"[{t_id}] Missing negative fixture.")
+        else:
+            match_mode = str(trap.get("match_mode") or "line")
+            valid, msg = validate_trap_payload(pattern, pos, neg, match_mode=match_mode)
+            if not valid:
+                errors.append(f"[{t_id}] Fixture validation failed: {msg}")
+
+        if require_prescriptive_on_promoted and trap.get("status") == "promoted":
+            rem = _extract_remediation(trap)
+            if not is_prescriptive_remediation(rem):
+                errors.append(
+                    f"[{t_id}] Promoted trap remediation is not prescriptive (>= 20 chars, non-stub): {rem!r}"
+                )
+
+    return len(errors) == 0, errors, len(traps)
+
+
+def load_promoted_traps(
+    registry_path: Path,
+    include_candidates: bool = False,
+) -> List[Dict[str, Any]]:
+    """Load and normalize traps from registry_path filtered by status."""
+    reg_path = Path(registry_path)
+    if not reg_path.exists():
+        return []
+    try:
+        data = json.loads(reg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+        print(f"[ERROR] Failed to load registry {reg_path}: {exc}", file=sys.stderr)
+        return []
+
+    if not isinstance(data, dict) or not isinstance(data.get("traps"), list):
+        return []
+
+    raw_traps = [t for t in data["traps"] if isinstance(t, dict)]
+    selected = [
+        t for t in (raw_traps if include_candidates else [t for t in raw_traps if t.get("status") == "promoted"])
+        if not _has_nested_quantifier_redos(str(t.get("trigger_pattern") or ""))
+    ]
+
+    return [normalize_trap_record(t) for t in selected]
+
+
+def _is_rust_ident_char(ch: str) -> bool:
+    return ch == "_" or ch.isalnum()
+
+
+def _scan_rust_quoted_string(content: str, idx: int, n: int) -> int:
+    while idx < n:
+        ch = content[idx]
+        if ch == "\\":
+            idx += 2
+        elif ch == '"':
+            return idx + 1
+        else:
+            idx += 1
+    return n
+
+
+def _scan_rust_raw_string(content: str, idx: int, hashes: int, n: int) -> int:
+    closing = '"' + ("#" * hashes)
+    pos = content.find(closing, idx)
+    if pos == -1:
+        return n
+    return pos + len(closing)
+
+
+def _skip_rust_non_code_token(content: str, idx: int, n: int) -> int:
+    """Advance past a Rust comment, string, raw/byte/C string, or char/byte literal."""
+    ch = content[idx]
+
+    if ch == "/" and idx + 1 < n:
+        nxt = content[idx + 1]
+        if nxt == "/":
+            nl = content.find("\n", idx + 2)
+            return n if nl == -1 else nl + 1
+        if nxt == "*":
+            depth = 1
+            j = idx + 2
+            while j < n and depth > 0:
+                if content[j] == "/" and j + 1 < n and content[j + 1] == "*":
+                    depth += 1
+                    j += 2
+                elif content[j] == "*" and j + 1 < n and content[j + 1] == "/":
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            return j
+
+    if ch == '"':
+        return _scan_rust_quoted_string(content, idx + 1, n)
+
+    if idx == 0 or not _is_rust_ident_char(content[idx - 1]):
+        prefix_len = 0
+        if ch == "r":
+            prefix_len = 1
+        elif ch in ("b", "c") and idx + 1 < n and content[idx + 1] == "r":
+            prefix_len = 2
+
+        if prefix_len > 0:
+            j = idx + prefix_len
+            hashes = 0
+            while j < n and content[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and content[j] == '"':
+                return _scan_rust_raw_string(content, j + 1, hashes, n)
+
+        if ch in ("b", "c") and idx + 1 < n and content[idx + 1] == '"':
+            return _scan_rust_quoted_string(content, idx + 2, n)
+
+        if ch == "b" and idx + 1 < n and content[idx + 1] == "'":
+            m = _RUST_CHAR_LITERAL_RE.match(content, idx + 1)
+            if m is not None:
+                return m.end()
+
+    if ch == "'":
+        m = _RUST_CHAR_LITERAL_RE.match(content, idx)
+        if m is not None:
+            return m.end()
+
+    return idx
+
+
+def _skip_rust_trivia(content: str, idx: int, n: int) -> int:
+    while idx < n:
+        if content[idx].isspace():
+            idx += 1
+            continue
+        if content[idx] == "/" and idx + 1 < n and content[idx + 1] in ("/", "*"):
+            nxt = _skip_rust_non_code_token(content, idx, n)
+            if nxt > idx:
+                idx = nxt
+                continue
+        break
+    return idx
+
+
+def _tokenize_rust_cfg_predicate(pred: str) -> List[Tuple[str, str]]:
+    tokens: List[Tuple[str, str]] = []
+    i = 0
+    n = len(pred)
+    while i < n:
+        if pred[i].isspace():
+            i += 1
+            continue
+        if pred[i] == "/" and i + 1 < n and pred[i + 1] in ("/", "*"):
+            i = _skip_rust_non_code_token(pred, i, n)
+            continue
+        nxt = _skip_rust_non_code_token(pred, i, n)
+        if nxt > i:
+            tokens.append(("LIT", pred[i:nxt]))
+            i = nxt
+            continue
+        ch = pred[i]
+        if ch == "_" or ch.isalpha():
+            j = i + 1
+            while j < n and _is_rust_ident_char(pred[j]):
+                j += 1
+            tokens.append(("IDENT", pred[i:j]))
+            i = j
+            continue
+        if ch in ("(", ")", ",", "="):
+            tokens.append((ch, ch))
+        else:
+            tokens.append(("OTHER", ch))
+        i += 1
+    return tokens
+
+
+def _skip_cfg_item_tail(tokens: Sequence[Tuple[str, str]], pos: int) -> int:
+    depth = 0
+    n = len(tokens)
+    while pos < n:
+        kind = tokens[pos][0]
+        if kind == "(":
+            depth += 1
+        elif kind == ")":
+            if depth == 0:
+                return pos
+            depth -= 1
+        elif kind == "," and depth == 0:
+            return pos
+        pos += 1
+    return pos
+
+
+def _parse_cfg_predicate_item(tokens: Sequence[Tuple[str, str]], pos: int) -> Tuple[bool, int]:
+    n = len(tokens)
+    if pos >= n or tokens[pos][0] != "IDENT":
+        return False, _skip_cfg_item_tail(tokens, pos)
+
+    name = tokens[pos][1]
+    pos += 1
+
+    if pos < n and tokens[pos][0] == "(":
+        pos += 1
+        arg_results: List[bool] = []
+        while pos < n and tokens[pos][0] != ")":
+            arg_ok, pos = _parse_cfg_predicate_item(tokens, pos)
+            arg_results.append(arg_ok)
+            if pos < n and tokens[pos][0] == ",":
+                pos += 1
+            elif pos < n and tokens[pos][0] != ")":
+                pos = _skip_cfg_item_tail(tokens, pos)
+                if pos < n and tokens[pos][0] == ",":
+                    pos += 1
+        if pos < n and tokens[pos][0] == ")":
+            pos += 1
+        if pos < n and tokens[pos][0] not in (",", ")"):
+            return False, _skip_cfg_item_tail(tokens, pos)
+        if name == "all":
+            return any(arg_results), pos
+        return False, pos
+
+    if pos < n and tokens[pos][0] == "=":
+        return False, _skip_cfg_item_tail(tokens, pos)
+
+    if pos < n and tokens[pos][0] not in (",", ")"):
+        return False, _skip_cfg_item_tail(tokens, pos)
+
+    return name == "test", pos
+
+
+def _cfg_predicate_targets_test(pred: str) -> bool:
+    tokens = _tokenize_rust_cfg_predicate(pred)
+    if not tokens:
+        return False
+    matched, pos = _parse_cfg_predicate_item(tokens, 0)
+    return matched and pos == len(tokens)
+
+
+def _match_cfg_test_attribute(content: str, hash_idx: int, n: int) -> Optional[int]:
+    j = _skip_rust_trivia(content, hash_idx + 1, n)
+    if j >= n or content[j] != "[":
+        return None
+    j = _skip_rust_trivia(content, j + 1, n)
+    if not content.startswith("cfg", j):
+        return None
+    ident_end = j + 3
+    if ident_end < n and _is_rust_ident_char(content[ident_end]):
+        return None
+    j = _skip_rust_trivia(content, ident_end, n)
+    if j >= n or content[j] != "(":
+        return None
+
+    pred_start = j + 1
+    j = pred_start
+    paren_depth = 1
+    while j < n and paren_depth > 0:
+        nxt = _skip_rust_non_code_token(content, j, n)
+        if nxt > j:
+            j = nxt
+            continue
+        ch = content[j]
+        if ch == "(":
+            paren_depth += 1
+        elif ch == ")":
+            paren_depth -= 1
+            if paren_depth == 0:
+                break
+        j += 1
+
+    if paren_depth != 0:
+        return None
+
+    pred_end = j
+    j = _skip_rust_trivia(content, j + 1, n)
+    if j >= n or content[j] != "]":
+        return None
+
+    if not _cfg_predicate_targets_test(content[pred_start:pred_end]):
+        return None
+
+    return j + 1
+
+
+def _find_rust_cfg_test_span_end(content: str, idx: int, n: int) -> Optional[int]:
+    paren_depth = 0
+    brace_depth = 0
+    bracket_depth = 0
+    entered_brace = False
+
+    while idx < n:
+        nxt = _skip_rust_non_code_token(content, idx, n)
+        if nxt > idx:
+            idx = nxt
+            continue
+
+        ch = content[idx]
+        if not entered_brace:
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                if paren_depth > 0:
+                    paren_depth -= 1
+            elif ch == "[":
+                bracket_depth += 1
+            elif ch == "]":
+                if bracket_depth > 0:
+                    bracket_depth -= 1
+            elif ch == ";" and brace_depth == 0 and paren_depth == 0 and bracket_depth == 0:
+                return idx + 1
+            elif ch == "{":
+                if paren_depth == 0 and bracket_depth == 0 and brace_depth == 0:
+                    entered_brace = True
+                brace_depth += 1
+            elif ch == "}":
+                if brace_depth == 0 and paren_depth == 0 and bracket_depth == 0:
+                    return idx
+                if brace_depth > 0:
+                    brace_depth -= 1
+        else:
+            if ch == "{":
+                brace_depth += 1
+            elif ch == "}":
+                brace_depth -= 1
+                if brace_depth == 0:
+                    return idx + 1
+        idx += 1
+
+    return n if entered_brace else None
+
+
+def _mask_rust_cfg_test_blocks(content: str) -> str:
+    """Replace #[cfg(test)] / #[cfg(all(..., test, ...))] spans with ASCII spaces, preserving newlines."""
+    if "#" not in content or "cfg" not in content:
+        return content
+
+    n = len(content)
+    chunks: List[str] = []
+    last_emit = 0
+    i = 0
+
+    while i < n:
+        nxt = _skip_rust_non_code_token(content, i, n)
+        if nxt > i:
+            i = nxt
+            continue
+
+        if content[i] == "#":
+            attr_end = _match_cfg_test_attribute(content, i, n)
+            if attr_end is not None:
+                span_end = _find_rust_cfg_test_span_end(content, attr_end, n)
+                if span_end is not None:
+                    if i > last_emit:
+                        chunks.append(content[last_emit:i])
+                    chunks.append(
+                        "".join(ch if ch in ("\n", "\r") else " " for ch in content[i:span_end])
+                    )
+                    last_emit = span_end
+                    i = span_end
+                    continue
+                i = attr_end
+                continue
+
+        i += 1
+
+    if not chunks:
+        return content
+    if last_emit < n:
+        chunks.append(content[last_emit:])
+    return "".join(chunks)
+
+
+def audit_content_for_traps(
+    content: str,
+    traps: Sequence[Mapping[str, Any]],
+    file_path: str = "",
+    repo_root: Optional[Path] = None,
+    extra_pruned_dirs: Sequence[str] = (),
+    extra_pruned_rel_prefixes: Sequence[str] = (),
+    sentinel_files: Sequence[str] = (),
+    excluded_filenames: Sequence[str] = DEFAULT_EXCLUDED_FILENAMES,
+) -> List[Dict[str, Any]]:
+    """Scan text content against active traps with segment-aware glob and multiline support."""
+    violations: List[Dict[str, Any]] = []
+    lines = content.splitlines()
+    f_path = Path(file_path) if file_path else None
+    _masked_content: Optional[str] = None
+    _masked_lines: Optional[List[str]] = None
+
+    for trap in traps:
+        raw_globs = trap.get("target_globs")
+        target_globs: Sequence[str] = raw_globs if isinstance(raw_globs, list) else ()
+        if f_path is not None and not is_target_applicable(
+            f_path,
+            target_globs,
+            repo_root=repo_root,
+            extra_pruned_dirs=extra_pruned_dirs,
+            extra_pruned_rel_prefixes=extra_pruned_rel_prefixes,
+            sentinel_files=sentinel_files,
+            excluded_filenames=excluded_filenames,
+        ):
+            continue
+
+        pattern = str(trap.get("trigger_pattern") or "")
+        match_mode = str(trap.get("match_mode") or "line")
+        compiled = _safe_compile_trap_regex(pattern, match_mode)
+        if compiled is None:
+            continue
+
+        is_rust_target = (
+            (f_path is not None and f_path.suffix.lower() == ".rs")
+            or (
+                f_path is None
+                and any(
+                    str(g).strip().lower().endswith(".rs")
+                    for g in target_globs
+                    if not str(g).strip().startswith("!")
+                )
+            )
+        )
+        negates_tests = any(
+            str(g).strip().startswith("!")
+            and ("test" in str(g).lower() or "bench" in str(g).lower())
+            for g in target_globs
+        )
+        if is_rust_target and negates_tests:
+            if _masked_content is None:
+                _masked_content = _mask_rust_cfg_test_blocks(content)
+            scan_content = _masked_content
+            if match_mode != "multiline":
+                if _masked_lines is None:
+                    _masked_lines = lines if _masked_content == content else _masked_content.splitlines()
+                scan_lines = _masked_lines
+            else:
+                scan_lines = lines
+        else:
+            scan_content = content
+            scan_lines = lines
+
+        trap_id = _extract_trap_id(trap) or "TRAP-UNKNOWN"
+        title = str(trap.get("title") or "")
+        domain = str(trap.get("domain") or "")
+        forbidden = _extract_forbidden(trap)
+        remediation = _extract_remediation(trap)
+
+        if match_mode == "multiline":
+            for match in compiled.finditer(scan_content):
+                line_no = scan_content.count("\n", 0, match.start()) + 1
+                raw_match = content[match.start():match.end()]
+                snippet = re.sub(r"\s+", " ", raw_match).strip()[:100]
+                violations.append({
+                    "trap_id": trap_id,
+                    "title": title,
+                    "domain": domain,
+                    "forbidden": forbidden,
+                    "remediation": remediation,
+                    "file": file_path,
+                    "line": line_no,
+                    "snippet": snippet,
+                })
+        else:
+            for line_no, line in enumerate(scan_lines, 1):
+                if compiled.search(line):
+                    orig_line = lines[line_no - 1] if 0 <= line_no - 1 < len(lines) else line
+                    violations.append({
+                        "trap_id": trap_id,
+                        "title": title,
+                        "domain": domain,
+                        "forbidden": forbidden,
+                        "remediation": remediation,
+                        "file": file_path,
+                        "line": line_no,
+                        "snippet": orig_line.strip()[:100],
+                    })
+
+    return violations
+
+
+def audit_file(
+    file_path: Path,
+    traps: Sequence[Mapping[str, Any]],
+    repo_root: Optional[Path] = None,
+    extra_pruned_dirs: Sequence[str] = (),
+    extra_pruned_rel_prefixes: Sequence[str] = (),
+    sentinel_files: Sequence[str] = (),
+    excluded_filenames: Sequence[str] = DEFAULT_EXCLUDED_FILENAMES,
+    max_file_size: int = MAX_FILE_SIZE,
+) -> List[Dict[str, Any]]:
+    """Audit a single file on disk against traps."""
+    f_path = Path(file_path)
+    if f_path.name in set(excluded_filenames) or _is_link_or_junction(f_path):
+        return []
+    try:
+        if f_path.stat().st_size > max_file_size:
+            return []
+        content = f_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return []
+
+    return audit_content_for_traps(
+        content,
+        traps,
+        str(f_path),
+        repo_root=repo_root,
+        extra_pruned_dirs=extra_pruned_dirs,
+        extra_pruned_rel_prefixes=extra_pruned_rel_prefixes,
+        sentinel_files=sentinel_files,
+        excluded_filenames=excluded_filenames,
+    )
+
+
+def _extract_trap_meta(trap: Mapping[str, Any]) -> Tuple[str, str, str, str, str]:
+    """Return normalized (trap_id, title, domain, forbidden, remediation) tuple."""
+    return (
+        _extract_trap_id(trap),
+        str(trap.get("title") or ""),
+        str(trap.get("domain") or ""),
+        _extract_forbidden(trap),
+        _extract_remediation(trap),
+    )
+
+
+def _fast_scan_hooks() -> Dict[str, Any]:
+    return {
+        "compile_regex": _safe_compile_trap_regex,
+        "compile_glob": compile_glob_regex,
+        "extract_meta": _extract_trap_meta,
+        "mask_rust": _mask_rust_cfg_test_blocks,
+    }
+
+
+def _build_walk_opts(scan_opts: Mapping[str, Any]) -> Dict[str, Any]:
+    extensions = scan_opts.get("extensions", POLYGLOT_EXTENSIONS)
+    extra_pruned_dirs = scan_opts.get("extra_pruned_dirs", ())
+    extra_pruned_rel_prefixes = scan_opts.get("extra_pruned_rel_prefixes", ())
+    sentinel_files = scan_opts.get("sentinel_files", ())
+    excluded_filenames = scan_opts.get("excluded_filenames", DEFAULT_EXCLUDED_FILENAMES)
+    max_file_size = int(scan_opts.get("max_file_size", MAX_FILE_SIZE))
+    excluded_paths = scan_opts.get("excluded_paths", ())
+
+    pruned_lower = {d.lower() for d in DEFAULT_PRUNED_DIRS}
+    if extra_pruned_dirs:
+        pruned_lower.update(d.lower() for d in extra_pruned_dirs)
+    norm_exts = (
+        frozenset(ext.lower() if ext.startswith(".") else f".{ext.lower()}" for ext in extensions)
+        if extensions is not None
+        else None
+    )
+    excluded_resolved: set[Path] = set()
+    for ep in excluded_paths:
+        ep_path = Path(ep)
+        try:
+            excluded_resolved.add(ep_path.resolve())
+        except OSError:
+            excluded_resolved.add(ep_path)
+    return {
+        "pruned_lower": pruned_lower,
+        "norm_prefixes": _normalize_rel_prefixes(extra_pruned_rel_prefixes),
+        "sentinels": frozenset(sentinel_files),
+        "excluded_names": frozenset(excluded_filenames),
+        "exts": norm_exts,
+        "max_size": max_file_size,
+        "excluded_resolved": excluded_resolved,
+    }
+
+
+def scan_paths_with_cache(
+    paths: Sequence[Path | str],
+    traps: Sequence[Mapping[str, Any]],
+    scan_opts: Mapping[str, Any],
+) -> Tuple[int, List[Dict[str, Any]]]:
+    """Scan paths using precompiled traps, scandir pruning, and optional fail-closed cache."""
+    from stigmerig.traps_cache import fast_scan_paths
+
+    walk_opts = _build_walk_opts(scan_opts)
+    return fast_scan_paths(
+        paths,
+        traps,
+        scan_opts.get("repo_root"),
+        _fast_scan_hooks(),
+        walk_opts,
+        cache_opts=scan_opts.get("cache_opts"),
+    )
+
+
+def scan_paths(
+    paths: Sequence[Path | str],
+    traps: Sequence[Mapping[str, Any]],
+    extensions: Optional[Iterable[str]] = POLYGLOT_EXTENSIONS,
+    extra_pruned_dirs: Sequence[str] = (),
+    extra_pruned_rel_prefixes: Sequence[str] = (),
+    sentinel_files: Sequence[str] = (),
+    repo_root: Optional[Path] = None,
+    excluded_filenames: Sequence[str] = DEFAULT_EXCLUDED_FILENAMES,
+    max_file_size: int = MAX_FILE_SIZE,
+    excluded_paths: Sequence[Path | str] = (),
+) -> Tuple[int, List[Dict[str, Any]]]:
+    """Scan a sequence of files or directories and return (scanned_count, violations)."""
+    return scan_paths_with_cache(
+        paths,
+        traps,
+        {
+            "extensions": extensions,
+            "extra_pruned_dirs": extra_pruned_dirs,
+            "extra_pruned_rel_prefixes": extra_pruned_rel_prefixes,
+            "sentinel_files": sentinel_files,
+            "repo_root": repo_root,
+            "excluded_filenames": excluded_filenames,
+            "max_file_size": max_file_size,
+            "excluded_paths": excluded_paths,
+        },
+    )
+
+
+def _read_registry_unlocked(target_path: Path) -> Dict[str, Any]:
+    if not target_path.exists():
+        return {"version": "1.0.0", "traps": []}
+    raw = json.loads(target_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Invalid trap registry root in {target_path}: expected JSON object.")
+    traps = raw.get("traps")
+    if traps is None:
+        raw["traps"] = []
+    elif not isinstance(traps, list):
+        raise ValueError(f"Invalid 'traps' field in {target_path}: expected JSON array.")
+    raw.setdefault("version", "1.0.0")
+    return raw
+
+
+def _is_tier_a_registry(target_path: Path, existing_traps: Sequence[Mapping[str, Any]]) -> bool:
+    if target_path.name == "Trap_Invariants.json":
+        return False
+    if target_path.name == "traps.json":
+        return True
+    return any("id" in t and "trap_id" not in t for t in existing_traps if isinstance(t, Mapping))
+
+
+def _next_trap_id(existing_traps: Sequence[Mapping[str, Any]]) -> str:
+    max_num = 0
+    for entry in existing_traps:
+        if not isinstance(entry, Mapping):
+            continue
+        for candidate_id in (entry.get("trap_id"), entry.get("id")):
+            if not candidate_id:
+                continue
+            m = _TRAP_NUM_PATTERN.match(str(candidate_id))
+            if m:
+                max_num = max(max_num, int(m.group(1)))
+    return f"TRAP-{max_num + 1:03d}"
+
+
+def _safe_positive_int(raw_val: Any, default: int = 1) -> int:
+    if isinstance(raw_val, bool):
+        return default
+    if isinstance(raw_val, int) and raw_val >= 0:
+        return raw_val
+    if isinstance(raw_val, float) and math.isfinite(raw_val) and raw_val >= 0:
+        return int(raw_val)
+    return default
+
+
+def _merge_source_traces(entry: Mapping[str, Any], new_trace: str) -> List[str]:
+    raw_traces = entry.get("source_traces")
+    traces: List[str] = []
+    if isinstance(raw_traces, list):
+        for item in raw_traces:
+            s_item = str(item).strip()
+            if s_item and s_item not in traces:
+                traces.append(s_item)
+    else:
+        seed = str(entry.get("source_trace") or "").strip()
+        if seed:
+            traces.append(seed)
+
+    clean_new = new_trace.strip()
+    if clean_new and clean_new not in traces:
+        traces.append(clean_new)
+    return traces[-10:]
+
+
+def _apply_remediation_in_place(entry: Dict[str, Any], remediation_val: str, *, tier_a: bool) -> None:
+    has_rem = "remediation" in entry
+    has_atom = "remediation_atom" in entry
+    if has_rem and not has_atom:
+        entry["remediation"] = remediation_val
+    elif has_atom and not has_rem:
+        entry["remediation_atom"] = remediation_val
+    elif tier_a:
+        entry["remediation"] = remediation_val
+        if has_atom:
+            entry["remediation_atom"] = remediation_val
+    else:
+        entry["remediation_atom"] = remediation_val
+        if has_rem:
+            entry["remediation"] = remediation_val
+
+
+def register_trap(
+    domain: str,
+    title: str,
+    pattern: str,
+    forbidden: str,
+    source_trace: str,
+    pos_fixture: str,
+    neg_fixture: str,
+    remediation: str = "",
+    status: str = "candidate",
+    target_globs: Optional[List[str]] = None,
+    match_mode: str = "line",
+    trap_id: Optional[str] = None,
+    registry_path: Optional[Path] = None,
+    enforce_prescriptive_remediation: bool = False,
+) -> Dict[str, Any]:
+    """Validate and register or deduplicate a trap invariant with lockfile protection."""
+    target_path = resolve_traps_registry_path(registry_path)
+
+    if match_mode not in ("line", "multiline"):
+        raise ValueError(f"Invalid match_mode: '{match_mode}'. Must be 'line' or 'multiline'.")
+    if status not in ("candidate", "promoted", "dismissed"):
+        raise ValueError(f"Invalid status: '{status}'. Must be 'candidate', 'promoted', or 'dismissed'.")
+
+    valid, err_msg = validate_trap_payload(pattern, pos_fixture, neg_fixture, match_mode=match_mode)
+    if not valid:
+        raise ValueError(err_msg)
+
+    if enforce_prescriptive_remediation and not is_prescriptive_remediation(remediation):
+        raise ValueError(
+            "Remediation must be prescriptive (>= 20 chars, non-placeholder, and not a bare ATOM-ID)."
+        )
+
+    today = datetime.date.today().isoformat()
+    norm_pattern = pattern.strip().lower()
+    norm_title = re.sub(r"\s+", " ", title.strip().lower())
+
+    with trap_file_lock(target_path):
+        data = _read_registry_unlocked(target_path)
+        existing_traps: List[Dict[str, Any]] = [t for t in data["traps"] if isinstance(t, dict)]
+        tier_a = _is_tier_a_registry(target_path, existing_traps)
+
+        for entry in existing_traps:
+            if str(entry.get("status") or "").strip().lower() == "dismissed":
+                continue
+            existing_pat = str(entry.get("trigger_pattern") or "").strip().lower()
+            existing_title = re.sub(
+                r"\s+",
+                " ",
+                str(entry.get("title") or entry.get("reason") or "").strip().lower(),
+            )
+            if existing_pat == norm_pattern or existing_title == norm_title:
+                entry["occurrences"] = _safe_positive_int(entry.get("occurrences"), 1) + 1
+                entry["last_seen_at"] = today
+                entry["source_traces"] = _merge_source_traces(entry, source_trace)
+                entry["source_trace"] = source_trace
+                if target_globs is not None:
+                    entry["target_globs"] = list(target_globs)
+                if match_mode != "line":
+                    entry["match_mode"] = match_mode
+                if remediation:
+                    _apply_remediation_in_place(entry, remediation, tier_a=tier_a)
+                data["traps"] = existing_traps
+                _atomic_write_text(target_path, json.dumps(data, indent=2) + "\n")
+                return normalize_trap_record(entry)
+
+        if trap_id:
+            for entry in existing_traps:
+                if _extract_trap_id(entry) == trap_id:
+                    raise ValueError(
+                        f"Trap ID collision: {trap_id} is already in use by '{entry.get('title')}'."
+                    )
+            assigned_id = trap_id
+        else:
+            assigned_id = _next_trap_id(existing_traps)
+
+        rem_value = remediation or "N/A"
+        if tier_a:
+            new_entry: Dict[str, Any] = {
+                "id": assigned_id,
+                "trap_id": assigned_id,
+                "domain": domain,
+                "title": title,
+                "reason": forbidden,
+                "forbidden_claim_or_action": forbidden,
+                "trigger_pattern": pattern,
+                "remediation": rem_value,
+                "remediation_atom": rem_value,
+                "source_trace": source_trace,
+                "source_traces": [source_trace] if source_trace else [],
+                "occurrences": 1,
+                "status": status,
+                "fixtures": {
+                    "positive": pos_fixture,
+                    "negative": neg_fixture,
+                },
+            }
+        else:
+            new_entry = {
+                "trap_id": assigned_id,
+                "domain": domain,
+                "title": title,
+                "trigger_pattern": pattern,
+                "forbidden_claim_or_action": forbidden,
+                "remediation_atom": rem_value,
+                "source_trace": source_trace,
+                "source_traces": [source_trace] if source_trace else [],
+                "occurrences": 1,
+                "status": status,
+                "fixtures": {
+                    "positive": pos_fixture,
+                    "negative": neg_fixture,
+                },
+            }
+
+        if target_globs:
+            new_entry["target_globs"] = list(target_globs)
+        if match_mode != "line":
+            new_entry["match_mode"] = match_mode
+        if status == "promoted":
+            new_entry["promoted_at"] = today
+
+        existing_traps.append(new_entry)
+        data["traps"] = existing_traps
+        _atomic_write_text(target_path, json.dumps(data, indent=2) + "\n")
+        return normalize_trap_record(new_entry)
+
+
+def promote_trap(
+    trap_id: str,
+    registry_path: Optional[Path] = None,
+    pattern: Optional[str] = None,
+    pos_fixture: Optional[str] = None,
+    neg_fixture: Optional[str] = None,
+    remediation: Optional[str] = None,
+    target_globs: Optional[List[str]] = None,
+    match_mode: Optional[str] = None,
+    domain: Optional[str] = None,
+    title: Optional[str] = None,
+    forbidden: Optional[str] = None,
+    enforce_prescriptive: bool = True,
+) -> bool:
+    """Promote a candidate trap invariant in-place while preserving provenance traces."""
+    target_path = resolve_traps_registry_path(registry_path)
+    if not target_path.exists():
+        raise FileNotFoundError(f"Registry not found: {target_path}")
+
+    clean_id = trap_id.strip()
+    today = datetime.date.today().isoformat()
+
+    with trap_file_lock(target_path):
+        data = _read_registry_unlocked(target_path)
+        existing_traps: List[Dict[str, Any]] = [t for t in data["traps"] if isinstance(t, dict)]
+        tier_a = _is_tier_a_registry(target_path, existing_traps)
+
+        matched: Optional[Dict[str, Any]] = None
+        for entry in existing_traps:
+            if _extract_trap_id(entry) == clean_id:
+                matched = entry
+                break
+
+        if matched is None:
+            return False
+
+        eff_mode = match_mode if match_mode is not None else str(matched.get("match_mode") or "line")
+        if eff_mode not in ("line", "multiline"):
+            raise ValueError(f"Invalid match_mode: '{eff_mode}'. Must be 'line' or 'multiline'.")
+
+        eff_pattern = pattern if pattern is not None else str(matched.get("trigger_pattern") or "")
+        raw_fixtures = matched.get("fixtures")
+        fix_dict = raw_fixtures if isinstance(raw_fixtures, dict) else {}
+        eff_pos = pos_fixture if pos_fixture is not None else str(fix_dict.get("positive") or "")
+        eff_neg = neg_fixture if neg_fixture is not None else str(fix_dict.get("negative") or "")
+        eff_rem = remediation if remediation is not None else _extract_remediation(matched)
+
+        if not eff_pattern:
+            raise ValueError(f"Cannot promote {clean_id}: missing trigger_pattern.")
+        if not eff_pos or not eff_neg:
+            raise ValueError(f"Cannot promote {clean_id}: positive and negative fixtures are required.")
+
+        valid, err_msg = validate_trap_payload(eff_pattern, eff_pos, eff_neg, match_mode=eff_mode)
+        if not valid:
+            raise ValueError(f"Cannot promote {clean_id}: {err_msg}")
+
+        if enforce_prescriptive and not is_prescriptive_remediation(eff_rem):
+            raise ValueError(
+                f"Cannot promote {clean_id}: remediation must be prescriptive (>= 20 chars, non-placeholder, not a bare ATOM-ID)."
+            )
+
+        matched["trigger_pattern"] = eff_pattern
+        matched["fixtures"] = {
+            "positive": eff_pos,
+            "negative": eff_neg,
+        }
+        if eff_rem:
+            _apply_remediation_in_place(matched, eff_rem, tier_a=tier_a or ("id" in matched and "trap_id" not in matched))
+
+        if domain is not None:
+            matched["domain"] = domain
+        if title is not None:
+            matched["title"] = title
+        if forbidden is not None:
+            if "forbidden_claim_or_action" in matched:
+                matched["forbidden_claim_or_action"] = forbidden
+            if "reason" in matched or "forbidden_claim_or_action" not in matched:
+                matched["reason"] = forbidden
+        if target_globs is not None:
+            matched["target_globs"] = list(target_globs)
+        if match_mode is not None:
+            if eff_mode != "line" or "match_mode" in matched:
+                matched["match_mode"] = eff_mode
+
+        if "promotion_candidate" in matched:
+            matched["promotion_candidate"] = False
+
+        matched["status"] = "promoted"
+        matched["promoted_at"] = today
+
+        data["traps"] = existing_traps
+        _atomic_write_text(target_path, json.dumps(data, indent=2) + "\n")
+        return True
+
+
+def dismiss_trap(
+    trap_id: str,
+    reason: str = "Operator dismissed",
+    registry_path: Optional[Path] = None,
+) -> bool:
+    """Dismiss a candidate or active trap invariant with lockfile protection."""
+    target_path = resolve_traps_registry_path(registry_path)
+    if not target_path.exists():
+        raise FileNotFoundError(f"Registry not found: {target_path}")
+
+    clean_id = trap_id.strip()
+    today = datetime.date.today().isoformat()
+
+    with trap_file_lock(target_path):
+        data = _read_registry_unlocked(target_path)
+        existing_traps: List[Dict[str, Any]] = [t for t in data["traps"] if isinstance(t, dict)]
+
+        found = False
+        for entry in existing_traps:
+            if _extract_trap_id(entry) == clean_id:
+                entry["status"] = "dismissed"
+                entry["dismiss_reason"] = reason
+                entry["dismissed_at"] = today
+                if "promotion_candidate" in entry:
+                    entry["promotion_candidate"] = False
+                found = True
+                break
+
+        if not found:
+            return False
+
+        data["traps"] = existing_traps
+        _atomic_write_text(target_path, json.dumps(data, indent=2) + "\n")
+        return True
+
+
+def _resolve_pack_templates(pack: str) -> Tuple[str, List[Dict[str, Any]]]:
+    """Resolve normalized pack name and trap templates for starter/opt-in pack or 'all'."""
+    norm_pack = pack.strip().lower()
+    all_packs = {**STARTER_TRAP_PACKS, **OPT_IN_TRAP_PACKS}
+    valid_packs = (*all_packs.keys(), "all")
+    if norm_pack not in valid_packs:
+        raise ValueError(f"Unknown starter pack: '{pack}'. Expected one of: {', '.join(valid_packs)}.")
+    if norm_pack == "all":
+        return norm_pack, [tpl for pack_items in STARTER_TRAP_PACKS.values() for tpl in pack_items]
+    return norm_pack, list(all_packs[norm_pack])
+
+
+def seed_starter_traps(
+    registry_path: Optional[Path] = None,
+    pack: str = "all",
+    status: str = "promoted",
+) -> List[Dict[str, Any]]:
+    """Seed opt-in polyglot starter trap packs idempotently into registry_path."""
+    target_path = resolve_traps_registry_path(registry_path)
+    if status not in ("candidate", "promoted"):
+        raise ValueError(f"Invalid starter status: '{status}'. Expected 'candidate' or 'promoted'.")
+    norm_pack, templates = _resolve_pack_templates(pack)
+
+    for tpl in templates:
+        t_id = tpl["trap_id"]
+        t_mode = str(tpl.get("match_mode") or "line")
+        valid, msg = validate_trap_payload(
+            tpl["trigger_pattern"],
+            tpl["fixtures"]["positive"],
+            tpl["fixtures"]["negative"],
+            match_mode=t_mode,
+        )
+        if not valid:
+            raise ValueError(f"Invalid starter trap {t_id}: {msg}")
+        if not is_prescriptive_remediation(tpl["remediation"]):
+            raise ValueError(f"Starter trap {t_id} lacks prescriptive remediation.")
+
+    today = datetime.date.today().isoformat()
+    seeded: List[Dict[str, Any]] = []
+
+    with trap_file_lock(target_path):
+        data = _read_registry_unlocked(target_path)
+        existing_traps: List[Dict[str, Any]] = [t for t in data["traps"] if isinstance(t, dict)]
+        tier_a = _is_tier_a_registry(target_path, existing_traps)
+
+        for tpl in templates:
+            tpl_id = tpl["trap_id"]
+            tpl_pat = tpl["trigger_pattern"].strip().lower()
+            tpl_title = re.sub(r"\s+", " ", tpl["title"].strip().lower())
+
+            matched: Optional[Dict[str, Any]] = None
+            for entry in existing_traps:
+                e_id = _extract_trap_id(entry)
+                e_pat = str(entry.get("trigger_pattern") or "").strip().lower()
+                e_title = re.sub(
+                    r"\s+",
+                    " ",
+                    str(entry.get("title") or entry.get("reason") or "").strip().lower(),
+                )
+                if e_id == tpl_id or (
+                    str(entry.get("status") or "").strip().lower() != "dismissed"
+                    and (e_pat == tpl_pat or e_title == tpl_title)
+                ):
+                    matched = entry
+                    break
+
+            if matched is not None:
+                seeded.append(normalize_trap_record(matched))
+                continue
+
+            source_ref = f"stigmerig:starter-pack:{norm_pack if norm_pack != 'all' else tpl['domain']}"
+            forbidden = tpl["forbidden_claim_or_action"]
+            rem = tpl["remediation"]
+            t_mode = str(tpl.get("match_mode") or "line")
+
+            if tier_a:
+                new_entry: Dict[str, Any] = {
+                    "id": tpl_id,
+                    "trap_id": tpl_id,
+                    "domain": tpl["domain"],
+                    "title": tpl["title"],
+                    "reason": forbidden,
+                    "forbidden_claim_or_action": forbidden,
+                    "trigger_pattern": tpl["trigger_pattern"],
+                    "remediation": rem,
+                    "remediation_atom": rem,
+                    "source_trace": source_ref,
+                    "source_traces": [source_ref],
+                    "occurrences": 1,
+                    "status": status,
+                    "target_globs": list(tpl["target_globs"]),
+                    "fixtures": {
+                        "positive": tpl["fixtures"]["positive"],
+                        "negative": tpl["fixtures"]["negative"],
+                    },
+                }
+            else:
+                new_entry = {
+                    "trap_id": tpl_id,
+                    "domain": tpl["domain"],
+                    "title": tpl["title"],
+                    "trigger_pattern": tpl["trigger_pattern"],
+                    "forbidden_claim_or_action": forbidden,
+                    "remediation_atom": rem,
+                    "source_trace": source_ref,
+                    "source_traces": [source_ref],
+                    "occurrences": 1,
+                    "status": status,
+                    "target_globs": list(tpl["target_globs"]),
+                    "fixtures": {
+                        "positive": tpl["fixtures"]["positive"],
+                        "negative": tpl["fixtures"]["negative"],
+                    },
+                }
+
+            if t_mode != "line":
+                new_entry["match_mode"] = t_mode
+            if status == "promoted":
+                new_entry["promoted_at"] = today
+
+            existing_traps.append(new_entry)
+            seeded.append(normalize_trap_record(new_entry))
+
+        data["traps"] = existing_traps
+        _atomic_write_text(target_path, json.dumps(data, indent=2) + "\n")
+
+    return seeded
+
+
+def _bad_trap_path_part(part: str) -> bool:
+    clean = part.rstrip(". ").lower()
+    return clean in {".git", ".env"} or clean.startswith(".env.")
+
+
+def _safe_ancestor_roots(rig_dir: Optional[Path] = None) -> set[Path]:
+    roots: set[Path] = set()
+    candidates: List[Path] = [Path(tempfile.gettempdir())]
+    try:
+        candidates.append(Path.cwd())
+    except OSError:
+        pass
+    if rig_dir is not None:
+        candidates.append(Path(rig_dir).parent)
+    for base in candidates:
+        roots.update((base, *base.parents))
+        try:
+            res = base.resolve()
+            roots.update((res, *res.parents))
+        except OSError:
+            continue
+    return roots
+
+
+def _resolve_validated_registry_path(
+    raw_registry: Optional[str | os.PathLike[str]],
+    rig_dir: Optional[Path] = None,
+) -> Path:
+    """Validate and resolve a trap registry path against traversal, link, and secret guards."""
+    eff_rig = Path(rig_dir) if rig_dir is not None else resolve_traps_registry_path(None).parent
+    safe_ancs = _safe_ancestor_roots(eff_rig)
+
+    if raw_registry is None:
+        target = eff_rig / "traps.json"
+        abs_target = Path(os.path.abspath(str(target)))
+        if _is_link_or_junction(target) or _is_link_or_junction(abs_target):
+            raise ValueError(f"Registry path '{target}' must not be a symlink or junction")
+        if any(
+            _is_link_or_junction(anc)
+            for anc in (*target.parents, *abs_target.parents)
+            if anc not in safe_ancs
+        ):
+            raise ValueError(f"Registry path '{target}' must not traverse a symlink or junction")
+        if target.exists() and target.is_dir():
+            raise IsADirectoryError(f"Registry path '{target}' is an existing directory")
+        return abs_target
+
+    raw_str = str(os.fspath(raw_registry))
+    if not raw_str.strip() or "\x00" in raw_str or any(not c.isprintable() for c in raw_str):
+        raise ValueError("--registry path must not be empty, whitespace, or contain control characters")
+
+    target = Path(raw_str)
+    abs_target = Path(os.path.abspath(raw_str))
+    if _is_link_or_junction(target) or _is_link_or_junction(abs_target):
+        raise ValueError(f"Registry path '{target}' must not be a symlink or junction")
+    if any(
+        _is_link_or_junction(anc)
+        for anc in (*target.parents, *abs_target.parents)
+        if anc not in safe_ancs
+    ):
+        raise ValueError(f"Registry path '{target}' must not traverse a symlink or junction")
+
+    resolved = target.resolve()
+    parent_resolved = target.parent.resolve()
+    checked_paths = (
+        target,
+        abs_target,
+        resolved,
+        parent_resolved,
+        *(anc.resolve() for anc in target.parents),
+    )
+    if any(_bad_trap_path_part(part) for cand in checked_paths for part in cand.parts):
+        raise ValueError(f"Registry path '{target}' must not target or traverse '.git' or '.env' paths")
+    if resolved.name.lower().startswith(("queue.db", "audit.db")):
+        raise ValueError(f"Registry path '{target}' must not target StigmeRig SQLite databases")
+    if target.exists() and target.is_dir():
+        raise IsADirectoryError(f"Registry path '{target}' is an existing directory")
+    if any(
+        (anc.exists() or _is_link_or_junction(anc)) and not anc.is_dir()
+        for anc in (*target.parents, *abs_target.parents, *resolved.parents)
+    ):
+        raise ValueError(f"Registry path '{target}' traverses an existing non-directory file")
+    return resolved
+
+
+__all__ = [
+    "DEFAULT_EXCLUDED_FILENAMES",
+    "DEFAULT_PRUNED_DIRS",
+    "MAX_FILE_SIZE",
+    "MAX_PATTERN_LENGTH",
+    "OPT_IN_TRAP_PACKS",
+    "POLYGLOT_EXTENSIONS",
+    "STARTER_TRAP_PACKS",
+    "audit_content_for_traps",
+    "audit_file",
+    "collect_scannable_files",
+    "compile_glob_regex",
+    "dismiss_trap",
+    "is_prescriptive_remediation",
+    "is_target_applicable",
+    "load_promoted_traps",
+    "normalize_trap_record",
+    "promote_trap",
+    "register_trap",
+    "resolve_traps_registry_path",
+    "scan_paths",
+    "seed_starter_traps",
+    "trap_file_lock",
+    "validate_trap_payload",
+    "verify_trap_fixtures",
+]

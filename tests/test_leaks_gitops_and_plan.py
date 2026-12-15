@@ -205,3 +205,68 @@ def test_plan_advancement_doc_lock_and_init_l0_budget(tmp_path: Path) -> None:
     assert proc_ok.returncode == 0
     proc_fail = _run_cli(["--rig-dir", str(rig.rig_dir), "init", "--check", "--max-lines", "2"], cwd=ws)
     assert proc_fail.returncode == 1
+
+    hydrated = plan._hydrate_spec_context(
+        ["`first.py`\n" + ("alpha " * 30), "`second.py`\n### Omitted Section Header\n" + ("beta " * 30)],
+        ["first.py", "second.py"],
+        ["Explicit line"],
+        max_chars=120,
+    )
+    assert hydrated is not None
+    assert "SPEC TRUNCATED at 120 chars" in hydrated
+    assert "omitted sections: ### Omitted Section Header" in hydrated
+
+
+def test_plan_wip_cap_config_cli_and_refocus(tmp_path: Path) -> None:
+    """Verify opt-in rig.json max_active_plans validation, `stigmerig plan wip`, and refocus surfacing."""
+    ws = tmp_path / "wip_ws"
+    rig_dir = ws / ".stigmerig"
+    plans_dir = ws / "docs" / "plans"
+    plans_dir.mkdir(parents=True)
+    rig = sr_db.StigmeRigDB(rig_dir=rig_dir)
+    rig.init_rig(scaffold_icm=False)
+
+    # Default opt-in disabled (max_active_plans is None)
+    default_res = plan.check_active_plans_wip(rig_dir)
+    assert default_res["ok"] is True
+    assert default_res["max_active_plans"] is None
+
+    # Invalid config values rejected
+    rig_json = rig_dir / "rig.json"
+    rig_json.write_text(json.dumps({"max_active_plans": 0}), encoding="utf-8")
+    with pytest.raises(ValueError, match="max_active_plans"):
+        sr_db.load_rig_config(rig_dir)
+
+    # Valid opt-in cap = 2
+    rig_json.write_text(json.dumps({"plans_dir": "docs/plans", "max_active_plans": 2}), encoding="utf-8")
+    for fname in ("PLAN-one.md", "PLAN-two.md", "SPK-spike.md", "LRN-notes.md", "README.md"):
+        (plans_dir / fname).write_text("# Plan\n", encoding="utf-8")
+    completed = plans_dir / "completed"
+    completed.mkdir()
+    (completed / "PLAN-archived.md").write_text("# Done\n", encoding="utf-8")
+
+    proc_ok = _run_cli(["--rig-dir", str(rig_dir), "plan", "wip", "--json"], cwd=ws)
+    assert proc_ok.returncode == 0
+    ok_payload = json.loads(proc_ok.stdout)
+    assert ok_payload["ok"] is True
+    assert ok_payload["active_count"] == 2
+    assert ok_payload["max_active_plans"] == 2
+    assert ok_payload["active_plans"] == ["PLAN-one.md", "PLAN-two.md"]
+
+    # Refocus surfaces plans=2/2 when configured
+    proc_rf = _run_cli(["--rig-dir", str(rig_dir), "refocus"], cwd=ws)
+    assert proc_rf.returncode == 0
+    assert "plans=2/2" in proc_rf.stdout
+    proc_rf_json = _run_cli(["--rig-dir", str(rig_dir), "refocus", "--json"], cwd=ws)
+    assert proc_rf_json.returncode == 0
+    rf_payload = json.loads(proc_rf_json.stdout)
+    assert rf_payload["plan_wip"]["active_count"] == 2
+    assert rf_payload["plan_wip"]["max_active_plans"] == 2
+
+    # 3rd active plan exceeds cap -> exit 1
+    (plans_dir / "PLAN-three.md").write_text("# Over cap\n", encoding="utf-8")
+    proc_fail = _run_cli(["--rig-dir", str(rig_dir), "plan", "wip", "--json"], cwd=ws)
+    assert proc_fail.returncode == 1
+    fail_payload = json.loads(proc_fail.stdout)
+    assert fail_payload["ok"] is False
+    assert fail_payload["active_count"] == 3

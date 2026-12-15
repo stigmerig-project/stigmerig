@@ -302,3 +302,41 @@ def test_wave_collects_three_dot_diff_metrics_on_both_merge_paths(tmp_path: Path
     by_tid = {r["task_id"]: json.loads(r["payload"])["diff_metrics"] for r in rows}
     assert by_tid["TSK-W1"] == {"lines_added": 1, "lines_deleted": 3, "net_loc_delta": -2, "files_deleted": 1}
     assert by_tid["TSK-W2"] == {"lines_added": 0, "lines_deleted": 2, "net_loc_delta": -2, "files_deleted": 1}
+
+
+def test_cli_auto_computes_git_diff_metrics_when_diffstat_omitted(tmp_path: Path, capsys) -> None:
+    repo = tmp_path / "auto_diff_repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "keep.py").write_text("a = 1\nb = 2\nc = 3\n", encoding="utf-8")
+    (repo / "drop.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "keep.py", "drop.py"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, capture_output=True)
+
+    rig_dir = repo / ".stigmerig"
+    db = StigmeRigDB(rig_dir=rig_dir)
+    db.init_rig(scaffold_icm=False)
+    db.create_task(task_id="TSK-AUTO-R", title="Auto review diff", author="Arch")
+    db.create_task(task_id="TSK-AUTO-D", title="Auto done diff", author="Arch")
+    assert db.claim_task("TSK-AUTO-R", "A1") is True
+    assert db.claim_task("TSK-AUTO-D", "A1") is True
+
+    # Modify keep.py (+1 line) and delete drop.py (-2 lines, files_deleted=1)
+    (repo / "keep.py").write_text("a = 1\nb = 2\nc = 3\nd = 4\n", encoding="utf-8")
+    (repo / "drop.py").unlink()
+    capsys.readouterr()
+
+    assert cli_main(["--rig-dir", str(rig_dir), "task", "review", "--id", "TSK-AUTO-R", "--agent", "A1", "--summary", "auto numstat check"]) == 0
+    capsys.readouterr()
+    assert db.approve_review("TSK-AUTO-R", verifier="V1")[0]
+
+    # Explicit --diffstat must still override git auto-detection on task done
+    assert cli_main(["--rig-dir", str(rig_dir), "task", "done", "--id", "TSK-AUTO-D", "--agent", "A1", "--verifier", "V1", "--diffstat", "added=2,deleted=1,files_deleted=0"]) == 0
+    capsys.readouterr()
+
+    with db.get_queue_conn() as conn:
+        rows = conn.execute("SELECT task_id, payload FROM task_events WHERE event_type = 'completed' ORDER BY id ASC").fetchall()
+    by_tid = {r["task_id"]: json.loads(r["payload"])["diff_metrics"] for r in rows}
+    assert by_tid["TSK-AUTO-R"] == {"lines_added": 1, "lines_deleted": 2, "net_loc_delta": -1, "files_deleted": 1}
+    assert by_tid["TSK-AUTO-D"] == {"lines_added": 2, "lines_deleted": 1, "net_loc_delta": 1, "files_deleted": 0}
+

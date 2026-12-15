@@ -12,7 +12,7 @@ Instead of passing fragile prompt chains, agents share task state in SQLite and 
 ## Why It Exists
 
 Unconstrained AI coding teams create three operational risks: self-approved changes, missing audit trails, and review bottlenecks.
-StigmeRig enforces deterministic governance locally on SQLite and git worktrees without cloud brokers or background daemons.
+StigmeRig enforces deterministic governance locally on SQLite and git worktrees without cloud brokers or required daemons.
 Engineering leaders gain tamper-evident verification receipts and measurable governance ratios before adopting multi-agent workflows.
 
 ## In Plain English: How StigmeRig Works
@@ -30,8 +30,8 @@ StigmeRig runs locally on the Python 3.10+ standard library so multiple AI codin
 Install StigmeRig from GitHub with `pip` or `uv`:
 
 ```bash
-pip install "git+https://github.com/stigmerig-project/stigmerig.git@v0.2.3"
-uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v0.2.3"
+pip install "git+https://github.com/stigmerig-project/stigmerig.git@v0.3.0"
+uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v0.3.0"
 stigmerig --help
 ```
 
@@ -79,10 +79,10 @@ StigmeRig coordinates cooperative local agents inside a shared repository. It is
 - **Local Process Isolation**: Git worktrees, resolved path containment, and atomic SQLite leases isolate concurrent branch edits and block path escapes.
 - **Cooperative Identity Boundaries**: CLI flags (`--agent`, `--verifier`) enforce workflow separation and anti-self-approval rails across cooperative processes rather than adversarial OS boundaries.
 - **Optional External Sandboxes**: Pair StigmeRig with external containers (Docker, Podman, Firecracker), proxies, or model gateways for untrusted code or network isolation.
-- **Target Scale (`1-5` Engineers)**: Built for small teams and under `50` active tasks on the Python standard library (`dependencies = []`) with zero background daemons.
+- **Target Scale (`1-5` Engineers)**: Built on the Python standard library (`dependencies = []`) for under `50` active tasks. CLI workflows run with zero required daemons, and `stigmerig ui` adds an optional loopback board.
 - **Excluded Overhead**: Per-task file allowlists (`--allowed-globs`), local HMAC key rotation, lockfile re-hashing, issue-polling mirrors, and embedded vector stores stay external to protect velocity.
 
-## Security and Concurrency Invariants (v0.2.3)
+## Security and Concurrency Invariants (v0.3.0)
 
 StigmeRig enforces operational security and concurrency invariants across all workflows:
 
@@ -474,6 +474,7 @@ stigmerig install --check --json
 - **Targets**: Pass `--harness auto|antigravity|claude|all` to install into Antigravity (`.agents/skills/`) and Claude (`.claude/skills/`). Auto mode detects installed clients and emits pointer-only suggestions for Cursor and Copilot.
 - **Packs & Scope**: Choose `--pack core|workflows|all` at `--scope project|user`.
 - **Lifecycle Modes**: Preview with `--dry-run`, write with `--apply`, upgrade with `--sync`, verify with `--check`, or remove with `--uninstall`. Pass `--force` to overwrite locally modified files and `--json` for machine output.
+- **Opt-In UI Auto-Start**: Pass `--with-ui-autostart --apply` to register SessionStart hooks without touching existing hooks. Combine `--uninstall --with-ui-autostart` to remove only the managed entry.
 
 Isolate sub-project sandboxes from parent workspace boards with `--rig-dir` or `STIGMERIG_ROOT`:
 
@@ -484,6 +485,75 @@ STIGMERIG_ROOT=./subproject/.stigmerig stigmerig board sync
 
 Isolated rigs maintain local `queue.db`, `<rig_dir>/Task_Board.md`, and `<rig_dir>/traps.json` separately without clobbering parent boards.
 StigmeRig reads flat `tasks/<ID>.md` files or nested `tasks/<ID>/context.md` layouts and normalizes task event schemas and hash-chain formats automatically.
+
+## Local Kanban UI (`stigmerig ui`)
+
+StigmeRig includes an optional, offline-first Kanban mission control served on `127.0.0.1` using the Python standard library, bundled `.woff2` fonts, and pluggable OKLCH dark/light themes.
+
+| Apiary Daylight (Board & Review Inspector) | Apiary Obsidian (Context & Command Palette) |
+| :---: | :---: |
+| ![Apiary Daylight Kanban Board](assets/stigmerig-ui-daylight.png) | ![Apiary Obsidian Command Palette](assets/stigmerig-ui-obsidian.png) |
+
+```bash
+stigmerig ui --ensure --open
+stigmerig ui status --json
+stigmerig ui stop
+```
+
+- **Pluggable Themes**: Toggle between **Apiary Obsidian** (`obsidian`) and **Apiary Daylight** (`daylight`), or override tokens per repository in `.stigmerig/ui-theme.css`. See [docs/UI_AND_THEMING.md](docs/UI_AND_THEMING.md).
+- **WORM & Security Guards**: Enforces `X-CSRF-Token`, `script-src 'self'` CSP, and sentinel checks (`DO_NOT_READ_UNLESS_REQUESTED.md`). HTTP moves cannot mark tasks `done`; approvals still require `stigmerig task approve --verifier ...`.
+- **Keyboard Navigation**: `Ctrl+K` or `/` opens the Command Palette, `j`/`k`/`Enter` navigate cards and open the Unified Slide-Over Inspector, and `Esc` unwinds panels cleanly.
+
+## Native MCP Server (`stigmerig mcp`)
+
+StigmeRig includes a zero-dependency `stdio` MCP server for host AI clients on Windows, macOS, and Linux.
+It exposes 17 typed planning, task, board, audit, and gate tools without open ports or background daemons.
+
+### Windows Client Setup
+
+Set `PYTHONUTF8` to `1` and pass an absolute `--root` path because host MCP clients inherit their own working directory:
+
+```yaml
+mcp_servers:
+  stigmerig:
+    command: python
+    args:
+      - "-m"
+      - "stigmerig"
+      - "mcp"
+      - "--root"
+      - "D:\\Projects\\my-repo"
+      - "--allow-rig"
+      - "subproject/.stigmerig"
+    env:
+      PYTHONUTF8: "1"
+```
+
+### macOS and Linux Client Setup
+
+```json
+{
+  "mcpServers": {
+    "stigmerig": {
+      "command": "python3",
+      "args": [
+        "-m",
+        "stigmerig",
+        "mcp",
+        "--root",
+        "/Users/alice/projects/my-repo",
+        "--allow-rig",
+        "subproject/.stigmerig"
+      ]
+    }
+  }
+}
+```
+
+### Airgap and Rig Allowlist Policy
+
+- **Default Allowlist**: Only `<root>/.stigmerig` is permitted unless you pass repeatable `--allow-rig <rel_path>` flags.
+- **Sentinel and Blocked Directories**: Configure optional `mcp.blocked_dirs` and `mcp.sentinel_files` lists inside `<root>/.stigmerig/rig.json`. By default, `DO_NOT_READ_UNLESS_REQUESTED.md` blocks any directory subtree and its children.
 
 ## Development and Contributor Testing
 

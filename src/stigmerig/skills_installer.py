@@ -26,7 +26,11 @@ INSTALLABLE_CLIENTS: Dict[str, Dict[str, Any]] = {
 DETECT_ONLY_CLIENTS: Dict[str, Tuple[str, ...]] = {
     "cursor": (".cursor", ".clinerules", ".clinerules_root"),
     "copilot": ("copilot-instructions.md", ".github/copilot-instructions.md"),
+    "vscode": (".vscode",),
 }
+
+_UI_HOOK_KEY = "stigmerig-ui-ensure"
+_UI_AUTOSTART_CMD_MARKER = "stigmerig ui --ensure"
 
 _STAMP_RE = re.compile(r"^<!--\s*stigmerig:skill\s+sha256=([0-9a-f]{16})\s+version=([^\s>]+)\s*-->$")
 _FM_CLOSE_RE = re.compile(r"\A---\r?\n.*?\r?\n---\r?\n", re.DOTALL)
@@ -319,6 +323,142 @@ def uninstall_skills(
     return {"ok": not blocked, "mode": "uninstall", "apply": apply, "results": results}
 
 
+def _ui_hook_spec(client: str, scope: str) -> Optional[Tuple[Path, str]]:
+    """Return target config path and command string for opt-in UI autostart."""
+    if client == "antigravity":
+        if scope == "user":
+            return Path.home().resolve() / ".gemini" / "config" / "hooks.json", "python -m stigmerig ui --ensure --hook"
+        return Path(".agents/hooks.json"), "python -m stigmerig ui --ensure --hook --rig-dir ../.stigmerig"
+    if client == "claude":
+        if scope == "user":
+            return Path.home().resolve() / ".claude" / "settings.json", "python -m stigmerig ui --ensure --quiet"
+        return Path(".claude/settings.local.json"), "python -m stigmerig ui --ensure --quiet --rig-dir .stigmerig"
+    return None
+
+
+def _load_hook_json(path: Path, safe_root: Path) -> Dict[str, Any]:
+    """Load an existing JSON hook config safely, failing closed on invalid JSON."""
+    _assert_safe_path(path, safe_root)
+    if not path.exists():
+        return {}
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Malformed JSON in hook config {path}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Hook config must be a JSON object: {path}")
+    return parsed
+
+
+def _has_ui_hook(data: Dict[str, Any], client: str) -> bool:
+    if client == "antigravity":
+        entry = data.get(_UI_HOOK_KEY)
+        return isinstance(entry, dict) and isinstance(entry.get("SessionStart"), list)
+    hooks = data.get("hooks")
+    session_list = hooks.get("SessionStart") if isinstance(hooks, dict) else None
+    if not isinstance(session_list, list):
+        return False
+    return any(
+        isinstance(item, dict) and any(
+            isinstance(h, dict) and _UI_AUTOSTART_CMD_MARKER in str(h.get("command") or "")
+            for h in (item.get("hooks") or [])
+        )
+        for item in session_list
+    )
+
+
+def _merge_ui_hook_data(data: Dict[str, Any], client: str, command: str) -> Dict[str, Any]:
+    out = dict(data)
+    if client == "antigravity":
+        out[_UI_HOOK_KEY] = {"SessionStart": [{"type": "command", "command": command, "timeout": 5}]}
+        return out
+    hooks = dict(out.get("hooks") or {}) if isinstance(out.get("hooks"), dict) else {}
+    existing = [x for x in (hooks.get("SessionStart") or []) if isinstance(x, dict)]
+    cleaned = [
+        item for item in existing
+        if not any(isinstance(h, dict) and _UI_AUTOSTART_CMD_MARKER in str(h.get("command") or "") for h in (item.get("hooks") or []))
+    ]
+    cleaned.append({"matcher": "", "hooks": [{"type": "command", "command": command}]})
+    hooks["SessionStart"] = cleaned
+    out["hooks"] = hooks
+    return out
+
+
+def _strip_ui_hook_data(data: Dict[str, Any], client: str) -> Tuple[Dict[str, Any], bool]:
+    out = dict(data)
+    if client == "antigravity":
+        removed = _UI_HOOK_KEY in out
+        out.pop(_UI_HOOK_KEY, None)
+        return out, removed
+    hooks = dict(out.get("hooks") or {}) if isinstance(out.get("hooks"), dict) else {}
+    session_list = hooks.get("SessionStart")
+    if not isinstance(session_list, list):
+        return out, False
+    kept = [
+        item for item in session_list
+        if not (isinstance(item, dict) and any(isinstance(h, dict) and _UI_AUTOSTART_CMD_MARKER in str(h.get("command") or "") for h in (item.get("hooks") or [])))
+    ]
+    if len(kept) == len(session_list):
+        return out, False
+    if kept:
+        hooks["SessionStart"] = kept
+    else:
+        hooks.pop("SessionStart", None)
+    if hooks:
+        out["hooks"] = hooks
+    else:
+        out.pop("hooks", None)
+    return out, True
+
+
+def _apply_single_hook_action(
+    client: str,
+    target: Path,
+    base: Path,
+    command: str,
+    action: str,
+) -> Dict[str, Any]:
+    """Execute one inspect, preview, apply, or uninstall hook step for a client."""
+    data = _load_hook_json(target, base)
+    present = _has_ui_hook(data, client)
+    if action in ("check", "preview"):
+        item = {"client": client, "skill": _UI_HOOK_KEY, "path": str(target), "status": "ok" if present else "missing"}
+        if action == "preview":
+            item["action"] = "would_install_hook"
+        return item
+    if action == "uninstall_preview":
+        return {"client": client, "skill": _UI_HOOK_KEY, "path": str(target), "status": "ok" if present else "missing", "action": "would_remove_hook" if present else "absent"}
+    if action == "uninstall_apply":
+        updated, removed = _strip_ui_hook_data(data, client)
+        if removed and target.exists():
+            target.write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8", newline="\n")
+        return {"client": client, "skill": _UI_HOOK_KEY, "path": str(target), "status": "removed" if removed else "absent", "action": "removed_hook" if removed else "absent"}
+    merged = _merge_ui_hook_data(data, client, command)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8", newline="\n")
+    return {"client": client, "skill": _UI_HOOK_KEY, "path": str(target), "status": "ok", "action": "installed_hook"}
+
+
+def _sync_ui_autostart_hooks(
+    repo_root: Path,
+    clients: Sequence[str],
+    scope: str,
+    *,
+    action: str,
+) -> List[Dict[str, Any]]:
+    """Inspect, apply, check, or remove opt-in UI autostart SessionStart hooks."""
+    base = Path.home().resolve() if scope == "user" else repo_root.resolve()
+    items: List[Dict[str, Any]] = []
+    for client in clients:
+        spec = _ui_hook_spec(client, scope)
+        if spec is None:
+            continue
+        rel_or_abs, command = spec
+        target = rel_or_abs if rel_or_abs.is_absolute() else (base / rel_or_abs)
+        items.append(_apply_single_hook_action(client, target, base, command, action))
+    return items
+
+
 def add_install_parser(subparsers: Any) -> argparse.ArgumentParser:
     """Register `stigmerig install` CLI parser."""
     p_inst = subparsers.add_parser("install", help="Scan clients and install or check bundled StigmeRig skills")
@@ -331,6 +471,7 @@ def add_install_parser(subparsers: Any) -> argparse.ArgumentParser:
     p_inst.add_argument("--sync", action="store_true", help="Upgrade unmodified managed skills")
     p_inst.add_argument("--check", action="store_true", help="Verify installed skill digests")
     p_inst.add_argument("--uninstall", action="store_true", help="Remove StigmeRig-managed skill directories")
+    p_inst.add_argument("--with-ui-autostart", action="store_true", help="Opt-in: manage SessionStart UI autostart hooks")
     p_inst.add_argument("--force", action="store_true", help="Allow overwriting or removing locally modified skills")
     p_inst.add_argument("--json", action="store_true", help="Emit JSON output")
     return p_inst
@@ -341,8 +482,30 @@ def _print_install_text(res: Dict[str, Any]) -> None:
         action = item.get("action") or item.get("status")
         print(f"[{action}] {item['client']}:{item['skill']} -> {item['path']}")
     for client, markers in res.get("pointer_suggestions", {}).items():
-        print(f"[SUGGEST] Detected {client} ({', '.join(markers)}): add bounded StigmeRig ICM pointer block.")
+        hint = "add folderOpen task for 'python -m stigmerig ui --ensure --quiet'." if client == "vscode" else "add bounded StigmeRig ICM pointer block."
+        print(f"[SUGGEST] Detected {client} ({', '.join(markers)}): {hint}")
     print(f"[{'PASS' if res['ok'] else 'FAIL'}] stigmerig install ({res['mode']})")
+
+
+def _run_ui_hook_action(args: argparse.Namespace, root: Path, res: Dict[str, Any]) -> None:
+    """Append opt-in UI autostart hook inspection or mutation results when enabled."""
+    if not getattr(args, "with_ui_autostart", False):
+        return
+    scan = scan_harnesses(root, scope=args.scope)
+    clients = _select_clients(scan, args.harness, args.scope)
+    dry_run = bool(getattr(args, "dry_run", False))
+    if getattr(args, "check", False):
+        hook_items = _sync_ui_autostart_hooks(root, clients, args.scope, action="check")
+        if any(it["status"] != "ok" for it in hook_items):
+            res["ok"] = False
+    elif getattr(args, "uninstall", False):
+        act = "uninstall_apply" if (args.apply and not dry_run) else "uninstall_preview"
+        hook_items = _sync_ui_autostart_hooks(root, clients, args.scope, action=act)
+    elif (getattr(args, "apply", False) or getattr(args, "sync", False)) and not dry_run:
+        hook_items = _sync_ui_autostart_hooks(root, clients, args.scope, action="apply")
+    else:
+        hook_items = _sync_ui_autostart_hooks(root, clients, args.scope, action="preview")
+    res.setdefault("results", []).extend(hook_items)
 
 
 def run_install_command(args: argparse.Namespace) -> int:
@@ -365,6 +528,7 @@ def run_install_command(args: argparse.Namespace) -> int:
             else:
                 mode = "preview"
             res = install_skills(root, pack=args.pack, harness=args.harness, scope=args.scope, mode=mode, force=bool(args.force))
+        _run_ui_hook_action(args, root, res)
     except (ValueError, OSError) as exc:
         if getattr(args, "json", False):
             print(json.dumps({"ok": False, "error": str(exc)}, indent=2))

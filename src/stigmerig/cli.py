@@ -2,18 +2,31 @@
 
 from __future__ import annotations
 
-import argparse
-import datetime
 import json
 import os
-import sqlite3
-import subprocess
-import sys
 from pathlib import Path
-from typing import Any, Optional, Sequence
+import re
+import sys
+from typing import TYPE_CHECKING, Any, Optional, Sequence
 
-from stigmerig.db import TASK_ID_PATTERN, StigmeRigDB, _atomic_write_text, _is_self_approval, build_health_waiver_request, parse_diffstat_metrics, resolve_rig_dir
-from stigmerig.traps import add_traps_parser, run_traps_command, validate_traps_cli_args
+if TYPE_CHECKING:
+    import argparse
+
+TASK_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def StigmeRigDB(*args: Any, **kwargs: Any) -> Any:
+    """Lazy constructor proxy preserving cli.StigmeRigDB monkeypatch compatibility."""
+    from stigmerig.db import StigmeRigDB as _StigmeRigDB
+
+    return _StigmeRigDB(*args, **kwargs)
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Delegate atomic text write lazily to avoid eager db imports on fast paths."""
+    from stigmerig.db import _atomic_write_text as db_atomic_write
+
+    db_atomic_write(path, content)
 
 VALID_TASK_STATUSES = frozenset({"todo", "working", "review", "done", "blocked", "cancelled", "canceled", "archived"})
 
@@ -26,81 +39,18 @@ def _has_ctrl(text: str, *, allow_ws: bool = False) -> bool:
     return any(not c.isprintable() and (not allow_ws or c not in "\t\n\r") for c in text)
 
 
-_GIT_ENV_STRIP = frozenset({
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-})
-_GIT_EXCLUDE_PATHSPECS = (
-    ":(exclude).stigmerig",
-    ":(exclude).stigmerig/**",
-    ":(exclude).worktrees",
-    ":(exclude).worktrees/**",
-    ":(exclude)*.db-wal",
-    ":(exclude)*.db-shm",
-)
-
-
 def _detect_git_touched_paths(rig_dir: Path, task_id: str) -> list[str]:
-    """Detect modified, untracked, or task-branch paths inside a git-backed workspace."""
-    ws_root = rig_dir.parent.resolve()
-    if not (ws_root / ".git").exists():
-        return []
+    """Delegate git touched-path detection to cli_dispatch."""
+    from stigmerig.cli_dispatch import detect_git_touched_paths
 
-    clean_env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
+    return detect_git_touched_paths(rig_dir, task_id)
 
-    def _run_git(*git_args: str) -> subprocess.CompletedProcess[str] | None:
-        try:
-            return subprocess.run(
-                ["git", *git_args],
-                cwd=str(ws_root),
-                env=clean_env,
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return None
 
-    detected: list[str] = []
+def _detect_git_diff_metrics(rig_dir: Path, task_id: str) -> Optional[dict[str, int]]:
+    """Delegate git diff metrics detection to cli_dispatch."""
+    from stigmerig.cli_dispatch import detect_git_diff_metrics
 
-    def _collect(proc: subprocess.CompletedProcess[str] | None) -> None:
-        if proc is None or proc.returncode != 0:
-            return
-        for raw in proc.stdout.splitlines():
-            norm = raw.strip().replace("\\", "/").lstrip("/")
-            if not norm:
-                continue
-            if (
-                norm == ".stigmerig"
-                or norm.startswith(".stigmerig/")
-                or norm == ".worktrees"
-                or norm.startswith(".worktrees/")
-                or norm.endswith((".db-wal", ".db-shm"))
-            ):
-                continue
-            detected.append(norm)
-
-    head_proc = _run_git("rev-parse", "--verify", "--quiet", "HEAD")
-    if head_proc is not None and head_proc.returncode == 0:
-        _collect(_run_git("diff", "--name-only", "HEAD", "--", ".", *_GIT_EXCLUDE_PATHSPECS))
-    else:
-        _collect(_run_git("diff", "--cached", "--name-only", "--", ".", *_GIT_EXCLUDE_PATHSPECS))
-        _collect(_run_git("diff", "--name-only", "--", ".", *_GIT_EXCLUDE_PATHSPECS))
-
-    _collect(_run_git("ls-files", "--others", "--exclude-standard", "--", ".", *_GIT_EXCLUDE_PATHSPECS))
-
-    branch_proc = _run_git("symbolic-ref", "--quiet", "--short", "HEAD")
-    if branch_proc is not None and branch_proc.returncode == 0 and branch_proc.stdout.strip() == f"task/{task_id}":
-        has_main = _run_git("show-ref", "--verify", "--quiet", "refs/heads/main")
-        if has_main is not None and has_main.returncode == 0:
-            _collect(_run_git("diff", "--name-only", "refs/heads/main...HEAD", "--", ".", *_GIT_EXCLUDE_PATHSPECS))
-
-    return list(dict.fromkeys(detected))
+    return detect_git_diff_metrics(rig_dir, task_id)
 
 
 def _bad_part(part: str, *, out: bool = False) -> bool:
@@ -120,6 +70,8 @@ def _validate_health_waiver_cli_args(args: argparse.Namespace) -> None:
         return
     if sub == "done" or getattr(args, "allow_self_approval", False):
         raise ValueError("Health waivers are forbidden on 'task done' or with --allow-self-approval")
+    from stigmerig.db import build_health_waiver_request
+
     build_health_waiver_request(hw, wr, wp)
 
 
@@ -131,6 +83,8 @@ def _validate_task_done_and_list_cli_args(args: argparse.Namespace) -> None:
     if cmd == "task" and sub == "done" and not getattr(args, "allow_self_approval", False):
         if getattr(args, "verifier", None) is None:
             raise ValueError("Independent --verifier is required unless --allow-self-approval is set")
+        from stigmerig.db import _is_self_approval
+
         if _is_self_approval(getattr(args, "agent", None), args.verifier):
             raise ValueError(f"Self-approval forbidden: --verifier '{args.verifier}' matches --agent '{args.agent}'")
     _validate_health_waiver_cli_args(args)
@@ -163,6 +117,8 @@ def _validate_cli_numeric_and_scalar_fields(args: argparse.Namespace) -> None:
     """Validate ttl, priority, limit, max_skill_bytes, diffstat, tags, and non-empty scalars."""
     ttl = getattr(args, "ttl", None)
     if ttl is not None:
+        import datetime
+
         if isinstance(ttl, bool) or ttl <= 0:
             raise ValueError("--ttl must be a positive integer (> 0)")
         try:
@@ -181,13 +137,18 @@ def _validate_cli_numeric_and_scalar_fields(args: argparse.Namespace) -> None:
 def _validate_cli_limits_and_tags(args: argparse.Namespace) -> None:
     """Validate limit, max_skill_bytes, done diffstat, and comma-separated tags."""
     limit_val = getattr(args, "limit", None)
-    if limit_val is not None and (isinstance(limit_val, bool) or not isinstance(limit_val, int) or limit_val <= 0):
-        raise ValueError("--limit must be a positive integer (> 0)")
+    if limit_val is not None:
+        if isinstance(limit_val, bool) or not isinstance(limit_val, int) or limit_val <= 0:
+            raise ValueError("--limit must be a positive integer (> 0)")
+        if getattr(args, "command", None) == "refocus" and limit_val > 50:
+            raise ValueError("--limit must be between 1 and 50")
     max_skill_bytes = getattr(args, "max_skill_bytes", None)
     if max_skill_bytes is not None and (isinstance(max_skill_bytes, bool) or not isinstance(max_skill_bytes, int) or max_skill_bytes <= 0):
         raise ValueError("--max-skill-bytes must be a positive integer (> 0)")
     if getattr(args, "command", None) == "task" and getattr(args, "subcommand", None) == "done":
         if getattr(args, "diffstat", None) is not None:
+            from stigmerig.db import parse_diffstat_metrics
+
             parse_diffstat_metrics(args.diffstat)
     tags = getattr(args, "tags", None)
     if tags is not None and any(not part.strip() for part in tags.split(",")):
@@ -376,6 +337,8 @@ def _validate_cli_args(args: argparse.Namespace) -> None:
     if getattr(args, "output", None) is not None:
         _write_output(args.output, None, res_dir)
     if getattr(args, "command", None) == "traps":
+        from stigmerig.traps_cli import validate_traps_cli_args
+
         validate_traps_cli_args(args, res_dir)
 
 
@@ -402,7 +365,9 @@ def _write_output(raw_path: str | os.PathLike[str], content: Optional[str] = Non
         _atomic_write_text(target, content)
 
 
-def _claim_failure_reason(rig: StigmeRigDB, task_id: str, agent: str) -> str:
+def _claim_failure_reason(rig: Any, task_id: str, agent: str) -> str:
+    import datetime
+
     if not (task := rig.get_task(task_id)):
         return "task not found"
     if (status := task.get("status")) not in ("todo", "working"):
@@ -522,6 +487,8 @@ def _remove_pruned_worktree(mgr: Any, gd_wts: Path, tid: str, clean_id: str, wt_
 
 def _delete_unreferenced_branches(mgr: Any, cand_brs: list[str], deleted_brs: list[str]) -> None:
     """Force-delete candidate task branches and record verified deletions."""
+    import subprocess
+
     for branch in cand_brs:
         subprocess.run(["git", "branch", "-D", branch], cwd=str(mgr.repo_root), capture_output=True, text=True)
         still_exists = subprocess.run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=str(mgr.repo_root), capture_output=True).returncode == 0
@@ -558,7 +525,7 @@ def _execute_prune_plan(
 
 
 def _prune_worktrees(
-    rig: StigmeRigDB, repo_root: Path, delete_branches: bool = False, dry_run: bool = False, wt_mgr: Optional[Any] = None
+    rig: Any, repo_root: Path, delete_branches: bool = False, dry_run: bool = False, wt_mgr: Optional[Any] = None
 ) -> dict[str, object]:
     from stigmerig.wave import WorktreeManager, _git_dir, _is_reparse_link, _run_checked
 
@@ -586,6 +553,7 @@ def _add_telemetry_parser(subparsers: Any) -> None:
     p_tseq.add_argument("--output", default=None, help="Output file path (prints to stdout if omitted)")
     p_tmet = telem_sub.add_parser("metrics", help="Generate task duration metrics markdown or JSON")
     p_tmet.add_argument("--output", default=None, help="Output file path")
+    p_tmet.add_argument("--raw", action="store_true", default=False, help="Emit full per-task duration table instead of L1 summary")
     p_tmet.add_argument("--json", action="store_true", help="Emit structured JSON metrics instead of markdown")
     p_tband = telem_sub.add_parser("bands", help="Evaluate Western Electric statistical control bands")
     p_tband.add_argument("--output", default=None, help="Output file path")
@@ -612,12 +580,15 @@ def _add_init_parser(subparsers: Any) -> None:
 
 def _add_extension_parsers(subparsers: Any) -> None:
     """Register telemetry, worktree, traps, health, secrets, gitops, plan, guide, and install subparsers."""
+    from stigmerig.cli_dispatch import register_extra_subcommands
     from stigmerig.gitops import add_gitops_parsers
     from stigmerig.guide import add_guide_parser
     from stigmerig.health import add_health_parser
     from stigmerig.leaks import add_secrets_parser
     from stigmerig.plan import add_plan_parser
     from stigmerig.skills_installer import add_install_parser
+    from stigmerig.traps_cli import add_traps_parser
+    from stigmerig.ui_lifecycle import add_ui_parser
 
     _add_telemetry_parser(subparsers)
     wt_sub = subparsers.add_parser("worktree", help="Manage isolated git worktrees").add_subparsers(dest="subcommand", required=True)
@@ -632,6 +603,15 @@ def _add_extension_parsers(subparsers: Any) -> None:
     add_plan_parser(subparsers)
     add_guide_parser(subparsers)
     add_install_parser(subparsers)
+    add_ui_parser(subparsers)
+    p_refocus = subparsers.add_parser("refocus", help="Print a compact post-compaction intent anchor")
+    p_refocus.add_argument("--limit", type=int, default=5, help="Maximum active tasks to list (1-50, default 5)")
+    p_refocus.add_argument("--json", action="store_true", default=False, help="Emit structured JSON refocus payload")
+    p_mcp = subparsers.add_parser("mcp", help="Run native stdio MCP server")
+    p_mcp.add_argument("--root", default=".", help="Containment root directory (default: .)")
+    p_mcp.add_argument("--allow-rig", action="append", default=None, help="Repeatable allowed relative rig_dir")
+    p_mcp.add_argument("--timeout", type=int, default=30, help="Default subprocess timeout in seconds")
+    register_extra_subcommands(subparsers)
 
 
 def _add_task_review_and_approve_parsers(task_sub: Any) -> None:
@@ -663,8 +643,56 @@ def _add_task_review_and_approve_parsers(task_sub: Any) -> None:
     p_tapp.add_argument("--approve-health-waiver", action="store_true", default=False, help="Approve pending transitional code-health waiver and spawn payback follow-up")
 
 
-def build_parser() -> argparse.ArgumentParser:
+def _add_audit_and_board_parsers(subparsers: Any) -> None:
+    """Register `audit` and `board` subparsers."""
+    p_audit = subparsers.add_parser("audit", help="Manage WORM hash-chain audit log")
+    audit_sub = p_audit.add_subparsers(dest="subcommand", required=True)
+    p_alog = audit_sub.add_parser("log", help="Append an audit record")
+    p_alog.add_argument("--task", required=True, help="Task ID")
+    p_alog.add_argument("--action", required=True, help="Action description")
+    p_alog.add_argument("--agent", required=True, help="Acting agent")
+    p_alog.add_argument("--status", required=True, help="Verification status")
+    p_alog.add_argument("--payload", default="", help="Optional event payload string")
+    audit_sub.add_parser("verify", help="Verify SHA-256 hash-chain integrity")
+
+    p_board = subparsers.add_parser("board", help="Sync Task_Board.md")
+    board_sub = p_board.add_subparsers(dest="subcommand", required=True)
+    board_sub.add_parser("sync", help="Synchronize markdown board from queue.db")
+
+
+def _add_task_claim_and_list_parsers(task_sub: Any) -> None:
+    """Register `task list`, `task get`, and `task claim` subparsers cleanly."""
+    p_tlist = task_sub.add_parser("list", help="List active tasks (pass --all for closed history)")
+    p_tlist.add_argument("--status", default=None, help="Filter by status (todo, working, review, done, blocked)")
+    p_tlist.add_argument("--parent", default=None, help="Filter by parent ID")
+    p_tlist.add_argument(
+        "--all",
+        action="store_true",
+        default=False,
+        dest="include_all",
+        help="Include closed tasks (done, cancelled, canceled, archived)",
+    )
+    p_tlist.add_argument("--raw", action="store_true", default=False, help="Emit full indented task JSON without truncation")
+    p_tlist.add_argument("--json", action="store_true", default=False, help="Emit full indented JSON array")
+    p_tlist.add_argument("--card", action="store_true", default=False, help="Render compact 4-line Review Decision Cards")
+
+    p_tget = task_sub.add_parser("get", help="Retrieve task details")
+    p_tget.add_argument("--id", required=True, help="Task ID to inspect")
+
+    p_tclaim = task_sub.add_parser("claim", help="Claim a task with lease TTL")
+    p_tclaim.add_argument("--id", required=False, default=None, help="Task ID to claim")
+    p_tclaim.add_argument("--next", action="store_true", default=False, help="Atomically claim highest-priority unblocked todo task")
+    p_tclaim.add_argument("--parent", default=None, help="Filter candidate tasks by parent epic ID when using --next")
+    p_tclaim.add_argument("--agent", required=True, help="Agent claiming the task")
+    p_tclaim.add_argument("--ttl", type=int, default=1800, help="Lease TTL in seconds (default 1800)")
+    p_tclaim.add_argument("--force-backpressure", action="store_true", help="Override review-queue backpressure")
+    p_tclaim.add_argument("--json", action="store_true", help="Emit structured JSON claim receipt")
+
+
+def build_parser() -> Any:
     """Build StigmeRig argument parser."""
+    import argparse
+
     parser = argparse.ArgumentParser(
         prog="stigmerig",
         description="Sovereign local-first multi-agent stigmergy coordination engine",
@@ -696,19 +724,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_tcreate.add_argument("--priority", type=int, default=100, help="Integer priority (default 100)")
 
-    p_tlist = task_sub.add_parser("list", help="List tasks")
-    p_tlist.add_argument("--status", default=None, help="Filter by status (todo, working, done, blocked)")
-    p_tlist.add_argument("--parent", default=None, help="Filter by parent ID")
-
-    p_tget = task_sub.add_parser("get", help="Retrieve task details")
-    p_tget.add_argument("--id", required=True, help="Task ID to inspect")
-
-    p_tclaim = task_sub.add_parser("claim", help="Claim a task with lease TTL")
-    p_tclaim.add_argument("--id", required=True, help="Task ID to claim")
-    p_tclaim.add_argument("--agent", required=True, help="Agent claiming the task")
-    p_tclaim.add_argument("--ttl", type=int, default=1800, help="Lease TTL in seconds (default 1800)")
-    p_tclaim.add_argument("--force-backpressure", action="store_true", help="Override review-queue backpressure")
-    p_tclaim.add_argument("--json", action="store_true", help="Emit structured JSON claim receipt")
+    _add_task_claim_and_list_parsers(task_sub)
 
     p_tdone = task_sub.add_parser("done", help="Complete a task with anti-self-approval gate")
     p_tdone.add_argument("--id", required=True, help="Task ID to mark done")
@@ -774,30 +790,45 @@ def build_parser() -> argparse.ArgumentParser:
         help="Repeatable post-ship tooling or workflow friction note",
     )
 
-    # audit
-    p_audit = subparsers.add_parser("audit", help="Manage WORM hash-chain audit log")
-    audit_sub = p_audit.add_subparsers(dest="subcommand", required=True)
-
-    p_alog = audit_sub.add_parser("log", help="Append an audit record")
-    p_alog.add_argument("--task", required=True, help="Task ID")
-    p_alog.add_argument("--action", required=True, help="Action description")
-    p_alog.add_argument("--agent", required=True, help="Acting agent")
-    p_alog.add_argument("--status", required=True, help="Verification status")
-    p_alog.add_argument("--payload", default="", help="Optional event payload string")
-
-    p_averify = audit_sub.add_parser("verify", help="Verify SHA-256 hash-chain integrity")
-
-    # board
-    p_board = subparsers.add_parser("board", help="Sync Task_Board.md")
-    board_sub = p_board.add_subparsers(dest="subcommand", required=True)
-    board_sub.add_parser("sync", help="Synchronize markdown board from queue.db")
-
+    _add_audit_and_board_parsers(subparsers)
     _add_extension_parsers(subparsers)
     return parser
 
 
+def _resolve_rig_dir_light(override: Optional[Path | str] = None) -> Path:
+    if override:
+        return Path(override).resolve()
+    env_root = os.environ.get("STIGMERIG_ROOT")
+    if env_root:
+        return Path(env_root).resolve()
+    return (Path.cwd() / ".stigmerig").resolve()
+
+
+def _dispatch_stateless_extra(args: argparse.Namespace) -> Optional[int]:
+    """Execute install, mcp, and ui stateless commands cleanly."""
+    if args.command == "install":
+        from stigmerig.skills_installer import run_install_command
+
+        _validate_cli_args(args)
+        return run_install_command(args)
+    if args.command == "mcp":
+        from stigmerig.mcp_server import run_mcp_command
+
+        return run_mcp_command(args)
+    if args.command == "ui":
+        from stigmerig.ui_lifecycle import run_ui_command
+
+        return run_ui_command(args)
+    return None
+
+
 def _dispatch_stateless_cli(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Optional[int]:
     """Execute subcommands that run without queue or audit databases."""
+    if args.command == "traps":
+        from stigmerig.traps_cli import run_traps_command
+
+        _validate_cli_args(args)
+        return run_traps_command(args, _resolve_rig_dir_light(args.rig_dir))
     if args.command == "health":
         from stigmerig.health import run_health_command, validate_health_cli_args
 
@@ -815,7 +846,7 @@ def _dispatch_stateless_cli(args: argparse.Namespace, parser: argparse.ArgumentP
         from stigmerig.gitops import run_checkpoint_command
 
         return run_checkpoint_command(args)
-    if args.command == "plan" and getattr(args, "subcommand", None) == "phases":
+    if args.command == "plan" and getattr(args, "subcommand", None) in ("phases", "wip"):
         from stigmerig.plan import run_plan_command
 
         return run_plan_command(args)
@@ -824,15 +855,15 @@ def _dispatch_stateless_cli(args: argparse.Namespace, parser: argparse.ArgumentP
 
         _validate_cli_args(args)
         return run_guide_command(args)
-    if args.command == "install":
-        from stigmerig.skills_installer import run_install_command
+    if args.command == "gate":
+        from stigmerig.gate import run_gate_command
 
         _validate_cli_args(args)
-        return run_install_command(args)
-    return None
+        return run_gate_command(args, _resolve_rig_dir_light(args.rig_dir))
+    return _dispatch_stateless_extra(args)
 
 
-def _sync_existing_rig_icm(rig: StigmeRigDB) -> int:
+def _sync_existing_rig_icm(rig: Any) -> int:
     """Sync ICM markers for an initialized or legacy rig directory without opening audit.db."""
     hint = rig.scaffold_icm(sync_icm=True)
     print(f"Synchronized StigmeRig ICM in {rig.rig_dir}")
@@ -841,7 +872,7 @@ def _sync_existing_rig_icm(rig: StigmeRigDB) -> int:
     return 0
 
 
-def _run_init_cli(args: argparse.Namespace, rig: StigmeRigDB) -> int:
+def _run_init_cli(args: argparse.Namespace, rig: Any) -> int:
     """Execute `stigmerig init` including optional L0 AGENTS.md and SKILL.md budget checks."""
     max_lines = getattr(args, "max_lines", None)
     max_tokens = getattr(args, "max_tokens", None)
@@ -915,7 +946,7 @@ def _emit_telemetry_output(text: str, label: str, output_path: Optional[str], ri
     return 0
 
 
-def _run_telemetry_cli(args: argparse.Namespace, rig: StigmeRigDB) -> int:
+def _run_telemetry_cli(args: argparse.Namespace, rig: Any) -> int:
     """Execute `stigmerig telemetry` subcommands cleanly."""
     from stigmerig.telemetry import TelemetryExporter
 
@@ -925,7 +956,8 @@ def _run_telemetry_cli(args: argparse.Namespace, rig: StigmeRigDB) -> int:
         diag = exporter.generate_mermaid_sequence(task_id=args.task)
         return _emit_telemetry_output(diag, "sequence diagram", args.output, rig.rig_dir)
     if args.subcommand == "metrics":
-        body = json.dumps(exporter.export_metrics_json(), indent=2) if as_json else exporter.generate_metrics_markdown()
+        use_raw = bool(getattr(args, "raw", False))
+        body = json.dumps(exporter.export_metrics_json(), indent=2) if as_json else exporter.generate_metrics_markdown(raw=use_raw)
         label = "metrics JSON" if as_json else "metrics table"
         return _emit_telemetry_output(body, label, args.output, rig.rig_dir)
     if args.subcommand == "bands":
@@ -952,29 +984,168 @@ def _run_telemetry_cli(args: argparse.Namespace, rig: StigmeRigDB) -> int:
     return 0
 
 
-def _format_cli_error(exc: BaseException, rig_dir: Optional[Path]) -> str:
-    msg = (exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)) or type(exc).__name__
-    if isinstance(exc, subprocess.CalledProcessError):
-        detail = next((t for r in (exc.stderr, exc.output) if (t := (r.decode("utf-8", errors="replace") if isinstance(r, bytes) else (r or "")).strip())), "")
-        return f"{msg}: {detail}" if detail and detail not in msg else msg
-    if isinstance(exc, sqlite3.DatabaseError):
-        if rig_dir is not None and str(rig_dir) not in msg:
-            msg = f"{msg} (rig: {rig_dir})"
-        if isinstance(exc, sqlite3.DatabaseError) and any(s in msg.lower() for s in ("no such table", "table does not exist", "non-virtual base table")) and "stigmerig init" not in msg:
-            msg = f"{msg}; run 'stigmerig init'"
+def _collect_refocus_modified_files(rig_dir: Path) -> list[str]:
+    """Return workspace-relative modified or untracked paths using existing git detection."""
+    return _detect_git_touched_paths(rig_dir, "")
+
+
+def _format_refocus_next_action(buckets: dict[str, list[dict[str, Any]]]) -> str:
+    """Compute a single-line next action from active task buckets."""
+    if buckets["review"]:
+        return f"Verify and approve {buckets['review'][0]['id']}"
+    if buckets["working"]:
+        return f"Run targeted checks and submit {buckets['working'][0]['id']} via 'stigmerig task review'"
+    if buckets["blocked"]:
+        return f"Resolve blocker on {buckets['blocked'][0]['id']}"
+    if buckets["todo"]:
+        return f"Claim next task {buckets['todo'][0]['id']}"
+    return "Queue idle; inspect uncommitted diff or create a scoped task"
+
+
+def _run_refocus_cli(args: argparse.Namespace, rig: Any) -> int:
+    """Execute `stigmerig refocus` to emit a compact intent anchor after compaction."""
+    active_tasks = rig.list_tasks(active_only=True)
+    buckets: dict[str, list[dict[str, Any]]] = {"working": [], "review": [], "blocked": [], "todo": []}
+    for task in active_tasks:
+        st = str(task.get("status") or "todo").lower()
+        buckets.setdefault(st, buckets["todo"]).append(task)
+
+    ordered = buckets["working"] + buckets["review"] + buckets["blocked"] + buckets["todo"]
+    limited = ordered[: args.limit]
+    compact_tasks = [
+        {
+            "id": t["id"],
+            "status": t["status"],
+            "title": t.get("title", ""),
+            "parent_id": t.get("parent_id"),
+        }
+        for t in limited
+    ]
+    modified_files = _collect_refocus_modified_files(rig.rig_dir)
+    next_action = _format_refocus_next_action(buckets)
+    counts = {
+        "working": len(buckets["working"]),
+        "review": len(buckets["review"]),
+        "blocked": len(buckets["blocked"]),
+        "todo": len(buckets["todo"]),
+        "total_active": len(ordered),
+    }
+
+    from stigmerig.plan import check_active_plans_wip
+
+    plan_wip = check_active_plans_wip(rig.rig_dir)
+    if getattr(args, "json", False):
+        payload: dict[str, Any] = {
+            "rig_dir": str(rig.rig_dir),
+            "counts": counts,
+            "active_tasks": compact_tasks,
+            "modified_files": modified_files,
+            "next_action": next_action,
+        }
+        if plan_wip.get("max_active_plans") is not None:
+            payload["plan_wip"] = {
+                "ok": plan_wip["ok"],
+                "active_count": plan_wip["active_count"],
+                "max_active_plans": plan_wip["max_active_plans"],
+                "active_plans": plan_wip["active_plans"],
+            }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    plan_suffix = (
+        f" | plans={plan_wip['active_count']}/{plan_wip['max_active_plans']}"
+        if plan_wip.get("max_active_plans") is not None
+        else ""
+    )
+    lines = [
+        f"REFOCUS | rig={rig.rig_dir.name} | working={counts['working']} review={counts['review']} "
+        f"blocked={counts['blocked']} todo={counts['todo']}{plan_suffix}"
+    ]
+    for task in compact_tasks:
+        title_snippet = str(task["title"])[:70]
+        parent_suffix = f" (parent: {task['parent_id']})" if task.get("parent_id") else ""
+        lines.append(f"  [{task['status']}] {task['id']}: {title_snippet}{parent_suffix}")
+    if len(ordered) > len(compact_tasks):
+        lines.append(f"  ... (+{len(ordered) - len(compact_tasks)} more active tasks)")
+    if modified_files:
+        shown = ", ".join(modified_files[:8])
+        extra = f" (+{len(modified_files) - 8} more)" if len(modified_files) > 8 else ""
+        lines.append(f"Modified ({len(modified_files)}): {shown}{extra}")
+    else:
+        lines.append("Modified (0): clean")
+    lines.append(f"Next: {next_action}")
+    print("\n".join(lines[:15]))
+    return 0
+
+
+def _format_sqlite_error(msg: str, rig_dir: Optional[Path]) -> str:
+    if rig_dir is not None and str(rig_dir) not in msg:
+        msg = f"{msg} (rig: {rig_dir})"
+    if any(s in msg.lower() for s in ("no such table", "table does not exist", "non-virtual base table")) and "stigmerig init" not in msg:
+        msg = f"{msg}; run 'stigmerig init'"
     return msg
 
 
-def _handle_task_review_and_approve(args: argparse.Namespace, rig: StigmeRigDB) -> int:
+def _format_cli_error(exc: BaseException, rig_dir: Optional[Path]) -> str:
+    msg = (exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)) or type(exc).__name__
+    sub_mod = sys.modules.get("subprocess")
+    if sub_mod is not None and isinstance(exc, sub_mod.CalledProcessError):
+        detail = next((t for r in (exc.stderr, exc.output) if (t := (r.decode("utf-8", errors="replace") if isinstance(r, bytes) else (r or "")).strip())), "")
+        return f"{msg}: {detail}" if detail and detail not in msg else msg
+    sq_mod = sys.modules.get("sqlite3")
+    if sq_mod is not None and isinstance(exc, sq_mod.DatabaseError):
+        return _format_sqlite_error(msg, rig_dir)
+    return msg
+
+
+def _resolve_review_diff_metrics(args: Any, rig_dir: Path) -> Optional[dict[str, int]]:
+    if not getattr(args, "diffstat", None):
+        return _detect_git_diff_metrics(rig_dir, args.id)
+    from stigmerig.db import parse_diffstat_metrics
+
+    try:
+        return parse_diffstat_metrics(args.diffstat)
+    except ValueError:
+        return None
+
+
+def _build_review_success_payload(
+    args: Any,
+    rig: Any,
+    msg: str,
+    review_diff_metrics: Any,
+    merged_touched: list[str],
+) -> dict[str, Any]:
+    """Assemble JSON output payload (including review_card) for `stigmerig task review`."""
+    from stigmerig.cli_dispatch import build_cli_review_card
+
+    has_ev = bool(getattr(args, "evidence", None))
+    has_ver = bool((getattr(args, "verification_cmd", None) or "").strip())
+    rev_res: dict[str, Any] = {
+        "ok": True,
+        "task_id": args.id,
+        "message": msg,
+        "readiness": {
+            "has_diff_metrics": review_diff_metrics is not None,
+            "has_touched_files": bool(merged_touched),
+            "has_verification_cmd": has_ver,
+            "has_evidence": has_ev,
+        },
+        "review_card": build_cli_review_card(
+            rig, args.id, summary=args.summary, diff_metrics=review_diff_metrics, has_evidence=has_ev, has_verification=has_ver
+        ),
+    }
+    if friction_notes := getattr(args, "friction_notes", None):
+        if friction_count := rig.record_friction(args.id, args.agent, "review", friction_notes):
+            rev_res["friction_recorded"] = friction_count
+    return rev_res
+
+
+def _handle_task_review_and_approve(args: Any, rig: Any) -> int:
     """Execute `stigmerig task review` and `stigmerig task approve` commands."""
     merged_touched = list(dict.fromkeys([*(getattr(args, "touched_paths", None) or ()), *_detect_git_touched_paths(rig.rig_dir, args.id)]))
     if args.subcommand == "review":
-        review_diff_metrics = None
-        if getattr(args, "diffstat", None):
-            try:
-                review_diff_metrics = parse_diffstat_metrics(args.diffstat)
-            except ValueError:
-                review_diff_metrics = None
+        review_diff_metrics = _resolve_review_diff_metrics(args, rig.rig_dir)
         waiver_arg = (
             {"target": args.health_waiver, "reason": args.waiver_reason, "payback_title": args.waiver_payback}
             if getattr(args, "health_waiver", None) is not None
@@ -989,12 +1160,7 @@ def _handle_task_review_and_approve(args: argparse.Namespace, rig: StigmeRigDB) 
         if not ok:
             print(f"[ERROR] Failed to submit task {args.id} for review: {msg}", file=sys.stderr)
             return 1
-        friction_notes = getattr(args, "friction_notes", None)
-        friction_count = rig.record_friction(args.id, args.agent, "review", friction_notes) if friction_notes else 0
-        rev_res: dict[str, Any] = {"ok": True, "task_id": args.id, "message": msg}
-        if friction_count:
-            rev_res["friction_recorded"] = friction_count
-        print(json.dumps(rev_res, indent=2))
+        print(json.dumps(_build_review_success_payload(args, rig, msg, review_diff_metrics, merged_touched), indent=2))
         return 0
 
     fu_ids: list[str] = []
@@ -1014,11 +1180,42 @@ def _handle_task_review_and_approve(args: argparse.Namespace, rig: StigmeRigDB) 
     return 0
 
 
+def _resolve_worktree_repo_root(args: argparse.Namespace, rig: Any) -> Path:
+    from stigmerig.wave import get_git_repo_root
+
+    ws_cwd = next((p for p in (rig.rig_dir.parent, *rig.rig_dir.parents) if p.is_dir()), Path.cwd())
+    probe_cwd = rig.rig_dir if rig.rig_dir.is_dir() else ws_cwd
+    explicit_rig = args.rig_dir is not None or os.environ.get("STIGMERIG_ROOT") is not None
+    repo_root = None if not explicit_rig and not get_git_repo_root(Path.cwd()) else get_git_repo_root(probe_cwd)
+    if not repo_root:
+        raise RuntimeError(f"Not inside a git repository: {ws_cwd}")
+    return repo_root
+
+
+def _is_expected_cli_error(exc: BaseException) -> bool:
+    if isinstance(exc, (PermissionError, KeyError, ValueError, OverflowError, FileNotFoundError, OSError, RuntimeError)):
+        return True
+    sub_mod = sys.modules.get("subprocess")
+    if sub_mod is not None and isinstance(exc, sub_mod.CalledProcessError):
+        return True
+    sq_mod = sys.modules.get("sqlite3")
+    if sq_mod is not None and isinstance(exc, (sq_mod.OperationalError, sq_mod.IntegrityError, sq_mod.DatabaseError)):
+        return True
+    return False
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """CLI main execution routine."""
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    rig: Optional[StigmeRigDB] = None
+    from stigmerig import cli_dispatch
+
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = cli_dispatch.try_fast_stateless_argv(raw_argv)
+    parser: Any = None
+    if args is None:
+        fast_cmd = cli_dispatch.extract_fast_command(raw_argv)
+        parser = cli_dispatch.build_single_stateless_parser(fast_cmd) if fast_cmd else build_parser()
+        args = parser.parse_args(argv)
+    rig: Optional[Any] = None
 
     try:
         if (early_rc := _dispatch_stateless_cli(args, parser)) is not None:
@@ -1027,188 +1224,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         _validate_cli_args(args)
         db_dir = args.path if args.command == "init" and args.path is not None else args.rig_dir
         rig = StigmeRigDB(rig_dir=db_dir)
-
         if args.command == "init":
             return _run_init_cli(args, rig)
 
-        if args.command == "traps":
-            return run_traps_command(args, rig.rig_dir)
-
-        if args.command == "worktree":
-            from stigmerig.wave import get_git_repo_root
-            ws_cwd = next((p for p in (rig.rig_dir.parent, *rig.rig_dir.parents) if p.is_dir()), Path.cwd())
-            probe_cwd = rig.rig_dir if rig.rig_dir.is_dir() else ws_cwd
-            explicit_rig = args.rig_dir is not None or os.environ.get("STIGMERIG_ROOT") is not None
-            if not (repo_root := (None if not explicit_rig and not get_git_repo_root(Path.cwd()) else get_git_repo_root(probe_cwd))):
-                raise RuntimeError(f"Not inside a git repository: {ws_cwd}")
+        repo_root = _resolve_worktree_repo_root(args, rig) if args.command == "worktree" else None
         if missing_dbs := [n for n, p in (("queue.db", rig.queue_db_path), ("audit.db", rig.audit_db_path)) if not p.is_file()]:
             raise FileNotFoundError(f"Uninitialized StigmeRig directory {rig.rig_dir} (missing {', '.join(missing_dbs)}); run 'stigmerig init'")
-        if args.command == "plan" and getattr(args, "subcommand", None) == "advance":
-            from stigmerig.plan import run_plan_command
 
-            return run_plan_command(args, rig)
-        if args.command == "worktree" and args.subcommand == "prune":
-            payload = json.dumps(_prune_worktrees(rig, repo_root, args.delete_branches, args.dry_run), indent=2)
-            if args.output is not None:
-                _write_output(args.output, payload + "\n", rig.rig_dir)
-            print(payload)
-            return 0
-
-        if args.command == "task":
-            if args.subcommand == "create":
-                task = rig.create_task(
-                    task_id=args.id,
-                    title=args.title,
-                    parent_id=args.parent,
-                    tags=args.tags,
-                    author=args.author,
-                    archetype=args.archetype,
-                    priority=args.priority,
-                )
-                print(json.dumps(task, indent=2))
-                return 0
-
-            if args.subcommand == "list":
-                tasks = rig.list_tasks(status=args.status, parent_id=args.parent)
-                print(json.dumps(tasks, indent=2))
-                return 0
-
-            if args.subcommand == "get":
-                task = rig.get_task(args.id)
-                if not task:
-                    print(f"[ERROR] Task {args.id} not found", file=sys.stderr)
-                    return 1
-                out = dict(task)
-                rubric = rig.get_high_friction_rubric(task)
-                if rubric:
-                    out["high_friction_rubric"] = list(rubric)
-                print(json.dumps(out, indent=2))
-                return 0
-
-            if args.subcommand == "claim":
-                ok = rig.claim_task(task_id=args.id, agent=args.agent, ttl_seconds=args.ttl, ignore_backpressure=args.force_backpressure)
-                if ok:
-                    if getattr(args, "json", False):
-                        claimed_task = rig.get_task(args.id) or {}
-                        payload: dict[str, object] = {
-                            "ok": True,
-                            "task_id": args.id,
-                            "claimed_by": args.agent,
-                        }
-                        rubric = rig.get_high_friction_rubric(claimed_task)
-                        if rubric:
-                            payload["high_friction_rubric"] = list(rubric)
-                        print(json.dumps(payload, indent=2))
-                    else:
-                        print(f"Task {args.id} claimed by {args.agent}")
-                    return 0
-                print(f"[ERROR] Failed to claim task {args.id}: {_claim_failure_reason(rig, args.id, args.agent)}", file=sys.stderr)
-                return 1
-
-            if args.subcommand == "done":
-                fu_ids: list[str] = []
-                done_diff_metrics = parse_diffstat_metrics(args.diffstat) if getattr(args, "diffstat", None) else None
-                merged_touched = list(
-                    dict.fromkeys([
-                        *(getattr(args, "touched_paths", None) or ()),
-                        *_detect_git_touched_paths(rig.rig_dir, args.id),
-                    ])
-                )
-                ok, msg = rig.complete_task(
-                    task_id=args.id,
-                    agent=args.agent,
-                    verifier=args.verifier,
-                    allow_self_approval=args.allow_self_approval,
-                    session_id=getattr(args, "session_id", None),
-                    evidence_paths=args.evidence,
-                    touched_paths=merged_touched or None,
-                    model_id=args.model,
-                    follow_ups=getattr(args, "follow_ups", None),
-                    follow_up_ids_out=fu_ids,
-                    diff_metrics=done_diff_metrics,
-                    check_code_health=bool(getattr(args, "check_code_health", False)),
-                )
-                if ok:
-                    friction_notes = getattr(args, "friction_notes", None)
-                    friction_count = (
-                        rig.record_friction(args.id, args.agent, "done", friction_notes)
-                        if friction_notes
-                        else 0
-                    )
-                    next_step = rig.get_next_workflow_step(args.id)
-                    res: dict[str, Any] = {
-                        "ok": True,
-                        "task_id": args.id,
-                        "message": msg,
-                        "next_workflow_step": next_step,
-                    }
-                    if fu_ids:
-                        res["follow_up_ids"] = fu_ids
-                    if friction_count:
-                        res["friction_recorded"] = friction_count
-                    print(json.dumps(res, indent=2))
-                    return 0
-                print(f"[ERROR] Failed to complete task {args.id}: {msg}", file=sys.stderr)
-                return 1
-
-            if args.subcommand in ("review", "approve"):
-                return _handle_task_review_and_approve(args, rig)
-
-            if args.subcommand == "fail":
-                ok = rig.fail_task(task_id=args.id, agent=args.agent, reason=args.reason)
-                if ok:
-                    friction_notes = getattr(args, "friction_notes", None)
-                    if friction_notes:
-                        rig.record_friction(args.id, args.agent, "fail", friction_notes)
-                    print(f"Task {args.id} marked blocked: {args.reason}")
-                    return 0
-                print(f"[ERROR] Failed to mark task {args.id} blocked", file=sys.stderr)
-                return 1
-
-        if args.command == "audit":
-            if args.subcommand == "log":
-                entry_hash = rig.log_audit(
-                    task_id=args.task,
-                    action=args.action,
-                    agent=args.agent,
-                    verification_status=args.status,
-                    payload=args.payload,
-                )
-                print(f"Logged audit entry: {entry_hash}")
-                return 0
-
-            if args.subcommand == "verify":
-                ok, msg = rig.verify_audit_chain()
-                if ok:
-                    print(f"Audit verification PASSED: {msg}")
-                    return 0
-                print(f"[ERROR] Audit verification FAILED: {msg}", file=sys.stderr)
-                return 1
-
-        if args.command == "board":
-            if args.subcommand == "sync":
-                path = rig.sync_board()
-                print(f"Board synchronized: {path}")
-                return 0
-
-        if args.command == "telemetry":
-            return _run_telemetry_cli(args, rig)
-
-        return 0
-    except (
-        PermissionError,
-        KeyError,
-        ValueError,
-        OverflowError,
-        FileNotFoundError,
-        OSError,
-        RuntimeError,
-        subprocess.CalledProcessError,
-        sqlite3.OperationalError,
-        sqlite3.IntegrityError,
-        sqlite3.DatabaseError,
-    ) as exc:
-        target_rig = (rig.rig_dir if rig is not None else resolve_rig_dir(args.path if args.command == "init" and getattr(args, "path", None) is not None else getattr(args, "rig_dir", None))) if isinstance(exc, sqlite3.DatabaseError) else None
+        helpers = {
+            "repo_root": repo_root,
+            "prune_worktrees": _prune_worktrees,
+            "write_output": _write_output,
+            "detect_diff_metrics": _detect_git_diff_metrics,
+            "detect_touched_paths": _detect_git_touched_paths,
+            "handle_review_approve": _handle_task_review_and_approve,
+            "run_telemetry": _run_telemetry_cli,
+            "run_refocus": _run_refocus_cli,
+        }
+        return cli_dispatch.dispatch_stateful_command(args, rig, helpers)
+    except Exception as exc:
+        if not _is_expected_cli_error(exc):
+            raise
+        sq_mod = sys.modules.get("sqlite3")
+        is_db_err = sq_mod is not None and isinstance(exc, sq_mod.DatabaseError)
+        target_rig = (
+            rig.rig_dir
+            if rig is not None
+            else _resolve_rig_dir_light(args.path if args.command == "init" and getattr(args, "path", None) is not None else getattr(args, "rig_dir", None))
+        ) if is_db_err else None
         print(f"[ERROR] {_format_cli_error(exc, target_rig)}", file=sys.stderr)
         return 1
 

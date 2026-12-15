@@ -22,6 +22,8 @@ DEFAULT_VALID_ARCHETYPES: tuple[str, ...] = (
     "stigmerig_coordinator",
 )
 TERMINAL_TASK_STATUSES: tuple[str, ...] = ("done", "cancelled", "canceled", "archived")
+EXEMPT_PLAN_PREFIXES: tuple[str, ...] = ("spk-", "lrn-")
+EXEMPT_PLAN_NAMES: frozenset[str] = frozenset({"readme.md", "index.md"})
 
 _PHASE_HEADER_RE = re.compile(r"^(#{2,3})\s*Phase\s*0?([0-9a-zA-Z_-]+)(?::|\s|-|$)(.*)$", re.IGNORECASE | re.MULTILINE)
 _ANY_TASK_RE = re.compile(r"^[*-]\s+\[([ xX])\]\s+(?:TSK-[0-9]+:\s*)?(.*?)(?:\s+\[(?:archetype:\s*)?([a-zA-Z0-9_]+)\])?$")
@@ -58,7 +60,7 @@ def _hydrate_spec_context(
     spec_items: list[str],
     layer2_files: list[str],
     explicit_lines: list[str],
-    max_chars: int = 2400,
+    max_chars: int = 4800,
 ) -> Optional[str]:
     """Hydrate task context from explicit lines and file-matched spec blocks."""
     cands = [(n, Path(n).name) for f in layer2_files or () if (n := f.strip().replace("\\", "/"))]
@@ -74,7 +76,18 @@ def _hydrate_spec_context(
     if not combined:
         return None
     joined = "\n\n".join(combined)
-    return joined[:max_chars] + f"\n... [SPEC TRUNCATED at {max_chars:,} chars]" if len(joined) > max_chars else joined
+    if len(joined) <= max_chars:
+        return joined
+    cut = joined.rfind("\n", 0, max_chars)
+    prefix = joined[:cut] if cut > 0 else joined[:max_chars]
+    omitted_tail = joined[len(prefix):]
+    omitted_headers = [
+        ln.strip()[:80]
+        for ln in omitted_tail.splitlines()
+        if ln.strip().startswith(("#", "**"))
+    ][:5]
+    anchor_hint = f"; omitted sections: {', '.join(omitted_headers)}" if omitted_headers else ""
+    return f"{prefix}\n... [SPEC TRUNCATED at {max_chars:,} chars{anchor_hint}]"
 
 
 def discover_plan_phases(plan_path: str | Path) -> list[dict[str, Any]]:
@@ -120,10 +133,30 @@ def _find_phase_block(plan_path: Path, phase_id: str | int) -> str:
     return content[m.end() : (m2.start() if m2 else len(content))]
 
 
+def _extract_inline_tags(raw_title: str) -> tuple[str, list[str]]:
+    """Strip inline `(tags: a, b)` suffix from task title and return extracted tags."""
+    tags: list[str] = []
+
+    def _collect(match: re.Match[str]) -> str:
+        for tok in re.split(r"[,;\s]+", match.group(1).strip()):
+            clean = tok.strip().strip("'\"`")
+            if clean and clean not in tags:
+                tags.append(clean)
+        return ""
+
+    cleaned = re.sub(r"\s*\(\s*tags?:\s*([^)]+)\)", _collect, raw_title, flags=re.IGNORECASE).strip()
+    return cleaned, tags
+
+
 def _parse_task_header(tm: re.Match[str], allowed: set[str]) -> dict[str, Any]:
     """Create a task definition dictionary from an unchecked checkbox match."""
-    raw_title = tm.group(1).strip()
+    raw_title, inline_tags = _extract_inline_tags(tm.group(1).strip())
     arch = tm.group(2).strip() if tm.group(2) else None
+    if arch is None:
+        if m_arch := re.search(r"\s*\[(?:archetype:\s*)?([a-zA-Z0-9_]+)\]\s*$", raw_title):
+            if m_arch.group(1) in allowed:
+                arch = m_arch.group(1)
+                raw_title = raw_title[:m_arch.start()].strip()
     if arch not in allowed:
         arch = None
     isolated = "[isolated]" in raw_title.lower()
@@ -134,6 +167,7 @@ def _parse_task_header(tm: re.Match[str], allowed: set[str]) -> dict[str, Any]:
         "archetype": arch,
         "priority": 100,
         "task_type": "task",
+        "tags": inline_tags,
         "criteria": [],
         "layer2_files": [],
         "context_lines": [],
@@ -150,6 +184,17 @@ def _add_layer2_files(task: dict[str, Any], raw_text: str) -> None:
             task["layer2_files"].append(clean)
 
 
+def _add_subbullet_tags(task: dict[str, Any], raw_text: str) -> None:
+    """Append unique normalized tags from a `tags:` sub-bullet line."""
+    bucket = task.setdefault("tags", [])
+    seen = {str(x).lower() for x in bucket}
+    for tok in re.split(r"[,;\s]+", raw_text.strip()):
+        clean = tok.strip().strip("'\"`")
+        if clean and clean.lower() not in seen:
+            seen.add(clean.lower())
+            bucket.append(clean)
+
+
 def _apply_subbullet(task: dict[str, Any], sub_text: str) -> None:
     """Populate task metadata from one indented markdown sub-bullet line."""
     if sub_text.lower() in ("isolated", "isolated: true", "[isolated]", "tier: b"):
@@ -163,6 +208,8 @@ def _apply_subbullet(task: dict[str, Any], sub_text: str) -> None:
     elif m := re.match(r"^(?:criteria|criterion|ac|acceptance(?:\s+criteria)?):\s*(.*)$", sub_text, re.IGNORECASE):
         if (val := _unwrap_symmetric_quotes(m.group(1))) and val not in task["criteria"]:
             task["criteria"].append(val)
+    elif m := re.match(r"^tags?:\s*(.*)$", sub_text, re.IGNORECASE):
+        _add_subbullet_tags(task, m.group(1))
     elif (sub_text.endswith(_PATH_EXTS) or sub_text.startswith(("factory/", "wiki/", "tests/", "docs/", "src/"))) and " " not in sub_text:
         _add_layer2_files(task, sub_text)
     elif sub_text not in task["criteria"]:
@@ -247,6 +294,20 @@ def _pick_target_phase(phases: list[dict[str, Any]], phase_override: Optional[st
     return next((p["phase_id"] for p in phases if p["has_unchecked"]), None)
 
 
+def _merge_seeded_tags(epic_tags: Optional[str], task_tags: Sequence[str]) -> Optional[str]:
+    """Inherit non-epic tags from parent epic and merge per-task tags."""
+    merged: list[str] = []
+    seen: set[str] = set()
+    raw_parts = [t.strip() for t in str(epic_tags or "").split(",") if t.strip()]
+    for tok in (*raw_parts, *(str(t).strip() for t in task_tags if str(t).strip())):
+        low = tok.lower()
+        if low == "epic" or low in seen:
+            continue
+        seen.add(low)
+        merged.append(tok)
+    return ",".join(merged) or None
+
+
 def advance_plan_phase(
     rig: Any,
     epic_id: str,
@@ -291,7 +352,7 @@ def advance_plan_phase(
             task_id=tid,
             title=spec["title"],
             parent_id=epic_id,
-            tags=epic.get("tags"),
+            tags=_merge_seeded_tags(epic.get("tags"), spec.get("tags") or ()),
             author=author,
             archetype=spec.get("archetype") or "diff_synthesizer",
             priority=spec.get("priority", 100),
@@ -301,9 +362,87 @@ def advance_plan_phase(
     return {"ok": True, "epic_id": epic_id, "phase": target_phase, "seeded_count": len(seeded), "tasks": seeded}
 
 
+def is_active_wip_plan(filename: str) -> bool:
+    """Return True if a top-level file in plans_dir counts toward active plan WIP."""
+    lower = filename.strip().lower()
+    if not lower.endswith(".md"):
+        return False
+    if lower in EXEMPT_PLAN_NAMES:
+        return False
+    if any(lower.startswith(prefix) for prefix in EXEMPT_PLAN_PREFIXES):
+        return False
+    return True
+
+
+def list_active_wip_plans(plans_dir: Path) -> list[str]:
+    """Return sorted active non-spike plan filenames directly inside plans_dir."""
+    if not plans_dir.is_dir():
+        return []
+    try:
+        return sorted(
+            entry.name
+            for entry in plans_dir.iterdir()
+            if entry.is_file() and is_active_wip_plan(entry.name)
+        )
+    except OSError:
+        return []
+
+
+def check_active_plans_wip(
+    rig_dir: Optional[Path | str] = None,
+    *,
+    plans_dir: Optional[Path | str] = None,
+    max_active_plans: Optional[int] = None,
+) -> dict[str, Any]:
+    """Evaluate active non-spike plans in plans_dir against opt-in rig.json max_active_plans."""
+    from stigmerig.traps_config import load_rig_config, resolve_rig_dir
+
+    resolved_rig = resolve_rig_dir(rig_dir)
+    cfg = load_rig_config(resolved_rig)
+    if plans_dir is not None:
+        resolved_plans = Path(plans_dir)
+        if not resolved_plans.is_absolute():
+            resolved_plans = resolved_rig.parent / resolved_plans
+    else:
+        cfg_plans = Path(str(cfg.get("plans_dir") or "docs/plans"))
+        resolved_plans = cfg_plans if cfg_plans.is_absolute() else (resolved_rig.parent / cfg_plans)
+
+    eff_cap = max_active_plans if max_active_plans is not None else cfg.get("max_active_plans")
+    if eff_cap is not None and (isinstance(eff_cap, bool) or not isinstance(eff_cap, int) or eff_cap < 1):
+        raise ValueError(f"max_active_plans must be a positive integer (>= 1), got {eff_cap!r}")
+
+    active = list_active_wip_plans(resolved_plans)
+    if eff_cap is None:
+        return {
+            "ok": True,
+            "active_plans": active,
+            "active_count": len(active),
+            "max_active_plans": None,
+            "plans_dir": str(resolved_plans),
+            "message": f"Active plan WIP cap disabled ({len(active)} active plan(s)).",
+        }
+    ok = len(active) <= eff_cap
+    if ok:
+        suffix = f": {', '.join(active)}" if active else "."
+        msg = f"Active plan WIP within cap ({len(active)}/{eff_cap}){suffix}"
+    else:
+        msg = (
+            f"Active plan WIP cap exceeded ({len(active)}/{eff_cap}): {', '.join(active)}. "
+            "Move finished plans to completed/ or deferred/, or use SPK-*.md for short spikes."
+        )
+    return {
+        "ok": ok,
+        "active_plans": active,
+        "active_count": len(active),
+        "max_active_plans": eff_cap,
+        "plans_dir": str(resolved_plans),
+        "message": msg,
+    }
+
+
 def add_plan_parser(subparsers: Any) -> argparse.ArgumentParser:
-    """Register `stigmerig plan phases|advance` CLI subcommands."""
-    p_plan = subparsers.add_parser("plan", help="Parse markdown plans and advance rolling waves")
+    """Register `stigmerig plan phases|advance|wip` CLI subcommands."""
+    p_plan = subparsers.add_parser("plan", help="Parse markdown plans, check WIP caps, and advance rolling waves")
     plan_sub = p_plan.add_subparsers(dest="subcommand", required=True)
     p_ph = plan_sub.add_parser("phases", help="Inspect phases and completion counts in a plan")
     p_ph.add_argument("--plan", required=True, help="Path to markdown plan file")
@@ -316,13 +455,19 @@ def add_plan_parser(subparsers: Any) -> argparse.ArgumentParser:
     p_adv.add_argument("--author", default="stigmerig", help="Author attribution for created tasks")
     p_adv.add_argument("--dry-run", action="store_true", help="Preview phase seeding without writing queue.db")
     p_adv.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_wip = plan_sub.add_parser("wip", help="Check active non-spike plans against rig.json max_active_plans")
+    p_wip.add_argument("--plans-dir", default=None, help="Override plans directory path")
+    p_wip.add_argument("--max-active", type=int, default=None, help="Override max_active_plans cap (>= 1)")
+    p_wip.add_argument("--json", action="store_true", help="Emit JSON WIP status")
     return p_plan
 
 
 def run_plan_command(args: argparse.Namespace, rig: Optional[Any] = None) -> int:
-    """Execute `stigmerig plan phases|advance` CLI command."""
+    """Execute `stigmerig plan phases|advance|wip` CLI command."""
     as_json = bool(getattr(args, "json", False))
-    if getattr(args, "subcommand", "") == "phases":
+    sub = getattr(args, "subcommand", "")
+    if sub == "phases":
         phases = discover_plan_phases(args.plan)
         if as_json:
             print(json.dumps({"ok": True, "plan": str(args.plan), "phases": phases}, indent=2))
@@ -330,6 +475,18 @@ def run_plan_command(args: argparse.Namespace, rig: Optional[Any] = None) -> int
             for p in phases:
                 print(f"{p['title']}: {p['completed_tasks']}/{p['total_tasks']} done")
         return 0
+    if sub == "wip":
+        res = check_active_plans_wip(
+            rig_dir=getattr(args, "rig_dir", None),
+            plans_dir=getattr(args, "plans_dir", None),
+            max_active_plans=getattr(args, "max_active", None),
+        )
+        if as_json:
+            print(json.dumps(res, indent=2))
+        else:
+            prefix = "[PASS]" if res["ok"] else "[FAIL]"
+            print(f"{prefix} {res['message']}")
+        return 0 if res["ok"] else 1
     if rig is None:
         print("[ERROR] StigmeRigDB instance required for plan advance", file=sys.stderr)
         return 1
@@ -341,5 +498,10 @@ def run_plan_command(args: argparse.Namespace, rig: Optional[Any] = None) -> int
         dry_run=bool(getattr(args, "dry_run", False)),
         author=getattr(args, "author", "stigmerig"),
     )
+    dirty_fn = getattr(rig, "detect_dirty_locked_tests", None)
+    if callable(dirty_fn) and (dirty_tests := dirty_fn()):
+        res.setdefault("warnings", []).append(
+            f"Dirty locked test file(s) may block task review under enforce_test_lock: {', '.join(dirty_tests)}"
+        )
     print(json.dumps(res, indent=2) if as_json else str(res))
     return 0 if res.get("ok") else 1

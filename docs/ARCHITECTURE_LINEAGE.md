@@ -14,6 +14,7 @@ Each decision trades distributed complexity for deterministic local execution an
 - **Lease-Fenced CAS Claims**: Atomic version checks and TTL leases prevent duplicate claims. Expired leases recover stalled work automatically.
 - **Isolated Git Worktrees**: Parallel workers run inside `.worktrees/<ID>` branches before merging verified diffs into `main`.
 - **Builder and Verifier Separation**: Closing reviewed tasks requires an independent verifier principal. Critical paths also require SHA-256 evidence.
+- **Zero-Dependency Loopback UI and Pluggable Themes**: Serves optional views on `127.0.0.1` via stdlib threads, local `.woff2` fonts, and Keyed DOM updates without Electron. Release builds compile screenshots via `scripts/build_ui_screenshots.py` with DOM leak checks.
 - **Bounded Waves and Review Backpressure**: Waves cap concurrency at 5 tasks. Setting `max_pending_review` throttles new claims before review queues flood.
 
 ### Adapt

@@ -55,16 +55,14 @@ Declare: `[skill: stigmerig-sprint-batch | engine: stigmerig | mode: stigmergic-
 - Implementers acquire CAS leases (`stigmerig task claim --id <id> --agent <agent>`).
 - Never self-approve tasks; route verification to independent verifiers or leaf subagents.
 - Use `--lock-tests` during builder waves so test files stay immutable after `unit_tester` lands failing tests.
-- **Diff-Shrink Rework Rule:** Cap rework at 2 rounds (`3` total dispatches); pass only failing criteria, stderr, and file diffs. Escalate after round 2 via `stigmerig task fail`.
+- **Diff-Shrink Rework Rule:** Cap rework at 2 rounds (`3` total dispatches). Pass only failing criteria, stderr, and diffs. Escalate after round 2 via `stigmerig task fail`. Include a brief plain-language summary of the blocker and needed decision.
 
 ### Stage 4: Pre-Commit Quality Gates & Handoff
 Before committing on the current target branch:
-1. `stigmerig secrets scan --staged`
-2. `stigmerig traps scan`
-3. `stigmerig health diff`
-4. Transition via `stigmerig task review` + `stigmerig task approve` (or `stigmerig task done --verifier <v> --evidence <path>`), passing repeatable `--follow-up "<title>"` flags for non-blocking `DEFER` items.
-5. Commit modified task files cleanly (`git add <explicit-paths> && git commit -m "<type>(<id>): <summary>"`).
+1. Run `stigmerig gate --staged --json` as the default single-process pre-commit check (or `secrets scan --staged`, `traps scan`, and `health diff` individually when granular output is needed).
+2. Transition via `stigmerig task review` + `stigmerig task approve` (or `stigmerig task done --verifier <v> --evidence <path>`), passing repeatable `--follow-up "<title>"` flags for non-blocking `DEFER` items.
+3. Commit modified task files cleanly (`git add <explicit-paths> && git commit -m "<type>(<id>): <summary>"`).
 
 ### Stage 5: Wave Retro, Swarm Traps, & Plan Archiving
 1. Run `stigmerig telemetry metrics --json` after each wave to inspect `dmv_alert` (`verify_only_ratio <= 0.30`), `review_bottleneck_alert`, `oversized_diff_tasks`, and auto-harvested blocker traps in `traps.json`.
-2. When the final wave closes, run `stigmerig audit verify`, update plan frontmatter to `status: completed`, and move the plan file into `<plans_dir>/completed/`.
+2. When the final wave closes, run `stigmerig audit verify` and update plan frontmatter to `status: completed`. Move the plan file and any sibling `.html` companion into `<plans_dir>/completed/`.

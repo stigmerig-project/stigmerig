@@ -308,6 +308,15 @@ class TestPolyglotHealthAndTopology(unittest.TestCase):
         self.assertEqual(rc_fail, 1)
         self.assertFalse(json.loads(out_fail.getvalue())["ok"])
 
+        # Subtree scan where caller imports via outer package prefix (`from outer.pkg.lib.helper import fn`)
+        sub = repo / "outer" / "pkg"
+        (sub / "lib").mkdir(parents=True)
+        (sub / "lib" / "helper_mod.py").write_text("VAL = 42\n", encoding="utf-8")
+        (sub / "runner.py").write_text("from outer.pkg.lib.helper_mod import VAL\nif __name__ == '__main__':\n    print(VAL)\n", encoding="utf-8")
+        sub_graph, _ = build_polyglot_topology(sub)
+        self.assertGreaterEqual(sub_graph.in_degree("lib/helper_mod.py"), 1)
+
+
 
 if __name__ == "__main__":
     unittest.main()

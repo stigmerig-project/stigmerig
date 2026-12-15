@@ -243,3 +243,75 @@ def test_cli_guide_and_install_dry_run_without_queue_db(
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
     assert not (rig_dir / "queue.db").exists()
+
+
+def test_guide_ui_topic_and_l1_token_budget(tmp_path: Path) -> None:
+    """render_guide(topic='ui') renders UI spec while L1 stays <= 300 tokens."""
+    rig_dir = tmp_path / ".stigmerig"
+    rig_dir.mkdir()
+    l1_text = render_guide(rig_dir=rig_dir, tier="L1")
+    assert estimate_text_tokens(l1_text)["estimated_tokens_composite"] <= 300
+    ui_text = render_guide(rig_dir=rig_dir, topic="ui")
+    assert "stigmerig ui" in ui_text
+    assert "--ensure" in ui_text
+    assert "--allow-sentinel" in ui_text
+
+
+def test_install_ui_autostart_hooks_opt_in_merge_and_fail_closed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Plain install leaves hooks untouched; --with-ui-autostart merges/fails closed cleanly."""
+    (tmp_path / ".agents").mkdir()
+    (tmp_path / ".claude").mkdir()
+    ag_hooks = tmp_path / ".agents" / "hooks.json"
+    cl_hooks = tmp_path / ".claude" / "settings.local.json"
+    existing_ag = {"context-compaction-sentinel": {"PreCompact": [{"type": "command", "command": "echo keep"}]}}
+    existing_cl = {"hooks": {"SessionStart": [{"matcher": "", "hooks": [{"type": "command", "command": "echo keep"}]}]}}
+    _write_json(ag_hooks, existing_ag)
+    _write_json(cl_hooks, existing_cl)
+
+    assert cli.main(["install", "--root", str(tmp_path), "--harness", "all", "--apply", "--json"]) == 0
+    capsys.readouterr()
+    assert json.loads(ag_hooks.read_text(encoding="utf-8")) == existing_ag
+    assert json.loads(cl_hooks.read_text(encoding="utf-8")) == existing_cl
+
+    assert cli.main(["install", "--root", str(tmp_path), "--harness", "all", "--with-ui-autostart", "--apply", "--json"]) == 0
+    capsys.readouterr()
+    ag_merged = json.loads(ag_hooks.read_text(encoding="utf-8"))
+    assert ag_merged["context-compaction-sentinel"] == existing_ag["context-compaction-sentinel"]
+    assert "stigmerig-ui-ensure" in ag_merged
+    cl_merged = json.loads(cl_hooks.read_text(encoding="utf-8"))
+    assert len(cl_merged["hooks"]["SessionStart"]) == 2
+
+    ag_hooks.write_text('["not", "an", "object"]', encoding="utf-8")
+    assert cli.main(["install", "--root", str(tmp_path), "--harness", "antigravity", "--with-ui-autostart", "--apply", "--json"]) == 1
+    err_payload = json.loads(capsys.readouterr().out)
+    assert err_payload["ok"] is False
+    assert ag_hooks.read_text(encoding="utf-8") == '["not", "an", "object"]'
+
+
+def test_uninstall_ui_autostart_preserves_existing_hooks(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Uninstall removes managed UI hooks only when --with-ui-autostart is passed."""
+    (tmp_path / ".agents").mkdir()
+    (tmp_path / ".claude").mkdir()
+    ag_hooks = tmp_path / ".agents" / "hooks.json"
+    cl_hooks = tmp_path / ".claude" / "settings.local.json"
+    existing_ag = {"context-compaction-sentinel": {"PreCompact": [{"type": "command", "command": "echo keep"}]}}
+    existing_cl = {"hooks": {"SessionStart": [{"matcher": "", "hooks": [{"type": "command", "command": "echo keep"}]}]}}
+    _write_json(ag_hooks, existing_ag)
+    _write_json(cl_hooks, existing_cl)
+
+    assert cli.main(["install", "--root", str(tmp_path), "--harness", "all", "--with-ui-autostart", "--apply", "--json"]) == 0
+    capsys.readouterr()
+
+    assert cli.main(["install", "--root", str(tmp_path), "--harness", "all", "--uninstall", "--apply", "--json"]) == 0
+    capsys.readouterr()
+    assert "stigmerig-ui-ensure" in json.loads(ag_hooks.read_text(encoding="utf-8"))
+    assert len(json.loads(cl_hooks.read_text(encoding="utf-8"))["hooks"]["SessionStart"]) == 2
+
+    assert cli.main(["install", "--root", str(tmp_path), "--harness", "all", "--uninstall", "--with-ui-autostart", "--apply", "--json"]) == 0
+    capsys.readouterr()
+    assert json.loads(ag_hooks.read_text(encoding="utf-8")) == existing_ag
+    assert json.loads(cl_hooks.read_text(encoding="utf-8")) == existing_cl

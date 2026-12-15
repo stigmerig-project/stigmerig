@@ -1,0 +1,16 @@
+{
+  "name": "StigmeRig Mission Control",
+  "short_name": "StigmeRig",
+  "description": "Local-first multi-agent coordination Kanban board.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#161412",
+  "theme_color": "#1a1714",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "type": "image/svg+xml",
+      "sizes": "any"
+    }
+  ]
+}

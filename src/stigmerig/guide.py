@@ -25,7 +25,7 @@ GUIDE_TOPICS: Dict[str, Dict[str, Any]] = {
     "install": {
         "summary": "Scan clients and install or sync skills.",
         "commands": ["stigmerig install", "stigmerig install --pack all --apply", "stigmerig install --check"],
-        "flags": ["--pack", "--harness", "--scope", "--root", "--dry-run", "--apply", "--sync", "--check", "--uninstall", "--force", "--json"],
+        "flags": ["--pack", "--harness", "--scope", "--root", "--dry-run", "--apply", "--sync", "--check", "--uninstall", "--with-ui-autostart", "--force", "--json"],
         "exit_codes": {"0": "Preview or operation succeeded", "1": "Drift, local modification, or unsafe path"},
         "json_keys": ["ok", "mode", "detected", "actions", "skills"],
     },
@@ -93,48 +93,108 @@ GUIDE_TOPICS: Dict[str, Dict[str, Any]] = {
         "json_keys": ["status", "checkpoint", "action", "mode"],
     },
     "plan": {
-        "summary": "Inspect plan phases and advance rolling-wave tasks.",
-        "commands": ["stigmerig plan phases --plan <path> --json", "stigmerig plan advance --epic <id> --plan <path>"],
-        "flags": ["--plan", "--epic", "--phase", "--author", "--dry-run", "--json"],
-        "exit_codes": {"0": "Phases parsed or seeded", "1": "Active tasks remain or wave cap exceeded"},
-        "json_keys": ["phases", "phase_id", "unchecked_count", "created"],
+        "summary": "Inspect plan phases, check WIP caps, and advance rolling-wave tasks.",
+        "commands": [
+            "stigmerig plan phases --plan <path> --json",
+            "stigmerig plan advance --epic <id> --plan <path>",
+            "stigmerig plan wip --json",
+        ],
+        "flags": ["--plan", "--epic", "--phase", "--author", "--dry-run", "--plans-dir", "--max-active", "--json"],
+        "exit_codes": {"0": "Phases parsed, seeded, or WIP within cap", "1": "Active tasks remain, wave cap or plan WIP cap exceeded"},
+        "json_keys": ["phases", "phase_id", "unchecked_count", "created", "active_plans", "max_active_plans"],
+    },
+    "mcp": {
+        "summary": "Run native stdio MCP server with airgap containment.",
+        "commands": ["stigmerig mcp --root <repo>", "stigmerig mcp --root <repo> --allow-rig sub/.stigmerig"],
+        "flags": ["--root", "--allow-rig", "--timeout"],
+        "exit_codes": {"0": "Stdio server exited cleanly on EOF", "1": "Invalid configuration or airgap violation"},
+        "json_keys": ["jsonrpc", "result", "error", "tools"],
+    },
+    "gate": {
+        "summary": "Run unified secrets, traps, health, and test-lock gate.",
+        "commands": ["stigmerig gate --changed --json", "stigmerig gate --staged --json", "stigmerig gate --full --json"],
+        "flags": ["--changed", "--staged", "--full", "--task", "--json"],
+        "exit_codes": {"0": "All hard gates passed", "1": "Secret, trap, health, or test-lock violation"},
+        "json_keys": ["ok", "mode", "scanned_files", "gates", "high_friction_matches", "violations", "next_action"],
+    },
+    "ui": {
+        "summary": "Manage loopback Kanban UI server and SessionStart autostart.",
+        "commands": ["stigmerig ui --ensure", "stigmerig ui status --json", "stigmerig ui stop", "stigmerig ui --open"],
+        "flags": ["--ensure", "--port", "--auto-port", "--open", "--app-window", "--hook", "--quiet", "--allow-sentinel", "--json"],
+        "exit_codes": {"0": "UI running, already healthy, or hook succeeded", "1": "Sentinel refusal, port conflict, or shutdown failure"},
+        "json_keys": ["ok", "running", "already_running", "url", "port", "pid", "rig_dir"],
     },
 }
 
 
-def _load_guide_policy(rig_dir: Optional[Path | str]) -> Dict[str, Any]:
-    """Load rig.json policy safely without creating files or databases."""
-    from stigmerig.db import load_rig_config, resolve_rig_dir
+def _resolve_guide_rig_dir(rig_dir: Optional[Path | str]) -> Path:
+    """Resolve .stigmerig directory without importing stigmerig.db."""
+    import os
 
-    resolved = resolve_rig_dir(rig_dir)
-    cfg = load_rig_config(resolved)
+    if rig_dir:
+        return Path(rig_dir).resolve()
+    env_root = os.environ.get("STIGMERIG_ROOT")
+    if env_root:
+        return Path(env_root).resolve()
+    return (Path.cwd() / ".stigmerig").resolve()
+
+
+def _load_guide_policy(rig_dir: Optional[Path | str]) -> Dict[str, Any]:
+    """Load rig.json policy safely without importing db or creating files."""
+    resolved = _resolve_guide_rig_dir(rig_dir)
+    cfg_path = resolved / "rig.json"
+    cfg: Dict[str, Any] = {}
+    if cfg_path.is_file():
+        try:
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"Invalid rig.json in {resolved}: {exc}") from exc
+        if not isinstance(raw, dict):
+            raise ValueError(f"Invalid rig.json in {resolved}: expected JSON object")
+        cfg = raw
+    plan_review = cfg.get("plan_review") or {"independence_mode": "zero_episode"}
+    if not isinstance(plan_review, dict):
+        raise ValueError("Invalid plan_review in rig.json: must be an object")
+    mode = plan_review.get("independence_mode", "zero_episode")
+    if mode not in ("zero_episode", "cross_model", "advisory"):
+        raise ValueError(f"Invalid plan_review.independence_mode in rig.json: {mode!r}")
+    traps_cfg = cfg.get("traps") or {}
+    if not isinstance(traps_cfg, dict):
+        raise ValueError("Invalid traps in rig.json: must be an object")
+    tags = cfg.get("high_friction_tags")
+    norm_tags = sorted(str(t).strip().lower() for t in tags) if isinstance(tags, list) else []
     return {
         "rig_dir": str(resolved),
         "plans_dir": cfg.get("plans_dir", "docs/plans"),
         "retros_dir": cfg.get("retros_dir", ".stigmerig/retros"),
-        "plan_review": cfg.get("plan_review", {"independence_mode": "zero_episode"}),
+        "plan_review": {"independence_mode": mode},
         "max_pending_review": cfg.get("max_pending_review"),
+        "max_active_plans": cfg.get("max_active_plans"),
         "enforce_test_lock": bool(cfg.get("enforce_test_lock", False)),
         "enforce_code_health": bool(cfg.get("enforce_code_health", False)),
         "max_diff_lines": int(cfg.get("max_diff_lines", 400)),
-        "high_friction_tags": sorted(cfg.get("high_friction_tags", ())),
-        "traps_registry": cfg.get("traps", {}).get("registry_path"),
+        "high_friction_tags": norm_tags,
+        "traps_registry": traps_cfg.get("registry_path"),
     }
 
 
 def _render_l1_markdown(policy: Dict[str, Any]) -> str:
-    """Render compact L1 capability router under 300 tokens."""
-    lines = ["# StigmeRig L1 Index", ""]
-    for name, info in GUIDE_TOPICS.items():
-        lines.append(f"- `{name}`: {info['summary']}")
+    """Render 4-verb Golden Path L1 guide strictly under 250 tokens."""
     tags = ", ".join(policy["high_friction_tags"]) or "none"
-    lines.extend([
+    topic_list = ", ".join(GUIDE_TOPICS)
+    lines = [
+        "# StigmeRig L1 Golden Path",
         "",
+        "1. `stigmerig task claim --next --agent <name>` — Claim top unblocked task",
+        "2. `stigmerig gate --changed --json` — Verify secrets, traps, health, test-lock",
+        "3. `stigmerig task review --id <ID>` / `done` — Verify & close with `--evidence`",
+        "4. `stigmerig refocus` — Compact post-compaction queue anchor",
+        "",
+        f"Topics (`--topic <name>`): {topic_list}",
         f"Policy: plans={policy['plans_dir']}, retros={policy['retros_dir']}, "
         f"review={policy['plan_review'].get('independence_mode')}, "
         f"diff<={policy['max_diff_lines']}, friction=[{tags}].",
-        "Run `stigmerig guide --topic <group>` for flags, exit codes, and JSON keys.",
-    ])
+    ]
     return "\n".join(lines)
 
 

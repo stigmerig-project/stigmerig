@@ -88,4 +88,9 @@ Derive `Verdict` from: `script_gates_clean`, `paraphrase_match`, `disjoint_waves
 | All six booleans true (single-round spike/learning) | `APPROVED FOR SPRINT-BATCH (SPIKE SINGLE-ROUND)` |
 | All six booleans true | `APPROVED FOR SPRINT-BATCH` |
 
-Conclude with `# Plan Review Evaluation: [Title]`, Context Gates / Overlay status, 1-line Pre-Mortem, `## 1. Panel Assessment`, `## 2. Identified Risks & Applied Edits`, and `## 3. Approval Recommendation` (Readiness Booleans, Verdict, Door Classification).
+Lead `# Plan Review Evaluation: [Title]` with a plain-language summary (under 1 paragraph). Explain what changes and why.
+Follow with Context Gates / Overlay status, a 1-line Pre-Mortem, and `## 1. Panel Assessment`.
+Finish with `## 2. Identified Risks & Applied Edits` and `## 3. Approval Recommendation` (Readiness Booleans, Verdict, Door Classification).
+On `HUMAN_HOLD` or `ESCALATE`, state the concrete trade-off and recommended option in plain language.
+Offer an optional sibling `PLAN-<slug>.html` companion for complex plans (over 3 phases, 6 files, or multi-service scope).
+Keep the HTML file self-contained offline, derived from the Markdown plan, and stamped with the revision round.

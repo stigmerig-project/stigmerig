@@ -28,6 +28,9 @@ Every retrospective evaluates all five lenses with cited commits, telemetry metr
 - Target: [Task ID, Epic, Session, or Toolchain]
 - Evidence Sources: [Git commits, stigmerig telemetry/health outputs, task contexts]
 
+## Plain-Language Summary
+[At most 1 paragraph stating what shipped, the main slowdown, and one key next change.]
+
 ## 1. Execution Trajectory & Velocity
 | Metric | Value | Observation |
 | :--- | :--- | :--- |

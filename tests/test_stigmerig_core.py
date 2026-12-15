@@ -782,3 +782,121 @@ def test_cli_permission_and_value_errors(temp_rig: StigmeRigDB, capsys):
     assert "actively leased by 'AgentOwner'" in err
 
 
+def test_task_list_defaults_to_active_and_all_includes_closed(temp_rig: StigmeRigDB, capsys):
+    """Verify `task list` excludes closed tasks by default while `--all` and `--status` return them."""
+    rig_arg = ["--rig-dir", str(temp_rig.rig_dir)]
+    temp_rig.create_task("TSK-ACT-1", "Open task")
+    temp_rig.create_task("TSK-DONE-1", "Finished task")
+    assert temp_rig.claim_task("TSK-DONE-1", "AgentW") is True
+    assert temp_rig.complete_task("TSK-DONE-1", "AgentW", verifier="VerifierV")[0] is True
+    capsys.readouterr()
+
+    assert main(rig_arg + ["task", "list"]) == 0
+    default_ids = {t["id"] for t in json.loads(capsys.readouterr().out)}
+    assert "TSK-ACT-1" in default_ids
+    assert "TSK-DONE-1" not in default_ids
+
+    assert main(rig_arg + ["task", "list", "--all"]) == 0
+    all_ids = {t["id"] for t in json.loads(capsys.readouterr().out)}
+    assert {"TSK-ACT-1", "TSK-DONE-1"}.issubset(all_ids)
+
+    assert main(rig_arg + ["task", "list", "--status", "done"]) == 0
+    done_ids = {t["id"] for t in json.loads(capsys.readouterr().out)}
+    assert done_ids == {"TSK-DONE-1"}
+
+
+def test_cli_refocus_text_and_json(tmp_path: Path, capsys):
+    """Verify `stigmerig refocus` emits a compact post-compaction anchor and validates --limit."""
+    rig_dir = tmp_path / "refocus_rig" / ".stigmerig"
+    rig_arg = ["--rig-dir", str(rig_dir)]
+    assert main(rig_arg + ["init", "--no-icm"]) == 0
+    assert main(rig_arg + ["task", "create", "--id", "TSK-RF-WORK", "--title", "Active implementation slice"]) == 0
+    assert main(rig_arg + ["task", "claim", "--id", "TSK-RF-WORK", "--agent", "DevA"]) == 0
+    assert main(rig_arg + ["task", "create", "--id", "TSK-RF-REV", "--title", "Ready for approval"]) == 0
+    assert main(rig_arg + ["task", "claim", "--id", "TSK-RF-REV", "--agent", "DevB"]) == 0
+    assert main(rig_arg + ["task", "review", "--id", "TSK-RF-REV", "--agent", "DevB", "--summary", "Ready"]) == 0
+    assert main(rig_arg + ["task", "create", "--id", "TSK-RF-TODO", "--title", "Queued item", "--parent", "EPIC-1"]) == 0
+    assert main(rig_arg + ["task", "create", "--id", "TSK-RF-DONE", "--title", "Completed item"]) == 0
+    assert main(rig_arg + ["task", "claim", "--id", "TSK-RF-DONE", "--agent", "DevC"]) == 0
+    assert main(rig_arg + ["task", "done", "--id", "TSK-RF-DONE", "--agent", "DevC", "--verifier", "VerC"]) == 0
+    capsys.readouterr()
+
+    assert main(rig_arg + ["refocus"]) == 0
+    text_out = capsys.readouterr().out.strip()
+    lines = text_out.splitlines()
+    assert len(lines) <= 15
+    assert "TSK-RF-WORK" in text_out
+    assert "TSK-RF-REV" in text_out
+    assert "TSK-RF-TODO" in text_out
+    assert "TSK-RF-DONE" not in text_out
+    assert "Next:" in lines[-1]
+
+    assert main(rig_arg + ["refocus", "--json", "--limit", "2"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["counts"] == {"working": 1, "review": 1, "blocked": 0, "todo": 1, "total_active": 3}
+    assert len(payload["active_tasks"]) == 2
+    assert "Verify and approve TSK-RF-REV" in payload["next_action"]
+
+    assert main(rig_arg + ["refocus", "--limit", "0"]) == 1
+    assert "--limit" in capsys.readouterr().err
+
+
+def test_cli_task_review_emits_readiness_booleans(tmp_path: Path, capsys):
+    """Verify `task review` outputs additive 4-bucket readiness booleans."""
+    ws = tmp_path / "rev_ws"
+    rig_dir = ws / ".stigmerig"
+    rig_arg = ["--rig-dir", str(rig_dir)]
+    assert main(rig_arg + ["init", "--no-icm"]) == 0
+
+    ev_file = ws / "evidence.log"
+    ev_file.write_text("ok\n", encoding="utf-8")
+    src_file = ws / "mod.py"
+    src_file.write_text("x = 1\n", encoding="utf-8")
+
+    assert main(rig_arg + ["task", "create", "--id", "TSK-RDY-1", "--title", "Bare review"]) == 0
+    assert main(rig_arg + ["task", "claim", "--id", "TSK-RDY-1", "--agent", "Dev1"]) == 0
+    capsys.readouterr()
+    assert main(rig_arg + ["task", "review", "--id", "TSK-RDY-1", "--agent", "Dev1", "--summary", "Minimal"]) == 0
+    bare_res = json.loads(capsys.readouterr().out)
+    assert bare_res["ok"] is True
+    assert bare_res["readiness"]["has_verification_cmd"] is False
+    assert bare_res["readiness"]["has_evidence"] is False
+    assert isinstance(bare_res["readiness"]["has_diff_metrics"], bool)
+    assert isinstance(bare_res["readiness"]["has_touched_files"], bool)
+
+    assert main(rig_arg + ["task", "create", "--id", "TSK-RDY-2", "--title", "Complete review"]) == 0
+    assert main(rig_arg + ["task", "claim", "--id", "TSK-RDY-2", "--agent", "Dev2"]) == 0
+    capsys.readouterr()
+    assert (
+        main(
+            rig_arg
+            + [
+                "task",
+                "review",
+                "--id",
+                "TSK-RDY-2",
+                "--agent",
+                "Dev2",
+                "--summary",
+                "Full review",
+                "--verification-cmd",
+                "pytest -q",
+                "--diffstat",
+                "added=3,deleted=1",
+                "--touched",
+                "mod.py",
+                "--evidence",
+                "evidence.log",
+            ]
+        )
+        == 0
+    )
+    full_res = json.loads(capsys.readouterr().out)
+    assert full_res["readiness"] == {
+        "has_diff_metrics": True,
+        "has_touched_files": True,
+        "has_verification_cmd": True,
+        "has_evidence": True,
+    }
+
+

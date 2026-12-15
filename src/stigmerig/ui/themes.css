@@ -1,0 +1,143 @@
+/* ==========================================================================
+   StigmeRig Pluggable OKLCH Theme Contract (Hermetic Local Fonts)
+   Adding a theme requires only a [data-theme="<id>"] block defining the
+   23 semantic tokens below plus one entry in themes.json.
+   Neutrals enforce chroma <= 0.03; accents enforce chroma <= 0.18.
+   ========================================================================== */
+
+@font-face {
+  font-family: 'Space Grotesk';
+  src: url('/fonts/SpaceGrotesk-Medium.woff2') format('woff2');
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Space Grotesk';
+  src: url('/fonts/SpaceGrotesk-Bold.woff2') format('woff2');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  src: url('/fonts/PlusJakartaSans-Regular.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  src: url('/fonts/PlusJakartaSans-SemiBold.woff2') format('woff2');
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  src: url('/fonts/PlusJakartaSans-Bold.woff2') format('woff2');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('/fonts/JetBrainsMono-Regular.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('/fonts/JetBrainsMono-SemiBold.woff2') format('woff2');
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root,
+[data-theme="obsidian"] {
+  color-scheme: dark;
+  --brand-hue: 65;
+  --accent-hue: 68;
+
+  --bg-base: oklch(0.145 0.013 var(--brand-hue));
+  --bg-chrome: oklch(0.165 0.015 var(--brand-hue));
+  --bg-column: oklch(0.172 0.015 var(--brand-hue));
+  --bg-card: oklch(0.202 0.017 var(--brand-hue));
+  --bg-card-hover: oklch(0.228 0.020 var(--brand-hue));
+  --bg-inset: oklch(0.130 0.012 var(--brand-hue));
+  --bg-elevated: oklch(0.215 0.019 var(--brand-hue));
+
+  --border-subtle: oklch(0.265 0.020 var(--brand-hue));
+  --border-strong: oklch(0.355 0.028 var(--brand-hue));
+  --border-accent: oklch(0.68 0.145 var(--accent-hue) / 0.55);
+
+  --ink-primary: oklch(0.955 0.010 var(--brand-hue));
+  --ink-secondary: oklch(0.755 0.016 var(--brand-hue));
+  --ink-muted: oklch(0.585 0.016 var(--brand-hue));
+
+  --accent: oklch(0.77 0.155 var(--accent-hue));
+  --accent-strong: oklch(0.83 0.150 var(--accent-hue));
+  --accent-soft: oklch(0.77 0.155 var(--accent-hue) / 0.14);
+  --accent-ink: oklch(0.14 0.020 var(--accent-hue));
+
+  --status-todo: oklch(0.70 0.018 var(--brand-hue));
+  --status-working: oklch(0.74 0.135 235);
+  --status-review: oklch(0.78 0.155 68);
+  --status-blocked: oklch(0.67 0.165 25);
+  --status-done: oklch(0.72 0.145 152);
+  --status-canceled: oklch(0.56 0.014 var(--brand-hue));
+
+  --radius-sm: 4px;
+  --radius-md: 7px;
+  --radius-lg: 10px;
+  --shadow-drawer: -16px 0 40px oklch(0.06 0.010 var(--brand-hue) / 0.65);
+  --shadow-pop: 0 18px 48px oklch(0.05 0.010 var(--brand-hue) / 0.72);
+  --font-display: 'Space Grotesk', 'Segoe UI', system-ui, sans-serif;
+  --font-body: 'Plus Jakarta Sans', 'Segoe UI', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
+}
+
+[data-theme="daylight"] {
+  color-scheme: light;
+  --brand-hue: 72;
+  --accent-hue: 56;
+
+  --bg-base: oklch(0.958 0.006 var(--brand-hue));
+  --bg-chrome: oklch(0.985 0.004 var(--brand-hue));
+  --bg-column: oklch(0.940 0.008 var(--brand-hue));
+  --bg-card: oklch(0.996 0.002 var(--brand-hue));
+  --bg-card-hover: oklch(0.988 0.006 var(--brand-hue));
+  --bg-inset: oklch(0.925 0.009 var(--brand-hue));
+  --bg-elevated: oklch(0.998 0.002 var(--brand-hue));
+
+  --border-subtle: oklch(0.865 0.010 var(--brand-hue));
+  --border-strong: oklch(0.755 0.015 var(--brand-hue));
+  --border-accent: oklch(0.58 0.155 var(--accent-hue) / 0.55);
+
+  --ink-primary: oklch(0.185 0.016 var(--brand-hue));
+  --ink-secondary: oklch(0.415 0.016 var(--brand-hue));
+  --ink-muted: oklch(0.520 0.014 var(--brand-hue));
+
+  --accent: oklch(0.60 0.158 var(--accent-hue));
+  --accent-strong: oklch(0.50 0.165 var(--accent-hue));
+  --accent-soft: oklch(0.60 0.158 var(--accent-hue) / 0.12);
+  --accent-ink: oklch(0.99 0.004 var(--accent-hue));
+
+  --status-todo: oklch(0.45 0.015 var(--brand-hue));
+  --status-working: oklch(0.48 0.145 245);
+  --status-review: oklch(0.54 0.158 56);
+  --status-blocked: oklch(0.50 0.175 25);
+  --status-done: oklch(0.46 0.140 152);
+  --status-canceled: oklch(0.54 0.012 var(--brand-hue));
+
+  --radius-sm: 3px;
+  --radius-md: 5px;
+  --radius-lg: 7px;
+  --shadow-drawer: -12px 0 32px oklch(0.20 0.010 var(--brand-hue) / 0.14);
+  --shadow-pop: 0 16px 40px oklch(0.20 0.010 var(--brand-hue) / 0.18);
+  --font-display: 'Space Grotesk', 'Segoe UI', system-ui, sans-serif;
+  --font-body: 'Plus Jakarta Sans', 'Segoe UI', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
+}

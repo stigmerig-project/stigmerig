@@ -1,0 +1,308 @@
+"""Unit tests for StigmeRig MCP airgap and path-confinement guardrails."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+SRC_DIR = Path(__file__).resolve().parents[1] / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from stigmerig.mcp_guard import (  # noqa: E402
+    DEFAULT_SENTINEL_FILES,
+    AirgapViolation,
+    GuardConfig,
+    load_guard_config,
+    resolve_safe_repo_path,
+    resolve_safe_rig_dir,
+)
+
+
+def _write_rig_json(root: Path, payload: dict) -> None:
+    rig_dir = root / ".stigmerig"
+    rig_dir.mkdir(parents=True, exist_ok=True)
+    (rig_dir / "rig.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def _norm(path: Path) -> str:
+    return os.path.normcase(str(path.resolve(strict=False)))
+
+
+def test_constants_and_guard_config_dataclass(tmp_path: Path) -> None:
+    """Guard constants, exception hierarchy, and frozen dataclass match contract."""
+    assert DEFAULT_SENTINEL_FILES == ("DO_NOT_READ_UNLESS_REQUESTED.md",)
+    assert issubclass(AirgapViolation, ValueError)
+    assert dataclasses.is_dataclass(GuardConfig)
+
+    cfg = GuardConfig(
+        root=tmp_path.resolve(),
+        allowed_rigs=frozenset({_norm(tmp_path / ".stigmerig")}),
+        blocked_dirs=frozenset({"restricted"}),
+        sentinel_files=DEFAULT_SENTINEL_FILES,
+    )
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        cfg.root = tmp_path / "other"  # type: ignore[misc]
+
+
+def test_load_guard_config_defaults_and_rig_json_overrides(tmp_path: Path) -> None:
+    """load_guard_config resolves root, reads optional mcp config, and normalizes allow_rigs."""
+    root = tmp_path / "workspace"
+    root.mkdir()
+
+    default_cfg = load_guard_config(str(root))
+    assert default_cfg.root == root.resolve()
+    assert _norm(root / ".stigmerig") in default_cfg.allowed_rigs
+    assert default_cfg.sentinel_files == DEFAULT_SENTINEL_FILES
+    assert isinstance(default_cfg.blocked_dirs, frozenset)
+
+    _write_rig_json(
+        root,
+        {
+            "mcp": {
+                "blocked_dirs": ["Restricted", "PrivateVault"],
+                "sentinel_files": ["DO_NOT_READ_UNLESS_REQUESTED.md", "AIRGAP_STOP.md"],
+            }
+        },
+    )
+    (root / "sub").mkdir()
+    cfg = load_guard_config(root / "sub" / "..", allow_rigs=["sub/.stigmerig"])
+    assert cfg.root == root.resolve()
+    assert _norm(root / ".stigmerig") in cfg.allowed_rigs
+    assert _norm(root / "sub" / ".stigmerig") in cfg.allowed_rigs
+    assert {d.casefold() for d in cfg.blocked_dirs} >= {"restricted", "privatevault"}
+    assert cfg.sentinel_files == ("DO_NOT_READ_UNLESS_REQUESTED.md", "AIRGAP_STOP.md")
+
+
+@pytest.mark.parametrize(
+    "bad_allow_rig",
+    [
+        "../outside/.stigmerig",
+        "sub/../../outside/.stigmerig",
+        "/workspace/other/.stigmerig",
+        "C:\\outside\\.stigmerig",
+        "\\\\server\\share\\.stigmerig",
+        "Restricted/.stigmerig",
+        "restricted/nested/.stigmerig",
+    ],
+)
+def test_load_guard_config_rejects_unsafe_allow_rigs(tmp_path: Path, bad_allow_rig: str) -> None:
+    """load_guard_config rejects allow_rigs that escape root or enter blocked_dirs."""
+    root = tmp_path / "repo"
+    _write_rig_json(root, {"mcp": {"blocked_dirs": ["Restricted"]}})
+
+    with pytest.raises(AirgapViolation):
+        load_guard_config(root, allow_rigs=[bad_allow_rig])
+
+
+def test_load_guard_config_rejects_allow_rig_with_sentinel_ancestor(tmp_path: Path) -> None:
+    """load_guard_config rejects allow_rigs guarded by an ancestor sentinel file."""
+    root = tmp_path / "repo"
+    (root / "secret" / "nested").mkdir(parents=True)
+    (root / "secret" / "DO_NOT_READ_UNLESS_REQUESTED.md").write_text("stop", encoding="utf-8")
+
+    with pytest.raises(AirgapViolation):
+        load_guard_config(root, allow_rigs=["secret/nested/.stigmerig"])
+
+
+def test_resolve_safe_rig_dir_allows_default_and_allowlisted_rigs(tmp_path: Path) -> None:
+    """resolve_safe_rig_dir permits root .stigmerig and explicitly allowlisted sub-rigs."""
+    root = tmp_path / "repo"
+    (root / ".stigmerig").mkdir(parents=True)
+    (root / "sub" / ".stigmerig").mkdir(parents=True)
+
+    cfg = load_guard_config(root, allow_rigs=["sub/.stigmerig"])
+
+    assert resolve_safe_rig_dir(cfg) == (root / ".stigmerig").resolve(strict=False)
+    assert resolve_safe_rig_dir(cfg, ".stigmerig") == (root / ".stigmerig").resolve(strict=False)
+    assert resolve_safe_rig_dir(cfg, "sub/.stigmerig") == (root / "sub" / ".stigmerig").resolve(strict=False)
+
+
+def test_resolve_safe_rig_dir_rejects_non_allowlisted_rig(tmp_path: Path) -> None:
+    """resolve_safe_rig_dir rejects valid sub-rigs not explicitly passed via allow_rigs."""
+    root = tmp_path / "repo"
+    (root / ".stigmerig").mkdir(parents=True)
+    (root / "sub" / ".stigmerig").mkdir(parents=True)
+
+    cfg = load_guard_config(root)
+
+    with pytest.raises(AirgapViolation):
+        resolve_safe_rig_dir(cfg, "sub/.stigmerig")
+
+
+@pytest.mark.parametrize(
+    "bad_rig",
+    [
+        "",
+        "   ",
+        "/workspace/.stigmerig",
+        "C:\\other\\.stigmerig",
+        "\\\\server\\share\\.stigmerig",
+        "../outside/.stigmerig",
+        "sub/../../outside/.stigmerig",
+        "restricted/.stigmerig",
+        "RESTRICTED/nested/.stigmerig",
+    ],
+)
+def test_resolve_safe_rig_dir_rejects_traversal_absolute_and_blocked_dirs(
+    tmp_path: Path,
+    bad_rig: str,
+) -> None:
+    """resolve_safe_rig_dir rejects absolute paths, escapes, and case-folded blocked dirs."""
+    root = tmp_path / "repo"
+    _write_rig_json(root, {"mcp": {"blocked_dirs": ["Restricted"]}})
+    cfg = load_guard_config(root)
+
+    with pytest.raises(AirgapViolation):
+        resolve_safe_rig_dir(cfg, bad_rig)
+
+
+def test_resolve_safe_rig_dir_rejects_ancestor_sentinel(tmp_path: Path) -> None:
+    """resolve_safe_rig_dir rejects rigs when an ancestor or target has a sentinel file."""
+    root = tmp_path / "repo"
+    _write_rig_json(root, {"mcp": {"sentinel_files": ["DO_NOT_READ_UNLESS_REQUESTED.md", "CUSTOM_LOCK.md"]}})
+    (root / "vault" / "team" / ".stigmerig").mkdir(parents=True)
+    cfg = load_guard_config(root, allow_rigs=["vault/team/.stigmerig"])
+
+    (root / "vault" / "DO_NOT_READ_UNLESS_REQUESTED.md").write_text("locked", encoding="utf-8")
+    with pytest.raises(AirgapViolation):
+        resolve_safe_rig_dir(cfg, "vault/team/.stigmerig")
+
+    (root / "vault" / "DO_NOT_READ_UNLESS_REQUESTED.md").unlink()
+    (root / "vault" / "team" / "CUSTOM_LOCK.md").write_text("locked", encoding="utf-8")
+    with pytest.raises(AirgapViolation):
+        resolve_safe_rig_dir(cfg, "vault/team/.stigmerig")
+
+
+def test_resolve_safe_rig_dir_rejects_symlink_escape_real_and_mocked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """resolve_safe_rig_dir blocks symlink escapes both via mocked resolve and real symlink."""
+    root = tmp_path / "repo"
+    outside = tmp_path / "outside"
+    (root / ".stigmerig").mkdir(parents=True)
+    (outside / ".stigmerig").mkdir(parents=True)
+
+    cfg = load_guard_config(root, allow_rigs=["escape_rig"])
+
+    # Deterministic mocked symlink resolution escape (works without Windows symlink privilege)
+    orig_resolve = Path.resolve
+
+    def _fake_resolve(self: Path, strict: bool = False) -> Path:
+        if self.name == "escape_rig":
+            return (outside / ".stigmerig").resolve(strict=False)
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", _fake_resolve)
+    with pytest.raises(AirgapViolation):
+        resolve_safe_rig_dir(cfg, "escape_rig")
+    monkeypatch.undo()
+
+    # Real filesystem symlink check when OS permits symlink creation
+    link_path = root / "real_link"
+    try:
+        os.symlink(outside / ".stigmerig", link_path, target_is_directory=True)
+    except OSError:
+        pytest.skip("OS lacks symlink creation privileges")
+
+    cfg_with_link = load_guard_config(root)
+    with pytest.raises(AirgapViolation):
+        resolve_safe_rig_dir(cfg_with_link, "real_link")
+
+
+def test_resolve_safe_repo_path_valid_relative_and_base_dir(tmp_path: Path) -> None:
+    """resolve_safe_repo_path resolves valid relative paths under root or base_dir."""
+    root = tmp_path / "repo"
+    (root / "docs" / "plans").mkdir(parents=True)
+    cfg = load_guard_config(root)
+
+    p1 = resolve_safe_repo_path(cfg, "docs/plans/phase1.md")
+    assert p1 == (root / "docs" / "plans" / "phase1.md").resolve(strict=False)
+
+    p2 = resolve_safe_repo_path(cfg, "plans/phase1.md", base_dir=root / "docs")
+    assert p2 == (root / "docs" / "plans" / "phase1.md").resolve(strict=False)
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "",
+        "   ",
+        "/workspace/file.txt",
+        "C:\\Windows\\win.ini",
+        "\\\\server\\share\\secret.txt",
+        "../outside.txt",
+        "docs/../../outside.txt",
+        "restricted/secret.txt",
+        "sub/RESTRICTED/secret.txt",
+    ],
+)
+def test_resolve_safe_repo_path_rejects_empty_absolute_escape_and_blocked(
+    tmp_path: Path,
+    bad_path: str,
+) -> None:
+    """resolve_safe_repo_path rejects empty, absolute, traversal, and blocked paths."""
+    root = tmp_path / "repo"
+    _write_rig_json(root, {"mcp": {"blocked_dirs": ["Restricted"]}})
+    cfg = load_guard_config(root)
+
+    with pytest.raises(AirgapViolation):
+        resolve_safe_repo_path(cfg, bad_path)
+
+
+def test_resolve_safe_repo_path_rejects_ancestor_sentinel(tmp_path: Path) -> None:
+    """resolve_safe_repo_path walks ancestors and rejects paths under sentinel files."""
+    root = tmp_path / "repo"
+    _write_rig_json(root, {"mcp": {"sentinel_files": ["DO_NOT_READ_UNLESS_REQUESTED.md", "STOP.md"]}})
+    (root / "private" / "sub").mkdir(parents=True)
+    (root / "private" / "DO_NOT_READ_UNLESS_REQUESTED.md").write_text("do not read", encoding="utf-8")
+    cfg = load_guard_config(root)
+
+    with pytest.raises(AirgapViolation):
+        resolve_safe_repo_path(cfg, "private/sub/notes.md")
+
+    (root / "private" / "DO_NOT_READ_UNLESS_REQUESTED.md").unlink()
+    (root / "private" / "sub" / "STOP.md").write_text("stop", encoding="utf-8")
+    with pytest.raises(AirgapViolation):
+        resolve_safe_repo_path(cfg, "private/sub/notes.md")
+
+
+def test_resolve_safe_repo_path_rejects_symlink_escape_real_and_mocked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """resolve_safe_repo_path rejects symlink escapes via mocked resolve and real symlink."""
+    root = tmp_path / "repo"
+    outside = tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    (outside / "secret.txt").write_text("secret", encoding="utf-8")
+
+    cfg = load_guard_config(root)
+
+    orig_resolve = Path.resolve
+
+    def _fake_resolve(self: Path, strict: bool = False) -> Path:
+        if self.name == "escape.txt":
+            return (outside / "secret.txt").resolve(strict=False)
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", _fake_resolve)
+    with pytest.raises(AirgapViolation):
+        resolve_safe_repo_path(cfg, "escape.txt")
+    monkeypatch.undo()
+
+    link_dir = root / "link_out"
+    try:
+        os.symlink(outside, link_dir, target_is_directory=True)
+    except OSError:
+        pytest.skip("OS lacks symlink creation privileges")
+
+    with pytest.raises(AirgapViolation):
+        resolve_safe_repo_path(cfg, "link_out/secret.txt")

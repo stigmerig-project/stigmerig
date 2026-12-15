@@ -747,15 +747,10 @@ class TelemetryExporter:
         subtractive_task_count = sum(1 for m in diff_metrics_by_task.values() if m["net_loc_delta"] < 0)
 
         max_diff_lines = self.db._load_rig_config().get("max_diff_lines", 400)
-        task_diffs = {
-            tid: m["lines_added"] + m["lines_deleted"]
-            for tid, m in diff_metrics_by_task.items()
-        }
+        task_diffs = {tid: m["lines_added"] + m["lines_deleted"] for tid, m in diff_metrics_by_task.items()}
         max_task_diff_lines = max(task_diffs.values(), default=0)
-        oversized_diff_tasks = sorted(
-            tid for tid, dl in task_diffs.items() if dl > max_diff_lines
-        )
-        oversized_diff_count = len(oversized_diff_tasks)
+        oversized_diff_tasks = sorted(tid for tid, dl in task_diffs.items() if dl > max_diff_lines)
+        ratios = self._compute_ceremony_and_token_ratios(events, verify_only_count, completed_tasks, lines_added_total, lines_deleted_total)
 
         return {
             "total_tasks": total_tasks,
@@ -766,6 +761,7 @@ class TelemetryExporter:
             "dmv_alert": dmv_alert,
             "self_execution_overrides": self_execution_overrides,
             "ceremony_ratio": ceremony_ratio,
+            **ratios,
             "rework_tasks": rework_tasks,
             "rework_rate": rework_rate,
             "pending_review_tasks": pending_review_tasks,
@@ -782,16 +778,28 @@ class TelemetryExporter:
             "subtractive_task_count": subtractive_task_count,
             "max_task_diff_lines": max_task_diff_lines,
             "oversized_diff_tasks": oversized_diff_tasks,
-            "oversized_diff_count": oversized_diff_count,
+            "oversized_diff_count": len(oversized_diff_tasks),
             "health_waiver_count": health_waiver_count,
             "epics": epics_summary,
-            "blocked_reasons": {
-                "by_reason": reason_counts,
-                "total_blocked_events": sum(reason_counts.values()),
-                "total_traps": len(traps_list),
-                "recurring_candidates": recurring_candidates,
-            },
+            "blocked_reasons": {"by_reason": reason_counts, "total_blocked_events": sum(reason_counts.values()), "total_traps": len(traps_list), "recurring_candidates": recurring_candidates},
         }
+
+    def _compute_ceremony_and_token_ratios(
+        self,
+        events: Sequence[Mapping[str, Any]],
+        verify_only_count: int,
+        completed_tasks: int,
+        lines_added_total: int,
+        lines_deleted_total: int,
+    ) -> Dict[str, float]:
+        """Compute ceremony-to-velocity ratio and estimated tokens per merged task."""
+        if completed_tasks <= 0:
+            return {"ceremony_to_velocity_ratio": 0.0, "tokens_per_merged_task": 0.0}
+        ceremony_events = sum(1 for ev in events if ev.get("event_type") in ("review", "review_submitted", "self_execution_override"))
+        ceremony_to_velocity = round((ceremony_events + verify_only_count) / completed_tasks, 4)
+        payload_chars = sum(len(str(ev.get("payload") or "")) for ev in events)
+        est_tokens = (payload_chars // 4) + (lines_added_total + lines_deleted_total) * 10
+        return {"ceremony_to_velocity_ratio": ceremony_to_velocity, "tokens_per_merged_task": round(est_tokens / completed_tasks, 2)}
 
     def _collect_diff_metrics_by_task(
         self,
@@ -932,7 +940,20 @@ class TelemetryExporter:
             "control_bands": self.evaluate_control_bands(events=events, durations=durations),
         }
 
-    def generate_metrics_markdown(self, events: Optional[List[Dict[str, Any]]] = None) -> str:
+    def _render_compact_metrics_md(self, metrics: Sequence[Mapping[str, Any]], gov: Mapping[str, Any]) -> str:
+        """Render L1 telemetry summary shrinking populated-rig default output >80%."""
+        execs = [float(m["exec_seconds"]) for m in metrics if m.get("exec_seconds") is not None]
+        avg_exec = round(sum(execs) / len(execs), 1) if execs else 0.0
+        lines = [
+            "# Telemetry L1 Summary (`--raw` for full tables)",
+            f"- **Timed Tasks**: {len(metrics)} (avg exec={avg_exec:.1f}s) | **Leaf Tasks**: {gov['completed_tasks']}/{gov['total_tasks']} completed",
+            f"- **Verify-Only Ratio (`verify_only_ratio`)**: {gov['verify_only_ratio']:.4f} (`dmv_alert`: `{gov['dmv_alert']}`) | **Ceremony/Velocity**: {gov['ceremony_to_velocity_ratio']:.4f} | **Tokens/Task**: {gov['tokens_per_merged_task']:.1f}",
+            f"- **Pending Review Tasks (`pending_review_tasks`)**: {gov['pending_review_tasks']} (`review_bottleneck_alert`: `{gov['review_bottleneck_alert']}`) | **Review Wait Ratio (`review_wait_ratio`)**: {gov['review_wait_ratio']:.4f}",
+            f"- **Unverified Completion Rate (`unverified_completion_rate`)**: {gov['unverified_completion_rate']:.4f} | **Rework**: {gov['rework_rate']:.4f} | **Epics**: {len(gov['epics'])} | **Traps**: {gov['blocked_reasons']['total_traps']}",
+        ]
+        return "\n".join(lines) + "\n"
+
+    def generate_metrics_markdown(self, events: Optional[List[Dict[str, Any]]] = None, *, raw: bool = True) -> str:
         """Render task durations and governance summary in markdown."""
         shared_events = self.get_events() if events is None else events
         metrics = (
@@ -940,6 +961,17 @@ class TelemetryExporter:
             if inspect.signature(self.compute_duration_metrics).parameters
             else self.compute_duration_metrics()
         )
+        gov = (
+            self.compute_topology_and_dmv_metrics(shared_events)
+            if inspect.signature(self.compute_topology_and_dmv_metrics).parameters
+            else self.compute_topology_and_dmv_metrics()
+        )
+        if not raw:
+            return self._render_compact_metrics_md(metrics, gov)
+        return self._render_full_metrics_md(metrics, gov)
+
+    def _render_full_metrics_md(self, metrics: Sequence[Mapping[str, Any]], gov: Mapping[str, Any]) -> str:
+        """Render full per-task duration, epic topology, and trap tables."""
         lines = [
             "# Task Concurrency & Duration Metrics",
             "",
@@ -951,12 +983,6 @@ class TelemetryExporter:
             e = f"{m['exec_seconds']:.1f}" if m['exec_seconds'] is not None else "-"
             t = f"{m['total_seconds']:.1f}" if m['total_seconds'] is not None else "-"
             lines.append(f"| `{_escape_md_code(m['task_id'])}` | {w} | {e} | {t} |")
-
-        gov = (
-            self.compute_topology_and_dmv_metrics(shared_events)
-            if inspect.signature(self.compute_topology_and_dmv_metrics).parameters
-            else self.compute_topology_and_dmv_metrics()
-        )
         lines.extend([
             "",
             "## Governance, Topology & Blocker Summary",
@@ -964,6 +990,7 @@ class TelemetryExporter:
             f"- **Leaf Tasks**: {gov['completed_tasks']} / {gov['total_tasks']} completed ({gov['total_records']} total records)",
             f"- **Verify-Only Ratio (`verify_only_ratio`)**: {gov['verify_only_ratio']:.4f} (`dmv_alert`: `{gov['dmv_alert']}`)",
             f"- **Ceremony Ratio (`ceremony_ratio`)**: {gov['ceremony_ratio']:.4f} (overrides: {gov['self_execution_overrides']})",
+            f"- **Ceremony-to-Velocity Ratio (`ceremony_to_velocity_ratio`)**: {gov['ceremony_to_velocity_ratio']:.4f} (`tokens_per_merged_task`: `{gov['tokens_per_merged_task']:.2f}`)",
             f"- **Rework Rate (`rework_rate`)**: {gov['rework_rate']:.4f} ({gov['rework_tasks']} / {gov['total_tasks']} leaf tasks)",
             f"- **Pending Review Tasks (`pending_review_tasks`)**: {gov['pending_review_tasks']} (`review_bottleneck_alert`: `{gov['review_bottleneck_alert']}`)",
             f"- **Review Wait Ratio (`review_wait_ratio`)**: {gov['review_wait_ratio']:.4f}",
@@ -972,37 +999,18 @@ class TelemetryExporter:
             f"- **Tier Over-Provisioned Verifiers (`tier_overprovisioned_count`)**: {gov['tier_overprovisioned_count']} (`tier_overprovisioned_alert`: `{gov['tier_overprovisioned_alert']}`)",
             f"- **Subtractive Tasks (`subtractive_task_count`)**: {gov['subtractive_task_count']} (`net_loc_delta_total`: `{gov['net_loc_delta_total']:+d}`, `+{gov['lines_added_total']}` / `-{gov['lines_deleted_total']}`, files deleted: `{gov['files_deleted_total']}`)",
         ])
-
-        if gov["epics"]:
-            lines.extend([
-                "",
-                "### Epic Wave Shapes",
-                "",
-                "| Epic ID | Leaf Tasks | Phase Depth | Max Wave Width | Topology Class |",
-                "| :--- | :--- | :--- | :--- | :--- |",
-            ])
-            for epic_id, info in gov["epics"].items():
-                lines.append(
-                    f"| `{_escape_md_code(epic_id)}` | {info['total_tasks']} | {info['phase_depth']} | "
-                    f"{info['max_wave_width']} | `{_escape_md_code(info['topology_class'])}` |"
-                )
-
-        recurring = gov["blocked_reasons"]["recurring_candidates"]
-        if recurring:
-            lines.extend([
-                "",
-                "### Recurring Blocker Traps",
-                "",
-                "| Trap ID | Occurrences | Trigger Pattern | Reason |",
-                "| :--- | :--- | :--- | :--- |",
-            ])
-            for trap in recurring:
-                lines.append(
-                    f"| `{_escape_md_cell(trap.get('id') or '-')}` | {int(trap.get('occurrences') or 0)} | "
-                    f"`{_escape_md_cell(trap.get('trigger_pattern') or '')}` | {_escape_md_cell(trap.get('reason') or '')} |"
-                )
-
+        self._append_epics_and_traps_md(lines, gov)
         return "\n".join(lines) + "\n"
+
+    def _append_epics_and_traps_md(self, lines: List[str], gov: Mapping[str, Any]) -> None:
+        if gov["epics"]:
+            lines.extend(["", "### Epic Wave Shapes", "", "| Epic ID | Leaf Tasks | Phase Depth | Max Wave Width | Topology Class |", "| :--- | :--- | :--- | :--- | :--- |"])
+            for epic_id, info in gov["epics"].items():
+                lines.append(f"| `{_escape_md_code(epic_id)}` | {info['total_tasks']} | {info['phase_depth']} | {info['max_wave_width']} | `{_escape_md_code(info['topology_class'])}` |")
+        if recurring := gov["blocked_reasons"]["recurring_candidates"]:
+            lines.extend(["", "### Recurring Blocker Traps", "", "| Trap ID | Occurrences | Trigger Pattern | Reason |", "| :--- | :--- | :--- | :--- |"])
+            for trap in recurring:
+                lines.append(f"| `{_escape_md_cell(trap.get('id') or '-')}` | {int(trap.get('occurrences') or 0)} | `{_escape_md_cell(trap.get('trigger_pattern') or '')}` | {_escape_md_cell(trap.get('reason') or '')} |")
 
 
 def render_friction_report(

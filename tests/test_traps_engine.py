@@ -588,6 +588,25 @@ class TestMultilineScanningLocksAndPromotion(unittest.TestCase):
                 rc_txt = cli.main(["--rig-dir", str(ws / ".stigmerig"), "traps", "scan", "EmptyDir"])
             self.assertEqual(rc_txt, 0)
             self.assertIn("Zero files scanned", err_txt.getvalue())
+
+            # --staged scans only git-staged files and rejects mixing with explicit paths
+            import subprocess
+            subprocess.run(["git", "init", "-b", "main"], cwd=str(ws), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=str(ws), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@l"], cwd=str(ws), check=True, capture_output=True)
+            (ws / "clean.py").write_text("x = 1\n", encoding="utf-8")
+            (ws / "unstaged_bad.py").write_text("y = 2\n", encoding="utf-8")
+            subprocess.run(["git", "add", "clean.py"], cwd=str(ws), check=True, capture_output=True)
+            out_st, err_st = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out_st), contextlib.redirect_stderr(err_st):
+                rc_st = cli.main(["--rig-dir", str(ws / ".stigmerig"), "traps", "scan", "--staged", "--json"])
+            self.assertEqual(rc_st, 0, err_st.getvalue())
+            self.assertEqual(json.loads(out_st.getvalue())["scanned_files"], 1)
+
+            out_mix, err_mix = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out_mix), contextlib.redirect_stderr(err_mix):
+                rc_mix = cli.main(["--rig-dir", str(ws / ".stigmerig"), "traps", "scan", "--staged", "clean.py"])
+            self.assertEqual(rc_mix, 1)
         finally:
             os.chdir(orig_cwd)
 

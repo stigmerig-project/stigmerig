@@ -61,4 +61,5 @@ Evaluate all five lenses using [references/lenses-and-output-template.md](refere
 
 ## 5. Output Schema
 
+Lead the report with a plain-language summary under 1 paragraph. Cover what shipped, the main slowdown, and one next change.
 Render the five-section schema in [references/lenses-and-output-template.md](references/lenses-and-output-template.md). When persistence is requested, write to `<retros_dir>/RETRO-<slug>-<date>.md` (`retros_dir` from `stigmerig guide --json`, default `.stigmerig/retros`).

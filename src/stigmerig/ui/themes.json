@@ -1,0 +1,14 @@
+[
+  {
+    "id": "obsidian",
+    "label": "Apiary Obsidian",
+    "scheme": "dark",
+    "swatch": "#e5a03b"
+  },
+  {
+    "id": "daylight",
+    "label": "Apiary Daylight",
+    "scheme": "light",
+    "swatch": "#f5f1e6"
+  }
+]
