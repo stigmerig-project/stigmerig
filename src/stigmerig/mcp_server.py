@@ -68,6 +68,8 @@ def _validate_tool_paths(
         val = arguments.get(field)
         if val is None:
             continue
+        if not isinstance(val, (str, list, tuple)):
+            raise ValueError(f"Path argument '{field}' must be a string or list of strings")
         items = [val] if isinstance(val, str) else list(val)
         for item in items:
             if not isinstance(item, str):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,10 @@ import re
 from typing import Any, Dict, List, Tuple, Optional
 
 from stigmerig.traps_engine import _resolve_validated_registry_path
+
+
+_RIG_CONFIG_CACHE_MAX = 64
+_RIG_CONFIG_CACHE: Dict[Path, Tuple[Tuple[int, int], Dict[str, Any]]] = {}
 
 
 BAND_METRICS: Tuple[str, ...] = ("exec_seconds", "review_seconds", "diff_lines", "net_loc_delta")
@@ -368,7 +373,13 @@ def load_rig_config(rig_dir: Optional[Path | str] = None) -> Dict[str, Any]:
     if not rig_json.is_file():
         return defaults
 
+    cache_key = rig_json.resolve()
     try:
+        st = rig_json.stat()
+        stat_sig = (st.st_mtime_ns, st.st_size)
+        cached = _RIG_CONFIG_CACHE.get(cache_key)
+        if cached is not None and cached[0] == stat_sig:
+            return copy.deepcopy(cached[1])
         raw = json.loads(rig_json.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError(f"Invalid rig.json at {rig_json}: {exc}") from exc
@@ -378,6 +389,9 @@ def load_rig_config(rig_dir: Optional[Path | str] = None) -> Dict[str, Any]:
 
     _merge_legacy_rig_config(raw, defaults)
     _parse_workflow_and_scan_rig_config(raw, defaults)
+    if len(_RIG_CONFIG_CACHE) >= _RIG_CONFIG_CACHE_MAX:
+        _RIG_CONFIG_CACHE.clear()
+    _RIG_CONFIG_CACHE[cache_key] = (stat_sig, copy.deepcopy(defaults))
     return defaults
 
 

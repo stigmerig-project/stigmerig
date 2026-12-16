@@ -252,6 +252,7 @@ class StigmeRigDB:
         self.friction_archive_path = self.rig_dir / "friction.archived.jsonl"
         with _RIG_LOCKS_GUARD:
             self._lock = _RIG_LOCKS.setdefault(str(self.rig_dir), threading.RLock())
+        self._agent_events_ready: bool = False
 
     def _load_rig_config(self) -> Dict[str, Any]:
         """Parse optional review backpressure and intentional friction settings from rig.json."""
@@ -442,27 +443,13 @@ class StigmeRigDB:
             )
 
     def emit_stage_event(self, task_id: str, stage: str, author_id: str, detail: str = "") -> None:
-        """Ensure agent_events table exists and record a deterministic stage event."""
+        """Lazily create agent_events once per DB instance and record a deterministic stage event."""
         self._ensure_queue_ready()
         now = utc_now_iso()
         with self.get_queue_conn() as conn:
-            conn.execute(
-                """CREATE TABLE IF NOT EXISTS agent_events (
-                    id TEXT PRIMARY KEY,
-                    author_id TEXT NOT NULL,
-                    recipient_id TEXT,
-                    task_id TEXT,
-                    kind INTEGER NOT NULL DEFAULT 1,
-                    topic TEXT NOT NULL,
-                    payload TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'acked',
-                    claimed_by TEXT,
-                    lease_until TEXT,
-                    retry_count INTEGER NOT NULL DEFAULT 0,
-                    acked_at TEXT,
-                    created_at TEXT NOT NULL
-                )"""
-            )
+            if not self._agent_events_ready:
+                self._ensure_agent_events_table(conn)
+                self._agent_events_ready = True
             self._emit_stage_event_if_present(conn, task_id, author_id, stage, detail, now)
             conn.commit()
 
@@ -588,6 +575,69 @@ class StigmeRigDB:
         except UnicodeDecodeError as exc:
             raise ValueError(f"Invalid UTF-8 in {path}: {exc}") from exc
 
+    @staticmethod
+    def _ensure_agent_events_table(conn: sqlite3.Connection) -> None:
+        """Create the agent_events telemetry table during queue initialization."""
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS agent_events (
+                id TEXT PRIMARY KEY,
+                author_id TEXT NOT NULL,
+                recipient_id TEXT,
+                task_id TEXT,
+                kind INTEGER NOT NULL DEFAULT 1,
+                topic TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'acked',
+                claimed_by TEXT,
+                lease_until TEXT,
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                acked_at TEXT,
+                created_at TEXT NOT NULL
+            )"""
+        )
+
+    @staticmethod
+    def _init_queue_schema_and_indexes(conn: sqlite3.Connection) -> None:
+        """Initialize tasks, task_events, agent_events tables and queue indexes."""
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS tasks (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'todo',
+                priority INTEGER DEFAULT 100,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                claimed_by TEXT,
+                lease_until TEXT,
+                version INTEGER DEFAULT 0,
+                context_path TEXT,
+                parent_id TEXT,
+                tags TEXT,
+                author TEXT,
+                archetype TEXT DEFAULT 'diff_synthesizer'
+            );
+        """)
+        cols = [c[1] for c in conn.execute("PRAGMA table_info(tasks)").fetchall()]
+        if "archetype" not in cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN archetype TEXT DEFAULT 'diff_synthesizer';")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS task_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                agent TEXT NOT NULL,
+                payload TEXT,
+                timestamp TEXT NOT NULL
+            );
+        """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_status_priority_created_id "
+            "ON tasks(status, priority, created_at, id);"
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_parent_status ON tasks(parent_id, status);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_task_events_task_id ON task_events(task_id, id);")
+        conn.commit()
+
     def init_rig(self, scaffold_icm: bool = True, sync_icm: bool = False) -> Optional[str]:
         """Initialize directory layout, SQLite databases with WAL pragmas, and ICM scaffolding."""
         if sync_icm and not scaffold_icm:
@@ -602,46 +652,7 @@ class StigmeRigDB:
         self.tasks_dir.mkdir(parents=True, exist_ok=True)
 
         with self.get_queue_conn() as conn:
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS tasks (
-                    id TEXT PRIMARY KEY,
-                    title TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'todo',
-                    priority INTEGER DEFAULT 100,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    claimed_by TEXT,
-                    lease_until TEXT,
-                    version INTEGER DEFAULT 0,
-                    context_path TEXT,
-                    parent_id TEXT,
-                    tags TEXT,
-                    author TEXT,
-                    archetype TEXT DEFAULT 'diff_synthesizer'
-                );
-            """)
-            # Migration check for existing databases
-            cur = conn.cursor()
-            cols = [c[1] for c in cur.execute("PRAGMA table_info(tasks)").fetchall()]
-            if "archetype" not in cols:
-                conn.execute("ALTER TABLE tasks ADD COLUMN archetype TEXT DEFAULT 'diff_synthesizer';")
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS task_events (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    task_id TEXT NOT NULL,
-                    event_type TEXT NOT NULL,
-                    agent TEXT NOT NULL,
-                    payload TEXT,
-                    timestamp TEXT NOT NULL
-                );
-            """)
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_tasks_status_priority_created_id "
-                "ON tasks(status, priority, created_at, id);"
-            )
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_parent_status ON tasks(parent_id, status);")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_task_events_task_id ON task_events(task_id, id);")
-            conn.commit()
+            self._init_queue_schema_and_indexes(conn)
 
         with self.get_audit_conn() as conn:
             conn.execute("""
@@ -2141,14 +2152,7 @@ Add task details and acceptance criteria here.
         current_arch = (task.get("archetype") or "").strip()
 
         with self.get_queue_conn() as conn:
-            cur = conn.cursor()
-            cur.execute(
-                "SELECT * FROM tasks WHERE parent_id = ? AND id != ?",
-                (parent_id, task_id),
-            )
-            rows = [dict(r) for r in cur.fetchall()]
-
-        todo_siblings = [r for r in rows if r.get("status") == "todo"]
+            todo_siblings = self._fetch_todo_siblings_ordered(conn, parent_id, task_id)
         if not todo_siblings:
             return {}
 
@@ -2160,14 +2164,11 @@ Add task details and acceptance criteria here.
 
         selected: Optional[Dict[str, Any]] = None
         for target_arch in preferred:
-            matching = [s for s in todo_siblings if s.get("archetype") == target_arch]
-            if matching:
-                matching.sort(key=lambda s: (int(s.get("priority") if s.get("priority") is not None else 100), s.get("created_at") or "", s.get("id") or ""))
-                selected = matching[0]
+            selected = next((s for s in todo_siblings if s.get("archetype") == target_arch), None)
+            if selected is not None:
                 break
 
-        if not selected:
-            todo_siblings.sort(key=lambda s: (int(s.get("priority") if s.get("priority") is not None else 100), s.get("created_at") or "", s.get("id") or ""))
+        if selected is None:
             selected = todo_siblings[0]
 
         return {
@@ -2177,6 +2178,20 @@ Add task details and acceptance criteria here.
             "priority": selected.get("priority", 100),
             "parent_id": parent_id,
         }
+
+    @staticmethod
+    def _fetch_todo_siblings_ordered(
+        conn: sqlite3.Connection,
+        parent_id: str,
+        task_id: str,
+    ) -> List[Dict[str, Any]]:
+        """Fetch ordered pending sibling tasks from SQLite for next-step routing."""
+        rows = conn.execute(
+            "SELECT * FROM tasks WHERE parent_id = ? AND id != ? AND status = 'todo' "
+            "ORDER BY COALESCE(priority, 100), created_at, id",
+            (parent_id, task_id),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def fail_task(self, task_id: str, agent: str, reason: str) -> bool:
         """Mark task as blocked or failed."""
@@ -2309,8 +2324,9 @@ Add task details and acceptance criteria here.
             raise ValueError(f"Unsupported non-terminal status transition: {new_status}")
         self._validate_task_id(task_id)
         header_err = _validate_audit_header_fields(task_id, f"status_{new_status}", agent, "verified")
-        if header_err is not None or not isinstance(reason, str) or not reason.strip():
-            raise ValueError(header_err or "reason must be a non-empty string")
+        if header_err is not None or not isinstance(reason, str):
+            raise ValueError(header_err or "reason must be a non-empty printable string")
+        self._validate_printable_field(reason, "reason")
         task = self.get_task(task_id)
         if not task:
             return False, f"Task {task_id} not found"
@@ -2513,34 +2529,46 @@ Add task details and acceptance criteria here.
         finally:
             conn.close()
 
+    def _read_audit_snapshot(self) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+        """Read audit_log rows and sqlite_sequence inside one consistent WAL read snapshot."""
+        tier_b_cols = ("timestamp", "task_id", "action", "agent", "verification_status", "payload_hash", "previous_hash")
+        with self.get_audit_conn() as conn:
+            conn.execute("BEGIN;")
+            try:
+                cur = conn.cursor()
+                master = cur.execute("SELECT type, sql FROM sqlite_master WHERE name='audit_log'").fetchone()
+                if not master or master["type"] != "table" or "VIRTUAL TABLE" in (master["sql"] or "").upper():
+                    return ("audit_log table does not exist" if not master else "audit_log must be a base table"), None
+                cols = {r["name"] for r in cur.execute("PRAGMA table_info(audit_log)").fetchall()}
+                hash_col = "entry_hash" if "entry_hash" in cols else "hash"
+                is_tier_b = bool({c.lower() for c in cols} & TIER_B_AUDIT_MARKERS)
+                required = {"id", hash_col, *(tier_b_cols if is_tier_b else ("previous_hash",))}
+                if (is_tier_b and hash_col != "entry_hash") or not required.issubset(cols):
+                    return "audit_log schema invalid", None
+                rows = [dict(r) for r in cur.execute("SELECT * FROM audit_log ORDER BY id ASC").fetchall()]
+                has_seq = cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'").fetchone()
+                seq_vals = [r["seq"] for r in cur.execute("SELECT seq FROM sqlite_sequence WHERE name='audit_log'").fetchall()] if has_seq else []
+                return None, {"master_sql": master["sql"] or "", "hash_col": hash_col, "is_tier_b": is_tier_b, "rows": rows, "seq_vals": seq_vals}
+            finally:
+                if conn.in_transaction:
+                    conn.rollback()
+
     def verify_audit_chain(self) -> Tuple[bool, str]:
         """Validate hash chain link integrity across all entries in audit_log supporting Tier A and Tier B."""
         if not self.audit_db_path.is_file():
             return False, "audit.db does not exist"
         tier_b_cols = ("timestamp", "task_id", "action", "agent", "verification_status", "payload_hash", "previous_hash")
         try:
-            with self.get_audit_conn() as conn:
-                cur = conn.cursor()
-                master = cur.execute("SELECT type, sql FROM sqlite_master WHERE name='audit_log'").fetchone()
-                if not master or master["type"] != "table" or "VIRTUAL TABLE" in (master["sql"] or "").upper():
-                    return False, "audit_log table does not exist" if not master else "audit_log must be a base table"
-                cols = {r["name"] for r in cur.execute("PRAGMA table_info(audit_log)").fetchall()}
-                cols_lower = {c.lower() for c in cols}
-                hash_col = "entry_hash" if "entry_hash" in cols else "hash"
-                is_tier_b = bool(cols_lower & TIER_B_AUDIT_MARKERS)
-                required = {"id", hash_col, *(tier_b_cols if is_tier_b else ("previous_hash",))}
-                if (is_tier_b and hash_col != "entry_hash") or not required.issubset(cols):
-                    return False, "audit_log schema invalid"
-
-                cur.execute("SELECT * FROM audit_log ORDER BY id ASC")
-                rows = [dict(r) for r in cur.fetchall()]
-                seq_vals = [r["seq"] for r in cur.execute("SELECT seq FROM sqlite_sequence WHERE name='audit_log'").fetchall()] if cur.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'"
-                ).fetchone() else []
+            err, snap = self._read_audit_snapshot()
         except sqlite3.DatabaseError as exc:
             return False, f"audit.db database error: {exc}"
+        if err is not None or snap is None:
+            return False, err or "audit_log schema invalid"
 
-        if len(seq_vals) > 1 or ("AUTOINCREMENT" in (master["sql"] or "").upper() and rows and not seq_vals):
+        master_sql, hash_col, is_tier_b = snap["master_sql"], snap["hash_col"], snap["is_tier_b"]
+        rows, seq_vals = snap["rows"], snap["seq_vals"]
+
+        if len(seq_vals) > 1 or ("AUTOINCREMENT" in master_sql.upper() and rows and not seq_vals):
             return False, "Audit sequence metadata corrupted"
         if seq_vals and (isinstance(seq_vals[0], bool) or not isinstance(seq_vals[0], int) or seq_vals[0] < 1 or seq_vals[0] != len(rows)):
             return False, f"Invalid or tampered audit sequence: seq={seq_vals[0]!r}, rows={len(rows)}"
@@ -2881,41 +2909,42 @@ Add task details and acceptance criteria here.
         with self._lock:
             if _is_link_or_junction(self.friction_path) or _is_link_or_junction(self.friction_archive_path):
                 raise ValueError("Refusing symlink or junction during friction log archive")
-            staging_path = self.rig_dir / f".friction.{os.getpid()}.{time.time_ns()}.archiving"
-            moved = False
-            for attempt in range(6):
-                try:
-                    os.replace(self.friction_path, staging_path)
-                    moved = True
-                    break
-                except FileNotFoundError:
-                    return {"archived_count": 0, "archive_path": str(self.friction_archive_path)}
-                except PermissionError:
-                    if attempt == 5:
-                        raise
-                    time.sleep(0.01 * (attempt + 1))
-            if not moved:
-                return {"archived_count": 0, "archive_path": str(self.friction_archive_path)}
-            archived_at = utc_now_iso()
-            records: List[Dict[str, Any]] = []
-            try:
-                for raw_line in staging_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                    line = raw_line.strip()
-                    if not line:
-                        continue
+            with trap_file_lock(self.friction_archive_path):
+                staging_path = self.rig_dir / f".friction.{os.getpid()}.{time.time_ns()}.archiving"
+                moved = False
+                for attempt in range(6):
                     try:
-                        parsed = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if isinstance(parsed, dict):
-                        item = dict(parsed)
-                        item["archived_at"] = archived_at
-                        records.append(item)
-                if records:
-                    self.rig_dir.mkdir(parents=True, exist_ok=True)
-                    payload = "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n"
-                    with self.friction_archive_path.open("a", encoding="utf-8") as fh:
-                        fh.write(payload)
-            finally:
-                staging_path.unlink(missing_ok=True)
-            return {"archived_count": len(records), "archive_path": str(self.friction_archive_path)}
+                        os.replace(self.friction_path, staging_path)
+                        moved = True
+                        break
+                    except FileNotFoundError:
+                        return {"archived_count": 0, "archive_path": str(self.friction_archive_path)}
+                    except PermissionError:
+                        if attempt == 5:
+                            raise
+                        time.sleep(0.01 * (attempt + 1))
+                if not moved:
+                    return {"archived_count": 0, "archive_path": str(self.friction_archive_path)}
+                archived_at = utc_now_iso()
+                records: List[Dict[str, Any]] = []
+                try:
+                    for raw_line in staging_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        try:
+                            parsed = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(parsed, dict):
+                            item = dict(parsed)
+                            item["archived_at"] = archived_at
+                            records.append(item)
+                    if records:
+                        self.rig_dir.mkdir(parents=True, exist_ok=True)
+                        payload = "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n"
+                        with self.friction_archive_path.open("a", encoding="utf-8") as fh:
+                            fh.write(payload)
+                finally:
+                    staging_path.unlink(missing_ok=True)
+                return {"archived_count": len(records), "archive_path": str(self.friction_archive_path)}

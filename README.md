@@ -30,8 +30,8 @@ StigmeRig runs locally on the Python 3.10+ standard library so multiple AI codin
 Install StigmeRig from GitHub with `pip` or `uv`:
 
 ```bash
-pip install "git+https://github.com/stigmerig-project/stigmerig.git@v0.3.1"
-uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v0.3.1"
+pip install "git+https://github.com/stigmerig-project/stigmerig.git@v0.3.2"
+uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v0.3.2"
 stigmerig --help
 ```
 
@@ -94,6 +94,14 @@ StigmeRig enforces operational security and concurrency invariants across all wo
 - **Forensic Worktree Retention**: When an action raises an exception, StigmeRig marks the task `blocked`. The runner retains the isolated worktree on disk for inspection.
 - **Coupled Queue-Audit Transactions**: Single-connection `ATTACH DATABASE` writes roll back `queue.db` and `audit.db` together on runtime exceptions. SQLite WAL mode keeps multi-file commits atomic per file during `SIGKILL` crashes or power loss.
 - **Cooperative Trust Boundary**: CLI flags such as `--agent` and `--verifier` enforce workflow separation across cooperative local agents.
+
+## v0.3.2 Release Notes
+
+StigmeRig `v0.3.2` adds concurrency hardening, isolation guards, hot-path caching, SQL query speedups, and compact machine JSON output:
+
+- **Concurrency & Atomicity Hardening**: Wrapped `verify_audit_chain` in a single WAL snapshot and locked `archive_friction` across processes. Coupled `apply_ui_task_edit` inside queue-audit transactions and added PID-aware stale lock recovery in `trap_file_lock`.
+- **Isolation & Validation Guards**: Skipped symlinks and NTFS junctions during topology walks and git lock recovery. Enforced unconditional `skills_installer` containment, stateless CLI path checks, MCP list-path typing, and `wave` boolean validation.
+- **Hot-Path Performance & Ergonomics**: Added stat-keyed `load_rig_config` caching with deep-copy isolation and `O(1)` dict-indexed starter trap seeding. Added lazy instance-cached `agent_events` DDL, SQL-sorted `get_next_workflow_step`, `bisect` brace line offsets, nested `.git` root resolution in `health diff`, and `--compact` JSON output on `task list`, `task done`, and `gate`.
 
 ## v0.3.1 Security Notes
 

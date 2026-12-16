@@ -341,22 +341,25 @@ def apply_ui_task_edit(rig_dir: Path, payload: dict[str, Any]) -> tuple[int, dic
     eff_pri = int(priority) if isinstance(priority, int) and not isinstance(priority, bool) else int(task.get("priority", 100))
     now = utc_now_iso()
     expected_ver = int(task.get("version", 0))
-    with rig.get_queue_conn() as conn:
-        conn.execute("BEGIN IMMEDIATE;")
+    audit_payload = json.dumps({"title": title, "priority": eff_pri})
+
+    def _queue_fn(conn: sqlite3.Connection, tx_now: str) -> Optional[list[tuple[str, str, str, str, str]]]:
         cur = conn.execute(
             "UPDATE tasks SET title = ?, priority = ?, updated_at = ?, version = version + 1 "
             "WHERE id = ? AND version = ?",
-            (title, eff_pri, now, task_id, expected_ver),
+            (title, eff_pri, tx_now, task_id, expected_ver),
         )
         if cur.rowcount != 1:
-            conn.rollback()
-            return 422, {"error": "CAS_CONFLICT"}
+            return None
         conn.execute(
             "INSERT INTO task_events (task_id, event_type, agent, payload, timestamp) VALUES (?, ?, ?, ?, ?)",
-            (task_id, "HUMAN EDITED", "Human", json.dumps({"reason": "Edited metadata via UI"}), now),
+            (task_id, "HUMAN EDITED", "Human", json.dumps({"reason": "Edited metadata via UI"}), tx_now),
         )
-        conn.commit()
+        return [(task_id, "task_edited", "Human", "verified", audit_payload)]
+
+    ok, _ = rig._run_coupled_queue_audit_tx(_queue_fn, now=now)
+    if not ok:
+        return 422, {"error": "CAS_CONFLICT"}
     if safe_path is not None and isinstance(context_content, str):
         _atomic_write_text(safe_path, context_content)
-    rig.log_audit(task_id, "task_edited", "Human", "verified", json.dumps({"title": title, "priority": eff_pri}))
     return 200, {"success": True}

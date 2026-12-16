@@ -486,22 +486,29 @@ def _restore_initial_branch(repo_root: Path, initial_branch: Optional[str], targ
         subprocess.run(["git", "checkout", initial_branch], cwd=str(repo_root), capture_output=True, text=True)
 
 
+def _validate_single_wave_spec(idx: int, spec: Any) -> str:
+    """Validate one wave task spec dict and return its validated task_id."""
+    if not isinstance(spec, dict):
+        raise ValueError(f"Task spec at index {idx} must be a dict")
+    tid, agent = spec.get("task_id"), spec.get("agent")
+    if not isinstance(tid, str) or not TASK_ID_PATTERN.fullmatch(tid):
+        raise ValueError(f"Task spec at index {idx} has missing or invalid task_id: {tid!r}")
+    if _invalid_meta(agent, spec.get("verifier"), spec.get("archetype")) or _invalid_meta("ok", spec.get("model_id")):
+        raise ValueError(f"Task spec at index {idx} has invalid or control-character metadata")
+    for flag in ("allow_self_approval", "check_code_health"):
+        if flag in spec and not isinstance(spec[flag], bool):
+            raise ValueError(f"Task spec at index {idx} has non-boolean {flag}")
+    if not callable(spec.get("action")):
+        raise ValueError(f"Task spec at index {idx} has non-callable action")
+    return tid
+
+
 def _validate_wave_specs(task_specs: Any, has_worktree_mgr: bool) -> List[Dict[str, Any]]:
     if isinstance(task_specs, (str, bytes, dict)) or not hasattr(task_specs, "__iter__"):
         raise ValueError("task_specs must be an iterable of spec dicts")
     specs, seen_ids, seen_wt = list(task_specs), set(), set()
     for idx, spec in enumerate(specs):
-        if not isinstance(spec, dict):
-            raise ValueError(f"Task spec at index {idx} must be a dict")
-        tid, agent = spec.get("task_id"), spec.get("agent")
-        if not isinstance(tid, str) or not TASK_ID_PATTERN.fullmatch(tid):
-            raise ValueError(f"Task spec at index {idx} has missing or invalid task_id: {tid!r}")
-        if _invalid_meta(agent, spec.get("verifier"), spec.get("archetype")) or _invalid_meta("ok", spec.get("model_id")):
-            raise ValueError(f"Task spec at index {idx} has invalid or control-character metadata")
-        if not isinstance(spec.get("allow_self_approval", False), bool):
-            raise ValueError(f"Task spec at index {idx} has non-boolean allow_self_approval")
-        if not callable(spec.get("action")):
-            raise ValueError(f"Task spec at index {idx} has non-callable action")
+        tid = _validate_single_wave_spec(idx, spec)
         wt_key = tid.upper()
         if tid in seen_ids or (has_worktree_mgr and wt_key in seen_wt):
             raise ValueError(f"Duplicate or colliding task_id {tid!r} in task_specs")
@@ -535,9 +542,9 @@ class WaveRunner:
             if kids or not check_lease:
                 return f"Cannot complete {task_id}: open child tasks remain ({', '.join(kids)})" if kids else None
             task, now = self.db.get_task(task_id), utc_now_iso()
-        if not task or task.get("status") != "working" or task.get("claimed_by") != agent:
-            return f"Cannot merge {task_id}: active lease not held by '{agent}'"
-        return f"Cannot merge {task_id}: lease expired at {task.get('lease_until')}" if not task.get("lease_until") or task["lease_until"] < now else None
+            if not task or task.get("status") != "working" or task.get("claimed_by") != agent:
+                return f"Cannot merge {task_id}: active lease not held by '{agent}'"
+            return f"Cannot merge {task_id}: lease expired at {task.get('lease_until')}" if not task.get("lease_until") or task["lease_until"] < now else None
 
     @staticmethod
     def _commit_staged_worktree(worktree_path: Path, meta: Tuple[str, str, str, str, Optional[str], Optional[str], Optional[str]]) -> None:
@@ -865,7 +872,7 @@ class WaveRunner:
                     allow_self_approval=allow_self_approval,
                     evidence_paths=spec.get("evidence_paths"),
                     model_id=spec.get("model_id"),
-                    check_code_health=bool(spec.get("check_code_health", check_code_health)),
+                    check_code_health=spec.get("check_code_health", check_code_health),
                     health_waiver=spec.get("health_waiver"),
                 )
                 return t_id, (ok, msg)

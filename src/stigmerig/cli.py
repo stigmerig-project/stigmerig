@@ -255,8 +255,8 @@ def _validate_single_cli_dir(flag: str, raw_dir: Any) -> Path:
     raw_str = str(os.fspath(raw_dir))
     dir_path, abs_dir = Path(raw_str), Path(os.path.abspath(raw_str))
     res_dir, anc_res = dir_path.resolve(), tuple(a.resolve() for a in dir_path.parents)
-    if any(_bad_part(p) for c in (dir_path, abs_dir, res_dir, *anc_res) for p in c.parts):
-        raise ValueError(f"{flag} '{dir_path}' must not target or traverse inside '.git'")
+    if any(_bad_part(p, out=True) for c in (dir_path, abs_dir, res_dir, *anc_res) for p in c.parts):
+        raise ValueError(f"{flag} '{dir_path}' must not target or traverse inside '.git', '.worktrees', or '.env'")
     if any((a.exists() or _is_link(a)) and not a.is_dir() for a in (dir_path, *dir_path.parents, abs_dir, *abs_dir.parents, res_dir, *res_dir.parents)):
         raise ValueError(f"{flag} '{dir_path}' targets or traverses an existing non-directory file")
     return res_dir
@@ -674,6 +674,7 @@ def _add_task_claim_and_list_parsers(task_sub: Any) -> None:
     )
     p_tlist.add_argument("--raw", action="store_true", default=False, help="Emit full indented task JSON without truncation")
     p_tlist.add_argument("--json", action="store_true", default=False, help="Emit full indented JSON array")
+    p_tlist.add_argument("--compact", action="store_true", default=False, help="Emit single-line compact JSON (requires --json)")
     p_tlist.add_argument("--card", action="store_true", default=False, help="Render compact 4-line Review Decision Cards")
 
     p_tget = task_sub.add_parser("get", help="Retrieve task details")
@@ -689,42 +690,9 @@ def _add_task_claim_and_list_parsers(task_sub: Any) -> None:
     p_tclaim.add_argument("--json", action="store_true", help="Emit structured JSON claim receipt")
 
 
-def build_parser() -> Any:
-    """Build StigmeRig argument parser."""
+def _add_task_done_parser(task_sub: Any) -> None:
+    """Register `task done` subparser."""
     import argparse
-
-    parser = argparse.ArgumentParser(
-        prog="stigmerig",
-        description="Sovereign local-first multi-agent stigmergy coordination engine",
-    )
-    parser.add_argument(
-        "--rig-dir",
-        type=str,
-        default=None,
-        help="Path to .stigmerig state directory (defaults to $STIGMERIG_ROOT or .stigmerig)",
-    )
-
-    subparsers = parser.add_subparsers(dest="command", required=True)
-    _add_init_parser(subparsers)
-
-    # task
-    p_task = subparsers.add_parser("task", help="Manage task lifecycle")
-    task_sub = p_task.add_subparsers(dest="subcommand", required=True)
-
-    p_tcreate = task_sub.add_parser("create", help="Create a new task")
-    p_tcreate.add_argument("--id", required=True, help="Unique task ID (e.g. TASK-001)")
-    p_tcreate.add_argument("--title", required=True, help="Task summary title")
-    p_tcreate.add_argument("--parent", default=None, help="Parent task or epic ID")
-    p_tcreate.add_argument("--tags", default=None, help="Comma-separated tags")
-    p_tcreate.add_argument("--author", default=None, help="Author agent or operator name")
-    p_tcreate.add_argument(
-        "--archetype",
-        default="diff_synthesizer",
-        help="Agent archetype (diff_synthesizer, unit_tester, prose_auditor, topology_reader, etc.)",
-    )
-    p_tcreate.add_argument("--priority", type=int, default=100, help="Integer priority (default 100)")
-
-    _add_task_claim_and_list_parsers(task_sub)
 
     p_tdone = task_sub.add_parser("done", help="Complete a task with anti-self-approval gate")
     p_tdone.add_argument("--id", required=True, help="Task ID to mark done")
@@ -772,10 +740,49 @@ def build_parser() -> Any:
         dest="friction_notes",
         help="Repeatable post-ship tooling or workflow friction note",
     )
+    p_tdone.add_argument("--compact", action="store_true", default=False, help="Emit single-line compact JSON output")
     p_tdone.add_argument("--health-waiver", default=None, help=argparse.SUPPRESS)
     p_tdone.add_argument("--waiver-reason", default=None, help=argparse.SUPPRESS)
     p_tdone.add_argument("--waiver-payback", default=None, help=argparse.SUPPRESS)
 
+
+def build_parser() -> Any:
+    """Build StigmeRig argument parser."""
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="stigmerig",
+        description="Sovereign local-first multi-agent stigmergy coordination engine",
+    )
+    parser.add_argument(
+        "--rig-dir",
+        type=str,
+        default=None,
+        help="Path to .stigmerig state directory (defaults to $STIGMERIG_ROOT or .stigmerig)",
+    )
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    _add_init_parser(subparsers)
+
+    # task
+    p_task = subparsers.add_parser("task", help="Manage task lifecycle")
+    task_sub = p_task.add_subparsers(dest="subcommand", required=True)
+
+    p_tcreate = task_sub.add_parser("create", help="Create a new task")
+    p_tcreate.add_argument("--id", required=True, help="Unique task ID (e.g. TASK-001)")
+    p_tcreate.add_argument("--title", required=True, help="Task summary title")
+    p_tcreate.add_argument("--parent", default=None, help="Parent task or epic ID")
+    p_tcreate.add_argument("--tags", default=None, help="Comma-separated tags")
+    p_tcreate.add_argument("--author", default=None, help="Author agent or operator name")
+    p_tcreate.add_argument(
+        "--archetype",
+        default="diff_synthesizer",
+        help="Agent archetype (diff_synthesizer, unit_tester, prose_auditor, topology_reader, etc.)",
+    )
+    p_tcreate.add_argument("--priority", type=int, default=100, help="Integer priority (default 100)")
+
+    _add_task_claim_and_list_parsers(task_sub)
+    _add_task_done_parser(task_sub)
     _add_task_review_and_approve_parsers(task_sub)
 
     p_tfail = task_sub.add_parser("fail", help="Mark a task as blocked or failed")
@@ -822,6 +829,30 @@ def _dispatch_stateless_extra(args: argparse.Namespace) -> Optional[int]:
     return None
 
 
+def _validate_stateless_cli_paths(args: argparse.Namespace) -> None:
+    """Validate character invariants and path flags for stateless CLI subcommands."""
+    _validate_cli_char_invariants(args)
+    for flag_name, is_dir in (("rig_dir", True), ("path", True), ("root", True), ("plans_dir", True), ("plan", False)):
+        if (raw := getattr(args, flag_name, None)) is None:
+            continue
+        if is_dir:
+            _validate_single_cli_dir(f"--{flag_name.replace('_', '-')}", raw)
+            continue
+        p = Path(str(os.fspath(raw)))
+        if any(_bad_part(part, out=True) for c in (p, p.resolve()) for part in c.parts):
+            raise ValueError(f"--{flag_name} '{p}' must not target '.git', '.worktrees', or '.env'")
+    if (raw_paths := getattr(args, "paths", None)) is not None:
+        items = [raw_paths] if isinstance(raw_paths, (str, os.PathLike)) else raw_paths
+        allow_env = getattr(args, "command", None) == "secrets"
+        for item in items:
+            s_item = str(os.fspath(item))
+            if not s_item.strip():
+                raise ValueError("--paths must not be empty or whitespace")
+            p = Path(s_item)
+            if any(_bad_part(part, out=not allow_env) for c in (p, p.resolve()) for part in c.parts):
+                raise ValueError(f"--paths '{p}' must not target protected directories")
+
+
 def _dispatch_stateless_cli(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Optional[int]:
     """Execute subcommands that run without queue or audit databases."""
     if args.command == "traps":
@@ -837,18 +868,22 @@ def _dispatch_stateless_cli(args: argparse.Namespace, parser: argparse.ArgumentP
     if args.command == "secrets" and getattr(args, "subcommand", None) == "scan":
         from stigmerig.leaks import run_secrets_command
 
+        _validate_stateless_cli_paths(args)
         return run_secrets_command(args)
     if args.command == "worktree" and getattr(args, "subcommand", None) == "recover":
         from stigmerig.gitops import run_worktree_recover_command
 
+        _validate_stateless_cli_paths(args)
         return run_worktree_recover_command(args)
     if args.command == "checkpoint":
         from stigmerig.gitops import run_checkpoint_command
 
+        _validate_stateless_cli_paths(args)
         return run_checkpoint_command(args)
     if args.command == "plan" and getattr(args, "subcommand", None) in ("phases", "wip"):
         from stigmerig.plan import run_plan_command
 
+        _validate_stateless_cli_paths(args)
         return run_plan_command(args)
     if args.command == "guide":
         from stigmerig.guide import run_guide_command

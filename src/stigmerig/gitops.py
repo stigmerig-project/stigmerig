@@ -67,9 +67,17 @@ def list_git_lock_files(git_dir: Path, include_all_locks: bool = False) -> list[
     """Discover stale git lock files inside git_dir."""
     found: list[Path] = []
     seen: set[Path] = set()
+    resolved_git = git_dir.resolve()
 
     def _add(p: Path) -> None:
-        if p.exists() and p not in seen:
+        if p.is_symlink() or not p.is_file():
+            return
+        try:
+            if not p.resolve().is_relative_to(resolved_git):
+                return
+        except OSError:
+            return
+        if p not in seen:
             seen.add(p)
             found.append(p)
 
@@ -361,6 +369,12 @@ def run_checkpoint_command(args: argparse.Namespace) -> int:
     except PermissionError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, indent=2) if as_json else f"[ERROR] {exc}", file=sys.stderr)
         return 2
+    except (RuntimeError, subprocess.CalledProcessError, ValueError) as exc:
+        if as_json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
     if as_json:
         print(json.dumps(res, indent=2))
     else:

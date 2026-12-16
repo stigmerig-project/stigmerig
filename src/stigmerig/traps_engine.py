@@ -197,6 +197,54 @@ def discover_repo_trap_registries(repo_root: Optional[Path], rig_dir: Path) -> L
     return found
 
 
+def _is_lock_pid_alive(pid: int) -> bool:
+    """Return True if pid is currently running on the host OS."""
+    if type(pid) is not int or pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == 5
+        try:
+            exit_code = ctypes.c_uint(0)
+            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+            return (not ok) or (exit_code.value == 259)
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _can_steal_stale_lock(lock_path: Path, stale_after: float) -> bool:
+    """Return True only when lock_path is older than stale_after and lacks a live owner PID."""
+    if stale_after < 0.0:
+        return False
+    try:
+        lock_age = time.time() - lock_path.stat().st_mtime
+        if lock_age <= stale_after:
+            return False
+        raw = lock_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return True
+    if isinstance(data, dict) and _is_lock_pid_alive(data.get("pid")):
+        return False
+    return True
+
+
 @contextmanager
 def trap_file_lock(
     registry_path: Path,
@@ -226,13 +274,7 @@ def trap_file_lock(
             os.close(fd)
             acquired = True
         except (FileExistsError, PermissionError) as exc:
-            try:
-                st = lock_path.stat()
-                lock_age = time.time() - st.st_mtime
-            except OSError:
-                lock_age = 0.0
-
-            if stale_after >= 0.0 and lock_age > stale_after:
+            if _can_steal_stale_lock(lock_path, stale_after):
                 try:
                     lock_path.unlink()
                     continue
@@ -1881,6 +1923,74 @@ def _resolve_pack_templates(pack: str) -> Tuple[str, List[Dict[str, Any]]]:
     return norm_pack, list(all_packs[norm_pack])
 
 
+def _index_trap_entry(
+    entry: Dict[str, Any],
+    by_id: Dict[str, Dict[str, Any]],
+    by_pat: Dict[str, Dict[str, Any]],
+    by_title: Dict[str, Dict[str, Any]],
+) -> None:
+    """Index one existing trap entry for O(1) id, pattern, and title lookup."""
+    e_id = _extract_trap_id(entry)
+    if e_id:
+        by_id.setdefault(e_id, entry)
+    if str(entry.get("status") or "").strip().lower() == "dismissed":
+        return
+    e_pat = str(entry.get("trigger_pattern") or "").strip().lower()
+    e_title = re.sub(r"\s+", " ", str(entry.get("title") or entry.get("reason") or "").strip().lower())
+    if e_pat:
+        by_pat.setdefault(e_pat, entry)
+    if e_title:
+        by_title.setdefault(e_title, entry)
+
+
+def _build_trap_index(
+    existing_traps: List[Dict[str, Any]],
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+    """Build O(1) lookup dictionaries over existing trap entries."""
+    by_id: Dict[str, Dict[str, Any]] = {}
+    by_pat: Dict[str, Dict[str, Any]] = {}
+    by_title: Dict[str, Dict[str, Any]] = {}
+    for entry in existing_traps:
+        _index_trap_entry(entry, by_id, by_pat, by_title)
+    return by_id, by_pat, by_title
+
+
+def _build_seeded_trap_entry(
+    tpl: Dict[str, Any],
+    source_ref: str,
+    status: str,
+    today: str,
+    tier_a: bool,
+) -> Dict[str, Any]:
+    """Construct a Tier-A or Tier-B registry entry from a starter template."""
+    forbidden = tpl["forbidden_claim_or_action"]
+    rem = tpl["remediation"]
+    t_mode = str(tpl.get("match_mode") or "line")
+    new_entry: Dict[str, Any] = {
+        "trap_id": tpl["trap_id"],
+        "domain": tpl["domain"],
+        "title": tpl["title"],
+        "trigger_pattern": tpl["trigger_pattern"],
+        "forbidden_claim_or_action": forbidden,
+        "remediation_atom": rem,
+        "source_trace": source_ref,
+        "source_traces": [source_ref],
+        "occurrences": 1,
+        "status": status,
+        "target_globs": list(tpl["target_globs"]),
+        "fixtures": {"positive": tpl["fixtures"]["positive"], "negative": tpl["fixtures"]["negative"]},
+    }
+    if tier_a:
+        new_entry["id"] = tpl["trap_id"]
+        new_entry["reason"] = forbidden
+        new_entry["remediation"] = rem
+    if t_mode != "line":
+        new_entry["match_mode"] = t_mode
+    if status == "promoted":
+        new_entry["promoted_at"] = today
+    return new_entry
+
+
 def seed_starter_traps(
     registry_path: Optional[Path] = None,
     pack: str = "all",
@@ -1913,82 +2023,20 @@ def seed_starter_traps(
         data = _read_registry_unlocked(target_path)
         existing_traps: List[Dict[str, Any]] = [t for t in data["traps"] if isinstance(t, dict)]
         tier_a = _is_tier_a_registry(target_path, existing_traps)
+        by_id, by_pat, by_title = _build_trap_index(existing_traps)
 
         for tpl in templates:
             tpl_id = tpl["trap_id"]
             tpl_pat = tpl["trigger_pattern"].strip().lower()
             tpl_title = re.sub(r"\s+", " ", tpl["title"].strip().lower())
-
-            matched: Optional[Dict[str, Any]] = None
-            for entry in existing_traps:
-                e_id = _extract_trap_id(entry)
-                e_pat = str(entry.get("trigger_pattern") or "").strip().lower()
-                e_title = re.sub(
-                    r"\s+",
-                    " ",
-                    str(entry.get("title") or entry.get("reason") or "").strip().lower(),
-                )
-                if e_id == tpl_id or (
-                    str(entry.get("status") or "").strip().lower() != "dismissed"
-                    and (e_pat == tpl_pat or e_title == tpl_title)
-                ):
-                    matched = entry
-                    break
-
+            matched = by_id.get(tpl_id) or by_pat.get(tpl_pat) or by_title.get(tpl_title)
             if matched is not None:
                 seeded.append(normalize_trap_record(matched))
                 continue
 
             source_ref = f"stigmerig:starter-pack:{norm_pack if norm_pack != 'all' else tpl['domain']}"
-            forbidden = tpl["forbidden_claim_or_action"]
-            rem = tpl["remediation"]
-            t_mode = str(tpl.get("match_mode") or "line")
-
-            if tier_a:
-                new_entry: Dict[str, Any] = {
-                    "id": tpl_id,
-                    "trap_id": tpl_id,
-                    "domain": tpl["domain"],
-                    "title": tpl["title"],
-                    "reason": forbidden,
-                    "forbidden_claim_or_action": forbidden,
-                    "trigger_pattern": tpl["trigger_pattern"],
-                    "remediation": rem,
-                    "remediation_atom": rem,
-                    "source_trace": source_ref,
-                    "source_traces": [source_ref],
-                    "occurrences": 1,
-                    "status": status,
-                    "target_globs": list(tpl["target_globs"]),
-                    "fixtures": {
-                        "positive": tpl["fixtures"]["positive"],
-                        "negative": tpl["fixtures"]["negative"],
-                    },
-                }
-            else:
-                new_entry = {
-                    "trap_id": tpl_id,
-                    "domain": tpl["domain"],
-                    "title": tpl["title"],
-                    "trigger_pattern": tpl["trigger_pattern"],
-                    "forbidden_claim_or_action": forbidden,
-                    "remediation_atom": rem,
-                    "source_trace": source_ref,
-                    "source_traces": [source_ref],
-                    "occurrences": 1,
-                    "status": status,
-                    "target_globs": list(tpl["target_globs"]),
-                    "fixtures": {
-                        "positive": tpl["fixtures"]["positive"],
-                        "negative": tpl["fixtures"]["negative"],
-                    },
-                }
-
-            if t_mode != "line":
-                new_entry["match_mode"] = t_mode
-            if status == "promoted":
-                new_entry["promoted_at"] = today
-
+            new_entry = _build_seeded_trap_entry(tpl, source_ref, status, today, tier_a)
+            _index_trap_entry(new_entry, by_id, by_pat, by_title)
             existing_traps.append(new_entry)
             seeded.append(normalize_trap_record(new_entry))
 

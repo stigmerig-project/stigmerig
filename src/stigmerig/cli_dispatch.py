@@ -200,7 +200,7 @@ def try_fast_stateless_argv(raw_argv: Sequence[str]) -> Optional[SimpleNamespace
 
 
 def _fast_parse_gate(rig_dir: Optional[str], tail: Sequence[str]) -> Optional[SimpleNamespace]:
-    changed, staged, full, as_json = False, False, False, False
+    changed, staged, full, as_json, as_compact = False, False, False, False, False
     task: Optional[str] = None
     i = 0
     while i < len(tail):
@@ -217,6 +217,9 @@ def _fast_parse_gate(rig_dir: Optional[str], tail: Sequence[str]) -> Optional[Si
         elif tok == "--json":
             as_json = True
             i += 1
+        elif tok == "--compact":
+            as_compact = True
+            i += 1
         elif tok == "--task" and i + 1 < len(tail) and not tail[i + 1].startswith("-"):
             task = tail[i + 1]
             i += 2
@@ -224,7 +227,7 @@ def _fast_parse_gate(rig_dir: Optional[str], tail: Sequence[str]) -> Optional[Si
             return None
     if (changed + staged + full) > 1:
         return None
-    return SimpleNamespace(rig_dir=rig_dir, command="gate", changed=changed, staged=staged, full=full, task=task, json=as_json)
+    return SimpleNamespace(rig_dir=rig_dir, command="gate", changed=changed, staged=staged, full=full, task=task, json=as_json, compact=as_compact)
 
 
 def _fast_parse_guide(rig_dir: Optional[str], tail: Sequence[str]) -> Optional[SimpleNamespace]:
@@ -394,14 +397,18 @@ def _run_task_create_or_read(args: argparse.Namespace, rig: Any) -> int:
         print(json.dumps(task, indent=2))
         return 0
     if args.subcommand == "list":
+        compact_json = bool(getattr(args, "compact", False))
+        as_json = bool(getattr(args, "json", False))
+        if compact_json and not as_json:
+            raise ValueError("--compact requires --json")
         active_only = args.status is None and not getattr(args, "include_all", False)
         tasks = rig.list_tasks(status=args.status, parent_id=args.parent, active_only=active_only)
         if getattr(args, "card", False):
             cards = [format_cli_review_card(build_cli_review_card(rig, str(t["id"]))) for t in tasks[:35]]
             print("\n\n".join(cards) if cards else "No tasks found.")
             return 0
-        if getattr(args, "raw", False) or getattr(args, "json", False):
-            print(json.dumps(tasks, indent=2))
+        if getattr(args, "raw", False) or as_json:
+            print(json.dumps(tasks, separators=(",", ":")) if compact_json else json.dumps(tasks, indent=2))
             return 0
         compact = [
             {
@@ -634,7 +641,10 @@ def _run_task_done(args: argparse.Namespace, rig: Any, helpers: Mapping[str, Any
         res["follow_up_ids"] = fu_ids
     if friction_count:
         res["friction_recorded"] = friction_count
-    print(json.dumps(res, indent=2))
+    if getattr(args, "compact", False):
+        print(json.dumps(res, separators=(",", ":")))
+    else:
+        print(json.dumps(res, indent=2))
     return 0
 
 

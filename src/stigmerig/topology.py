@@ -11,7 +11,7 @@ import subprocess
 import time
 from typing import Any, Iterable, Iterator, Sequence
 
-from stigmerig.traps import DEFAULT_PRUNED_DIRS
+from stigmerig.traps import DEFAULT_PRUNED_DIRS, _is_link_or_junction
 
 
 TOPOLOGY_EXTENSIONS: frozenset[str] = frozenset({
@@ -135,6 +135,8 @@ def _scan_dir_tree(
     sentinels: set[str],
 ) -> list[Path]:
     """Recursively collect source files with sentinel directory skipping."""
+    if _is_link_or_junction(root):
+        return []
     collected: list[Path] = []
     queue: deque[Path] = deque([root])
     while queue:
@@ -143,9 +145,11 @@ def _scan_dir_tree(
             entries = sorted(curr.iterdir(), key=lambda p: p.name.lower())
         except OSError:
             continue
-        if sentinels and any(e.is_file() and e.name.lower() in sentinels for e in entries):
+        if sentinels and any(not _is_link_or_junction(e) and e.is_file() and e.name.lower() in sentinels for e in entries):
             continue
         for entry in entries:
+            if _is_link_or_junction(entry):
+                continue
             rel = entry.relative_to(root).as_posix()
             if entry.is_dir():
                 if not _is_pruned(rel, pruned_parts, pruned_prefixes):

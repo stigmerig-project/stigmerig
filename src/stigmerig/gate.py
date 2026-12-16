@@ -510,6 +510,7 @@ def add_gate_parser(subparsers: Any) -> argparse.ArgumentParser:
     grp.add_argument("--full", action="store_true", default=False, help="Scan configured default_targets with warm cache")
     p_gate.add_argument("--task", default=None, help="Optional task ID for test-lock and high-friction tag checks")
     p_gate.add_argument("--json", action="store_true", default=False, help="Emit structured JSON truth table")
+    p_gate.add_argument("--compact", action="store_true", default=False, help="Emit single-line compact JSON (requires --json)")
     return p_gate
 
 
@@ -529,10 +530,14 @@ def run_gate_command(args: argparse.Namespace, rig_dir: Path) -> int:
     """Execute `stigmerig gate` CLI command and return process exit code."""
     import json
 
+    as_compact = bool(getattr(args, "compact", False))
+    as_json = bool(getattr(args, "json", False))
+    if as_compact and not as_json:
+        raise ValueError("--compact requires --json")
     mode = "staged" if getattr(args, "staged", False) else ("full" if getattr(args, "full", False) else "changed")
     report = run_gate(rig_dir, mode=mode, task_id=getattr(args, "task", None))
-    if getattr(args, "json", False):
-        print(json.dumps(report, indent=2))
+    if as_json:
+        print(json.dumps(report, separators=(",", ":")) if as_compact else json.dumps(report, indent=2))
     else:
         print(_format_gate_text(report))
     return 0 if report["ok"] else 1

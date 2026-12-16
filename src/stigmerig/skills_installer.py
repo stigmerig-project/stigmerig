@@ -125,7 +125,7 @@ def _assert_safe_path(path: Path, root: Path) -> None:
         if check == root or check.parent == check:
             break
         check = check.parent
-    if path.exists() and not path.resolve().is_relative_to(root.resolve()):
+    if not path.resolve(strict=False).is_relative_to(root.resolve()):
         raise ValueError(f"Path escapes target root {root}: {path}")
 
 

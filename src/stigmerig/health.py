@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import bisect
 from collections import defaultdict
 import hashlib
 import json
@@ -12,7 +13,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from typing import Any, Iterator, Sequence
+from typing import Any, Iterator, Optional, Sequence
 
 from stigmerig.topology import (
     _find_matching_brace,
@@ -294,17 +295,28 @@ def _find_brace_headers(clean: str, lang: str) -> list[tuple[int, str, str, int]
     return found
 
 
+def _newline_offsets(text: str) -> list[int]:
+    """Return sorted character offsets of newline characters in text."""
+    offsets: list[int] = []
+    pos = text.find("\n")
+    while pos != -1:
+        offsets.append(pos)
+        pos = text.find("\n", pos + 1)
+    return offsets
+
+
 def _measure_brace_units(content: str, lang: str) -> list[dict[str, Any]]:
     """Measure unit metrics for TS/JS, Rust, or Go source text."""
     masked = _mask_comments_and_strings(content)
     clean = _mask_rust_cfg_test(masked) if lang == "rust" else masked
+    nl_offsets = _newline_offsets(clean)
     headers = _find_brace_headers(clean, lang)
     units: list[dict[str, Any]] = []
     for start_idx, name, raw_params, brace_idx in headers:
         end_idx = _find_matching_brace(clean, brace_idx)
         body = clean[brace_idx:end_idx]
-        start_line = clean[:start_idx].count("\n") + 1
-        end_line = clean[:end_idx].count("\n") + 1
+        start_line = bisect.bisect_left(nl_offsets, start_idx) + 1
+        end_line = bisect.bisect_left(nl_offsets, end_idx) + 1
         units.append({
             "name": name,
             "kind": "function",
@@ -559,6 +571,17 @@ def _audit_single_file(
     return violations, len(curr_units), max_cc, clones_hit
 
 
+def _resolve_git_root(path: Path) -> tuple[Path, Optional[str]]:
+    """Resolve nearest ancestor containing .git and optional relative subdirectory prefix."""
+    resolved = path.resolve()
+    for cand in (resolved, *resolved.parents):
+        if (cand / ".git").exists():
+            if cand == resolved:
+                return resolved, None
+            return cand, resolved.relative_to(cand).as_posix()
+    return resolved, None
+
+
 def audit_git_diff(
     repo_root: str | Path,
     base_ref: str = "HEAD",
@@ -567,7 +590,7 @@ def audit_git_diff(
     **options: Any,
 ) -> dict[str, Any]:
     """Enforce monotonic unit health and Type-2 clone ratchets over git diffs."""
-    root = Path(repo_root).resolve()
+    root, sub_prefix = _resolve_git_root(Path(repo_root))
     limits = {
         "max_loc": int(options.get("max_loc", 60)),
         "max_cc": int(options.get("max_cc", 15)),
@@ -575,6 +598,8 @@ def audit_git_diff(
         "min_clone_stmts": int(options.get("min_clone_stmts", 12)),
     }
     changed = _filter_changed_paths(root, base_ref, target_ref, paths, options)
+    if sub_prefix is not None:
+        changed = [r for r in changed if r == sub_prefix or r.startswith(f"{sub_prefix}/")]
     sibling_hashes = _collect_sibling_clone_hashes(root, changed, options) if changed else {}
     all_violations: list[dict[str, Any]] = []
     total_units, max_cc, clone_hits = 0, 0, 0

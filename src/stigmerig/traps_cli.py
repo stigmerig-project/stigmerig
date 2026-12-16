@@ -34,13 +34,19 @@ def _resolve_default_registry_path(
         return defaults["registry_path"]
     return _traps_mod()._resolve_validated_registry_path(None, rig_dir)
 
-def _validate_receipt_file_arg(args: argparse.Namespace) -> None:
+def _validate_receipt_file_arg(args: argparse.Namespace, rig_dir: Optional[Path] = None) -> None:
     """Validate --file receipt path argument upfront before CLI dispatch."""
     raw_file = getattr(args, "file", None)
     if not isinstance(raw_file, str) or not raw_file.strip() or "\x00" in raw_file or any(not c.isprintable() for c in raw_file):
         raise ValueError("--file must be a non-empty printable path")
-    cand = Path(raw_file)
-    if _traps_mod()._is_link_or_junction(cand) or any(_traps_mod()._bad_trap_path_part(part) for part in cand.parts):
+    safe_ancs = _traps_mod()._safe_ancestor_roots(rig_dir)
+    cand, abs_cand = Path(raw_file), Path(os.path.abspath(raw_file))
+    if (
+        _traps_mod()._is_link_or_junction(cand)
+        or _traps_mod()._is_link_or_junction(abs_cand)
+        or any(_traps_mod()._is_link_or_junction(anc) for anc in (*cand.parents, *abs_cand.parents) if anc not in safe_ancs)
+        or any(_traps_mod()._bad_trap_path_part(part) for part in (*cand.parts, *abs_cand.parts))
+    ):
         raise ValueError(f"Receipt path '{raw_file}' is denied or traverses a symlink")
 
 def _validate_trap_scan_paths(raw_paths: Sequence[Any], rig_dir: Optional[Path]) -> None:
@@ -82,7 +88,7 @@ def validate_traps_cli_args(args: argparse.Namespace, rig_dir: Optional[Path] = 
 
     subcommand = getattr(args, "subcommand", None)
     if subcommand == "verify-receipt":
-        _validate_receipt_file_arg(args)
+        _validate_receipt_file_arg(args, rig_dir)
         return reg_path
     if subcommand in ("scan", "freshness"):
         scan_paths_arg = getattr(args, "paths", None) or []
