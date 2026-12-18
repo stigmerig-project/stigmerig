@@ -121,11 +121,70 @@ FAST_STATELESS_COMMANDS: frozenset[str] = frozenset({
 })
 
 
+def add_escalation_parser(subparsers: Any) -> None:
+    """Register `stigmerig escalation` subcommands (`list`, `resolve`, `promote`, `check`, `simulate`, `export`)."""
+    p_esc = subparsers.add_parser("escalation", help="Inspect, resolve, promote, simulate, and export escalation precedents")
+    esc_sub = p_esc.add_subparsers(dest="subcommand", required=True)
+
+    p_elist = esc_sub.add_parser("list", help="List recorded escalation precedents")
+    p_elist.add_argument("--scope-glob", default=None, help="Filter by exact scope glob")
+    p_elist.add_argument("--decision-class", default=None, help="Filter by decision class")
+    p_elist.add_argument("--limit", type=int, default=100, help="Maximum precedents to list")
+    p_elist.add_argument("--json", action="store_true", default=False, help="Emit structured JSON")
+
+    p_eres = esc_sub.add_parser("resolve", help="Record an operator resolution precedent")
+    p_eres.add_argument("--task", default="PREFLIGHT", help="Task ID context (default: PREFLIGHT)")
+    p_eres.add_argument("--scope-glob", required=True, help="Target scope glob")
+    p_eres.add_argument("--decision-class", default="general", help="Decision class (default: general)")
+    p_eres.add_argument("--disposition", required=True, choices=("approve_once", "approve_and_delegate_scope", "reject_always_ask", "rollback"))
+    p_eres.add_argument("--rationale", required=True, help="Human rationale for resolution")
+    p_eres.add_argument("--principal", required=True, help="Typed principal (<kind>:<id>)")
+    p_eres.add_argument("--expires-days", type=int, default=None, help="Optional TTL days override")
+    p_eres.add_argument("--proposed-action", default="proceed", help="Proposed action label")
+    p_eres.add_argument("--json", action="store_true", default=False, help="Emit structured JSON")
+
+    p_epromo = esc_sub.add_parser("promote", help="Promote scope to delegated_auto after threshold approvals")
+    p_epromo.add_argument("--scope-glob", required=True, help="Target scope glob")
+    p_epromo.add_argument("--decision-class", default="general", help="Decision class (default: general)")
+    p_epromo.add_argument("--principal", required=True, help="Typed approver principal")
+    p_epromo.add_argument("--min-approvals", type=int, default=None, help="Minimum approvals override")
+    p_epromo.add_argument("--expires-days", type=int, default=None, help="Delegation TTL days")
+    p_epromo.add_argument("--task", default="PREFLIGHT", help="Task ID context")
+    p_epromo.add_argument("--rationale", default=None, help="Promotion rationale")
+    p_epromo.add_argument("--json", action="store_true", default=False, help="Emit structured JSON")
+
+    for cmd_name, help_txt in (("check", "Check escalation band for scope"), ("simulate", "Dry-run escalation band without DB writes")):
+        p_ec = esc_sub.add_parser(cmd_name, help=help_txt)
+        p_ec.add_argument("--scope", required=True, help="Repo-relative path to check")
+        p_ec.add_argument("--decision-class", default="general", help="Decision class (default: general)")
+        p_ec.add_argument("--tags", default="", help="Comma-separated task tags")
+        p_ec.add_argument("--fan-in", type=int, default=None, help="Optional explicit fan-in override")
+        p_ec.add_argument("--json", action="store_true", default=False, help="Emit structured JSON")
+
+    p_eexp = esc_sub.add_parser("export", help="Export versioned escalation precedents")
+    p_eexp.add_argument("--scope-glob", default=None, help="Filter by scope glob")
+    p_eexp.add_argument("--jsonl", action="store_true", default=False, help="Emit schema_version=1 JSONL lines")
+    p_eexp.add_argument("--json", action="store_true", default=False, help="Emit structured JSON array")
+
+
 def register_extra_subcommands(subparsers: Any) -> None:
     """Extension hook for Phase 2+ subcommands registered lazily."""
     from stigmerig.gate import add_gate_parser
 
     add_gate_parser(subparsers)
+    add_escalation_parser(subparsers)
+    p_push = subparsers.add_parser("pushback", help="Run deterministic preflight pushback tripwires")
+    push_sub = p_push.add_subparsers(dest="subcommand", required=True)
+    p_pchk = push_sub.add_parser("check", help="Evaluate pushback tripwires on target paths")
+    p_pchk.add_argument("--paths", nargs="+", required=True, help="Target relative paths to analyze")
+    p_pchk.add_argument("--task", default=None, help="Optional task ID context")
+    p_pchk.add_argument("--new-subsystem", action="store_true", default=False, help="Flag new subsystem creation")
+    p_pchk.add_argument("--json", action="store_true", default=False, help="Emit structured JSON payload")
+
+    p_press = subparsers.add_parser("press", help="Render Post, Journal, and Front Page progress digests")
+    p_press.add_argument("--scope", choices=("front_page", "journal", "post"), default="front_page", help="Digest tier")
+    p_press.add_argument("--id", default=None, help="Epic ID (journal) or Task ID (post)")
+    p_press.add_argument("--format", choices=("json", "markdown"), default="json", help="Output format")
 
 
 def extract_fast_command(raw_argv: Sequence[str]) -> Optional[str]:
@@ -383,6 +442,103 @@ def _claim_failure_reason(rig: Any, task_id: str, agent: str) -> str:
     return "CAS version conflict"
 
 
+def _check_no_symlink_path(cand: Path, ws_ancs: set[Path], raw: str) -> None:
+    """Reject symlinks and junctions on candidate path or its workspace ancestors."""
+    is_lnk = lambda p: p.is_symlink() or getattr(p, "is_junction", lambda: False)()
+    abs_cand = Path(os.path.abspath(str(cand)))
+    for check_p in (cand, abs_cand):
+        if is_lnk(check_p) or any(is_lnk(anc) for anc in check_p.parents if anc not in ws_ancs):
+            raise ValueError(f"--gate-receipt '{raw}' must not be or traverse a symlink or junction")
+
+
+def validate_gate_receipt_path(raw: str, rig_dir: Path) -> Path:
+    """Validate a repo-contained non-symlink JSON gate receipt path and schema."""
+    ws_root = rig_dir.parent.resolve()
+    cand = Path(raw) if Path(raw).is_absolute() else (ws_root / raw)
+    _check_no_symlink_path(cand, {ws_root, *ws_root.parents}, raw)
+    resolved = cand.resolve()
+    if resolved == ws_root or not resolved.is_relative_to(ws_root):
+        raise ValueError(f"--gate-receipt '{raw}' escapes workspace root")
+    if any(p.rstrip(". ").lower() in {".git", ".worktrees", ".env"} or p.rstrip(". ").lower().startswith(".env.") for p in resolved.relative_to(ws_root).parts):
+        raise ValueError(f"--gate-receipt '{raw}' targets a denied directory")
+    if not resolved.is_file():
+        raise ValueError(f"--gate-receipt '{raw}' does not exist")
+    parsed = json.loads(resolved.read_text(encoding="utf-8"))
+    req = ("secrets", "traps", "health_diff", "test_lock")
+    if not isinstance(parsed, dict) or any(not isinstance(parsed.get(k), bool) for k in req):
+        raise ValueError(f"--gate-receipt '{raw}' must be a JSON object with boolean keys {req}")
+    return resolved
+
+
+def build_closure_receipt_from_args(args: Any, rig_dir: Path) -> Optional[Any]:
+    """Construct ClosureReceipt from CLI receipt flags when any receipt flag is supplied."""
+    from stigmerig.rules import ClosureReceipt
+
+    sub = getattr(args, "subcommand", None)
+    summary = getattr(args, "summary", None)
+    tradeoffs = tuple(str(x).strip() for x in (getattr(args, "tradeoffs", None) or ()) if str(x).strip())
+    closure_reason = getattr(args, "closure_reason", None)
+    raw_gr = getattr(args, "gate_receipt", None)
+    has_extra = bool(tradeoffs or closure_reason is not None or raw_gr is not None)
+    if not has_extra and (sub == "review" or summary is None):
+        return None
+    gate_receipt: Optional[dict[str, Any]] = None
+    if raw_gr == "auto":
+        from stigmerig.gate import run_gate_cached
+
+        gate_receipt = run_gate_cached(rig_dir, mode="changed", task_id=getattr(args, "id", None))
+    elif raw_gr is not None:
+        gate_receipt = json.loads(validate_gate_receipt_path(raw_gr, rig_dir).read_text(encoding="utf-8"))
+    ev_paths = tuple(str(p) for p in (getattr(args, "evidence", None) or ()) if p)
+    return ClosureReceipt(
+        summary=summary.strip() if isinstance(summary, str) and summary.strip() else None,
+        tradeoffs=tradeoffs,
+        closure_reason=closure_reason,
+        gate_receipt=gate_receipt,
+        evidence_paths=ev_paths,
+        is_human_gated=(closure_reason == "escalation" and sub != "fail"),
+    )
+
+
+def _run_task_list(args: argparse.Namespace, rig: Any) -> int:
+    compact_json = bool(getattr(args, "compact", False))
+    as_json = bool(getattr(args, "json", False))
+    if compact_json and not as_json:
+        raise ValueError("--compact requires --json")
+    active_only = args.status is None and not getattr(args, "include_all", False)
+    if args.status == "waiting_human":
+        from stigmerig.rules import classify_wait_state
+
+        raw_blocked = rig.list_tasks(status="blocked", parent_id=args.parent, active_only=active_only)
+        tasks = [
+            t
+            for t in raw_blocked
+            if classify_wait_state("blocked", [s.strip() for s in str(t.get("tags") or "").split(",") if s.strip()]) == "waiting_human"
+        ]
+    else:
+        tasks = rig.list_tasks(status=args.status, parent_id=args.parent, active_only=active_only)
+    if getattr(args, "card", False):
+        cards = [format_cli_review_card(build_cli_review_card(rig, str(t["id"]))) for t in tasks[:35]]
+        print("\n\n".join(cards) if cards else "No tasks found.")
+        return 0
+    if getattr(args, "raw", False) or as_json:
+        print(json.dumps(tasks, separators=(",", ":")) if compact_json else json.dumps(tasks, indent=2))
+        return 0
+    compact = [
+        {
+            "id": t["id"],
+            "status": t["status"],
+            "priority": t.get("priority"),
+            "title": str(t.get("title") or "")[:72],
+            "parent_id": t.get("parent_id"),
+            "claimed_by": t.get("claimed_by"),
+        }
+        for t in tasks[:35]
+    ]
+    print("[\n  " + ",\n  ".join(json.dumps(row) for row in compact) + "\n]" if compact else "[]")
+    return 0
+
+
 def _run_task_create_or_read(args: argparse.Namespace, rig: Any) -> int:
     if args.subcommand == "create":
         task = rig.create_task(
@@ -397,32 +553,7 @@ def _run_task_create_or_read(args: argparse.Namespace, rig: Any) -> int:
         print(json.dumps(task, indent=2))
         return 0
     if args.subcommand == "list":
-        compact_json = bool(getattr(args, "compact", False))
-        as_json = bool(getattr(args, "json", False))
-        if compact_json and not as_json:
-            raise ValueError("--compact requires --json")
-        active_only = args.status is None and not getattr(args, "include_all", False)
-        tasks = rig.list_tasks(status=args.status, parent_id=args.parent, active_only=active_only)
-        if getattr(args, "card", False):
-            cards = [format_cli_review_card(build_cli_review_card(rig, str(t["id"]))) for t in tasks[:35]]
-            print("\n\n".join(cards) if cards else "No tasks found.")
-            return 0
-        if getattr(args, "raw", False) or as_json:
-            print(json.dumps(tasks, separators=(",", ":")) if compact_json else json.dumps(tasks, indent=2))
-            return 0
-        compact = [
-            {
-                "id": t["id"],
-                "status": t["status"],
-                "priority": t.get("priority"),
-                "title": str(t.get("title") or "")[:72],
-                "parent_id": t.get("parent_id"),
-                "claimed_by": t.get("claimed_by"),
-            }
-            for t in tasks[:35]
-        ]
-        print("[\n  " + ",\n  ".join(json.dumps(row) for row in compact) + "\n]" if compact else "[]")
-        return 0
+        return _run_task_list(args, rig)
     task = rig.get_task(args.id)
     if not task:
         print(f"[ERROR] Task {args.id} not found", file=sys.stderr)
@@ -589,7 +720,8 @@ def _run_task_claim_or_fail(args: argparse.Namespace, rig: Any) -> int:
             print(f"[ERROR] Failed to claim task {args.id}: {_claim_failure_reason(rig, args.id, args.agent)}", file=sys.stderr)
             return 1
         return _emit_claim_success(args, rig, args.id)
-    ok = rig.fail_task(task_id=args.id, agent=args.agent, reason=args.reason)
+    receipt = build_closure_receipt_from_args(args, rig.rig_dir)
+    ok = rig.fail_task(task_id=args.id, agent=args.agent, reason=args.reason, receipt=receipt)
     if not ok:
         print(f"[ERROR] Failed to mark task {args.id} blocked", file=sys.stderr)
         return 1
@@ -612,6 +744,7 @@ def _run_task_done(args: argparse.Namespace, rig: Any, helpers: Mapping[str, Any
         *(getattr(args, "touched_paths", None) or ()),
         *helpers["detect_touched_paths"](rig.rig_dir, args.id),
     ]))
+    receipt = build_closure_receipt_from_args(args, rig.rig_dir)
     ok, msg = rig.complete_task(
         task_id=args.id,
         agent=args.agent,
@@ -625,6 +758,7 @@ def _run_task_done(args: argparse.Namespace, rig: Any, helpers: Mapping[str, Any
         follow_up_ids_out=fu_ids,
         diff_metrics=done_metrics,
         check_code_health=bool(getattr(args, "check_code_health", False)),
+        receipt=receipt,
     )
     if not ok:
         print(f"[ERROR] Failed to complete task {args.id}: {msg}", file=sys.stderr)
@@ -686,6 +820,157 @@ def _run_audit_or_board(args: argparse.Namespace, rig: Any) -> int:
     return 0
 
 
+def _read_press_repo_id(rig_dir: Path) -> str:
+    """Resolve collision-safe repo_id from raw rig.json override or git origin URL."""
+    from stigmerig.rules import sanitize_repo_id
+
+    override: Optional[str] = None
+    cfg_path = rig_dir / "rig.json"
+    if cfg_path.is_file():
+        if cfg_path.is_symlink() or getattr(cfg_path, "is_junction", lambda: False)():
+            raise ValueError("rig.json must not be a symlink or junction")
+        raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(raw_cfg, dict):
+            raise ValueError("Invalid rig.json: expected object")
+        if raw_cfg.get("repo_id") is not None:
+            cand = raw_cfg["repo_id"]
+            if not isinstance(cand, str) or not cand.strip() or not cand.isprintable() or len(cand.strip()) > 128:
+                raise ValueError("rig.json repo_id must be a non-empty printable string <= 128 chars")
+            override = cand.strip()
+    ws_root = rig_dir.parent.resolve()
+    clean_env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
+    remote_lines = _git_output_lines(ws_root, clean_env, "config", "--get", "remote.origin.url") if (ws_root / ".git").exists() else None
+    return sanitize_repo_id(remote_lines[0].strip() if remote_lines else None, ws_root.name, override=override)
+
+
+def _load_press_inputs(rig: Any) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]], list[dict[str, Any]], dict[str, Any]]:
+    """Collect tasks, grouped events, friction entries, and audit status for press digests."""
+    tasks = rig.list_tasks(status=None, parent_id=None, active_only=False)
+    events_by_task: dict[str, list[dict[str, Any]]] = {}
+    with rig.get_queue_conn() as conn:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(task_events)").fetchall()}
+        id_col = "event_id" if "event_id" in cols else ("id" if "id" in cols else "rowid")
+        act_col = "actor" if "actor" in cols else ("agent" if "agent" in cols else "NULL")
+        msg_col = "payload" if "payload" in cols else ("message" if "message" in cols else "NULL")
+        ts_col = "created_at" if "created_at" in cols else ("timestamp" if "timestamp" in cols else "NULL")
+        for row in conn.execute(
+            f"SELECT task_id, event_type, {act_col} AS actor, {msg_col} AS payload, "
+            f"{ts_col} AS created_at FROM task_events ORDER BY {id_col} ASC"
+        ).fetchall():
+            d = dict(row)
+            events_by_task.setdefault(str(d.get("task_id") or ""), []).append(d)
+    friction: list[dict[str, Any]] = []
+    fpath = rig.rig_dir / "friction.jsonl"
+    if fpath.is_file():
+        for ln in fpath.read_text(encoding="utf-8", errors="replace").splitlines():
+            if ln.strip().startswith("{"):
+                try:
+                    friction.append(json.loads(ln))
+                except json.JSONDecodeError:
+                    continue
+    audit_ok, _ = rig.verify_audit_chain()
+    return tasks, events_by_task, friction, {"audit_chain_ok": audit_ok}
+
+
+def _latest_task_audit_hash(rig: Any, task_id: str) -> Optional[str]:
+    """Fetch latest WORM audit entry_hash for a single task when present."""
+    if not rig.audit_db_path.is_file():
+        return None
+    with rig.get_audit_conn() as conn:
+        row = conn.execute("SELECT entry_hash FROM audit_log WHERE task_id = ? ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
+    return str(row["entry_hash"]) if row else None
+
+
+def _run_pushback_command(args: argparse.Namespace, rig: Any) -> int:
+    from stigmerig.pushback import run_pushback_check
+
+    res = run_pushback_check(rig.rig_dir, args.paths, new_subsystem=bool(args.new_subsystem), task_id=args.task)
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    trips = ", ".join(res["tripwires"]) or "none"
+    print(f"PUSHBACK | triggered={res['triggered']} | tripwires={trips} | blast={res['blast_radius_count']} | next={res['recommended_action']}")
+    return 0
+
+
+def _run_press_command(args: argparse.Namespace, rig: Any) -> int:
+    from stigmerig.press import build_front_page_digest, build_journal_digest, build_post_digest
+
+    repo_id = _read_press_repo_id(rig.rig_dir)
+    tasks, events_by_task, friction, telem = _load_press_inputs(rig)
+    by_id = {str(t.get("id") or ""): t for t in tasks}
+    if args.scope == "front_page":
+        digest = build_front_page_digest(tasks, events_by_task, friction, telem, repo_id=repo_id)
+    elif args.scope == "journal":
+        if not args.id:
+            raise ValueError("--id is required for --scope journal")
+        if args.id not in by_id:
+            raise KeyError(f"Epic '{args.id}' not found")
+        children = [t for t in tasks if str(t.get("parent_id") or "") == args.id]
+        digest = build_journal_digest(by_id[args.id], children, events_by_task, friction, repo_id=repo_id)
+    else:
+        if not args.id:
+            raise ValueError("--id is required for --scope post")
+        if args.id not in by_id:
+            raise KeyError(f"Task '{args.id}' not found")
+        digest = build_post_digest(by_id[args.id], events_by_task.get(args.id, ()), _latest_task_audit_hash(rig, args.id), repo_id=repo_id)
+    print(digest["markdown"] if args.format == "markdown" else json.dumps(digest, indent=2))
+    return 0
+
+
+def _run_escalation_read(args: argparse.Namespace, rig: Any) -> int:
+    sub = args.subcommand
+    if sub == "list":
+        rows = rig.list_escalation_precedents(scope_glob=args.scope_glob, decision_class=args.decision_class, limit=args.limit)
+        print(json.dumps({"schema_version": 1, "precedents": rows}, indent=2) if args.json else f"Precedents: {len(rows)}")
+        return 0
+    if sub == "export":
+        out = rig.export_escalation_precedents(scope_glob=args.scope_glob, as_jsonl=bool(args.jsonl))
+        if args.jsonl:
+            if out:
+                print(out.rstrip("\n"))
+        else:
+            print(json.dumps({"schema_version": 1, "precedents": out}, indent=2))
+        return 0
+    tags = tuple(t.strip() for t in str(args.tags or "").split(",") if t.strip())
+    res = (
+        rig.simulate_escalation_policy(args.scope, decision_class=args.decision_class, task_tags=tags, current_fan_in=args.fan_in)
+        if sub == "simulate"
+        else rig.check_escalation_requirement(args.scope, task_tags=tags, decision_class=args.decision_class, current_fan_in=args.fan_in)
+    )
+    print(json.dumps(res, indent=2) if args.json else f"ESCALATION | band={res['band']} | fan_in={res['current_fan_in']}")
+    return 0
+
+
+def _run_escalation_command(args: argparse.Namespace, rig: Any) -> int:
+    if args.subcommand in ("list", "export", "check", "simulate"):
+        return _run_escalation_read(args, rig)
+    if args.subcommand == "resolve":
+        res = rig.record_escalation_resolution(
+            task_id=args.task,
+            scope_glob=args.scope_glob,
+            disposition=args.disposition,
+            principal=args.principal,
+            decision_class=args.decision_class,
+            rationale=args.rationale,
+            expires_days=args.expires_days,
+            proposed_action=args.proposed_action,
+        )
+        print(json.dumps(res, indent=2) if args.json else f"Recorded resolution {res['id']} ({res['disposition']})")
+        return 0
+    res = rig.promote_escalation_scope(
+        args.scope_glob,
+        args.decision_class,
+        args.principal,
+        min_approvals=args.min_approvals,
+        expires_days=args.expires_days,
+        task_id=args.task,
+        rationale=args.rationale,
+    )
+    print(json.dumps(res, indent=2) if args.json else f"Promoted={res.get('promoted')} | reason={res.get('reason', 'ok')}")
+    return 0 if res.get("promoted") else 1
+
+
 def dispatch_stateful_command(
     args: argparse.Namespace,
     rig: Any,
@@ -713,4 +998,10 @@ def dispatch_stateful_command(
         return helpers["run_telemetry"](args, rig)
     if args.command == "refocus":
         return helpers["run_refocus"](args, rig)
+    if args.command == "pushback":
+        return _run_pushback_command(args, rig)
+    if args.command == "press":
+        return _run_press_command(args, rig)
+    if args.command == "escalation":
+        return _run_escalation_command(args, rig)
     return 0

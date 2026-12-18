@@ -441,3 +441,18 @@ def test_v030_s3_02_no_ext_diff_and_git_env_strip_in_gate_and_db_helpers(
             assert "--no-ext-diff" in cmd
         if "status" in cmd:
             assert "--no-ext-diff" not in cmd
+
+
+def test_nested_sub_rig_gate_enumerates_scoped_changes(tmp_path: Path) -> None:
+    """Nested sub-rig inside a parent git repo scans only its own subtree changes."""
+    repo, _ = _make_git_rig(tmp_path)
+    sub = repo / "subproject"
+    sub_rig = sub / ".stigmerig"
+    sub_rig.mkdir(parents=True, exist_ok=True)
+    (sub_rig / "rig.json").write_text(json.dumps({"version": "0.3.2"}, indent=2), encoding="utf-8")
+    (repo / "outside.py").write_text("x = 1\n", encoding="utf-8")
+    (sub / "inside.py").write_text("def ok() -> int:\n    return 1\n", encoding="utf-8")
+
+    res = run_gate(sub_rig, mode="changed")
+    assert res["ok"] is True
+    assert res["scanned_files"] == 1

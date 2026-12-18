@@ -36,7 +36,7 @@ Declare: `[skill: stigmerig-plan-review | panel: core3+dynamic | mode: cooperati
 1. **Symmetric Burden of Proof:** Both `Pass` and `Blocker` findings require cited file paths, line numbers, or command outputs.
 2. **Independence Ladder:** Read `plan_review.independence_mode` from `stigmerig guide --json` (`zero_episode` default, `cross_model`, or `advisory`):
    - `zero_episode` (default): Require a fresh zero-history auditor subagent (`references/zero-episode-auditor-prompt.md`) or fresh session before issuing `APPROVED FOR SPRINT-BATCH`. If unavailable, cap at `PROVISIONAL PASS [SINGLE-SESSION]`.
-   - `cross_model`: Require an independent model family in `R-2` before `APPROVED FOR SPRINT-BATCH` (authoring round caps at `PROVISIONAL PASS - AWAITING CROSS-MODEL R-2`).
+   - `cross_model`: Require an independent model family in `R-2` before `APPROVED FOR SPRINT-BATCH` (authoring round caps at `PROVISIONAL PASS - AWAITING CROSS-MODEL R-2`). Evaluate full, untruncated `R-2` critique output; never clear cross-model `R-2` on truncated output or models below your configured gate floor.
    - `advisory`: Single-round review permitted.
 3. **Diff-Verified Mutations:** Every item under `Mutations:` in `## Revision Log` must match an actual edit applied in that turn.
 
@@ -58,7 +58,7 @@ Evaluate `INV` (machinery invariants, AST topology, wave limits) separately from
 1. **Systems Architect:** Verify blast radius (`health topology`), existing paths on disk (`[NEW]`/`[CREATE]`/`[DELETE]` tags), and a 1-line Pre-Mortem. Also verify rollback paths, completion claims against disk, and disjoint Class A files per wave.
 2. **Context Economics Strategist:** Enforce 3-to-5 task wave ceiling (`compute_wave_capacity`), `<= 30%` verify-only ratio (Anti-DMV), and Anti-Moonbase simplicity.
 3. **Governance Gatekeeper:** Pull active `high_friction_tags`, `enforce_test_lock`, and `max_diff_lines` from `stigmerig guide --json`. Verify `--evidence` criteria on high-friction tasks and clean task sub-bullets (`files:`, `context:`, `criteria:` without extra colons or leading backticks).
-4. **Dynamic Extensions:** Activate Security Sentinel, State/Concurrency Engineer, Domain Specialist, or TRIZ Contradiction Auditor ([references/triz-contradiction-catalog.md](references/triz-contradiction-catalog.md)) as needed.
+4. **Dynamic Extensions:** Activate Security Sentinel, State/Concurrency Engineer, Domain Specialist, Portability Sentinel (flag hardcoded loopback URLs, DOM/platform coupling inside domain cores, and relative path fragility across sub-rigs), or TRIZ Contradiction Auditor ([references/triz-contradiction-catalog.md](references/triz-contradiction-catalog.md)) as needed.
 
 ## 4. Revision Log, Triage, and R-3 Cap
 
@@ -72,7 +72,7 @@ Append under `## Revision Log`:
 - **Findings**: [Risks with file/line citations]
 - **Triage & Settled Findings**: [Counts and settled IDs]
 - **Mutations**: [Real edits applied in this turn]
-- **Epistemic Dissent**: [Dissent block or None]
+- **Epistemic Dissent**: [Dissent block with cited INVARIANTS/ADR section IDs or None]
 - **Handoff Note for Next Reviewer**: [Open questions]
 ```
 

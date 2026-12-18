@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import time
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
+
+from stigmerig.db_helpers import _GIT_ENV_STRIP
 
 
 KNOWN_GIT_LOCKS: tuple[str, ...] = ("index.lock", "HEAD.lock", "config.lock", "packed-refs.lock")
@@ -302,6 +306,51 @@ def restore_checkpoint(
     result["action"] = action
     result["new_head"] = new_head
     return result
+
+
+def _run_git_bytes(args: list[str], repo_root: Path) -> subprocess.CompletedProcess[bytes]:
+    """Execute git command with stripped git env vars and raw byte output."""
+    clean_env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
+    return subprocess.run(
+        ["git", "-C", str(repo_root), "-c", "core.fsmonitor=false", *args],
+        capture_output=True,
+        env=clean_env,
+        check=False,
+    )
+
+
+def compute_working_tree_digest(repo_root: str | Path) -> Tuple[str, str]:
+    """Compute deterministic (head_sha, working_tree_digest) over HEAD, diff, and untracked files."""
+    root = Path(repo_root).resolve()
+    head_proc = _run_git_bytes(["rev-parse", "--verify", "HEAD"], root)
+    head_sha = head_proc.stdout.decode("utf-8", errors="replace").strip() if head_proc.returncode == 0 else ""
+
+    diff_args = ["diff", "HEAD", "--binary"] if head_sha else ["diff", "--binary"]
+    diff_proc = _run_git_bytes(diff_args, root)
+    untracked_proc = _run_git_bytes(["ls-files", "--others", "--exclude-standard"], root)
+
+    hasher = hashlib.sha256()
+    hasher.update(head_sha.encode("utf-8"))
+    hasher.update(b"\x00")
+    hasher.update(diff_proc.stdout)
+    hasher.update(b"\x00")
+
+    untracked_lines = sorted(
+        ln.strip()
+        for ln in untracked_proc.stdout.decode("utf-8", errors="replace").splitlines()
+        if ln.strip()
+    )
+    for rel_path in untracked_lines:
+        if rel_path in (".stigmerig", ".worktrees") or rel_path.startswith((".stigmerig/", ".worktrees/")):
+            continue
+        target = root / rel_path
+        try:
+            st = target.lstat()
+            meta = f"{rel_path}:{st.st_size}:{st.st_mtime_ns}\n"
+        except OSError:
+            meta = f"{rel_path}:missing\n"
+        hasher.update(meta.encode("utf-8"))
+    return head_sha, hasher.hexdigest()
 
 
 def add_gitops_parsers(subparsers: Any, worktree_sub: Any) -> None:

@@ -183,10 +183,24 @@
     return box;
   }
 
-  function renderDecisionTab(body, task, card) {
+  function buildDecisionSummaryBox(card) {
     const summaryBox = el('div', 'chunk-box');
-    summaryBox.append(el('div', 'chunk-label', 'Summary'), el('p', 'md-body', (card && card.summary) || 'No review summary yet.'));
-    body.appendChild(summaryBox);
+    const summaryText = (card && card.summary) || 'No review summary yet.';
+    summaryBox.append(el('div', 'chunk-label', 'Summary'), el('p', 'md-body', summaryText));
+    const tradeoffs = (card && Array.isArray(card.tradeoffs)) ? card.tradeoffs.slice(0, 3) : [];
+    if (tradeoffs.length) {
+      const ul = el('ul', 'tradeoff-list');
+      tradeoffs.forEach(t => ul.appendChild(el('li', '', t)));
+      summaryBox.appendChild(ul);
+    }
+    if (card && card.closure_reason) {
+      summaryBox.appendChild(el('div', 'mono', `Closure reason: ${card.closure_reason}`));
+    }
+    return summaryBox;
+  }
+
+  function renderDecisionTab(body, task, card) {
+    body.appendChild(buildDecisionSummaryBox(card));
 
     const gatesBox = el('div', 'chunk-box');
     gatesBox.appendChild(el('div', 'chunk-label', 'Gate Matrix'));
@@ -214,7 +228,29 @@
       diffBox.appendChild(ul);
     }
     body.appendChild(diffBox);
+    body.appendChild(buildDecisionResolveBox(task, card));
     body.appendChild(buildCodeChunk('Approval CLI', buildApproveCommand(task, card)));
+  }
+
+  function buildDecisionResolveBox(task, card) {
+    const box = el('div', 'chunk-box');
+    box.appendChild(el('div', 'chunk-label', 'Needs You Resolution'));
+    const errEl = el('div', 'resolve-error hidden', '');
+    const row = document.createElement('div');
+    row.className = 'triage-actions';
+    const files = (card && card.diff && card.diff.touched_files) || [];
+    const scopeGlob = files[0] || `task:${task.id}`;
+    const btnApprove = el('button', 'btn-primary', 'Approve Once');
+    btnApprove.type = 'button';
+    btnApprove.dataset.action = 'approve-once';
+    btnApprove.addEventListener('click', () => ui().resolveNeedsYou?.(task.id, scopeGlob, 'approve_once', errEl));
+    const btnReject = el('button', 'btn-ghost', 'Reject');
+    btnReject.type = 'button';
+    btnReject.dataset.action = 'reject-always-ask';
+    btnReject.addEventListener('click', () => ui().resolveNeedsYou?.(task.id, scopeGlob, 'reject_always_ask', errEl));
+    row.append(btnApprove, btnReject);
+    box.append(row, errEl);
+    return box;
   }
 
   function renderContextEditor(body, task, data) {

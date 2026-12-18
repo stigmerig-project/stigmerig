@@ -78,8 +78,8 @@ def _validate_health_waiver_cli_args(args: argparse.Namespace) -> None:
 def _validate_task_done_and_list_cli_args(args: argparse.Namespace) -> None:
     """Validate task list status and task done anti-self-approval / waiver rules."""
     cmd, sub = getattr(args, "command", None), getattr(args, "subcommand", None)
-    if cmd == "task" and sub == "list" and getattr(args, "status", None) is not None and args.status not in VALID_TASK_STATUSES:
-        raise ValueError(f"Invalid --status '{args.status}'; must be one of {sorted(VALID_TASK_STATUSES)}")
+    if cmd == "task" and sub == "list" and getattr(args, "status", None) is not None and args.status not in VALID_TASK_STATUSES and args.status != "waiting_human":
+        raise ValueError(f"Invalid --status '{args.status}'; must be one of {sorted(VALID_TASK_STATUSES | {'waiting_human'})}")
     if cmd == "task" and sub == "done" and not getattr(args, "allow_self_approval", False):
         if getattr(args, "verifier", None) is None:
             raise ValueError("Independent --verifier is required unless --allow-self-approval is set")
@@ -93,11 +93,13 @@ def _validate_task_done_and_list_cli_args(args: argparse.Namespace) -> None:
 _SCALAR_CLI_FIELDS: Tuple[str, ...] = (
     "title", "agent", "reason", "action", "status", "parent", "author", "archetype",
     "verifier", "session_id", "model", "output", "summary", "verification_cmd",
-    "diffstat", "skills_dir",
+    "diffstat", "skills_dir", "closure_reason", "gate_receipt",
+    "scope_glob", "decision_class", "disposition", "rationale", "principal",
+    "proposed_action", "scope",
 )
 _CTRL_WS_FIELDS: frozenset[str] = frozenset({
     "title", "reason", "payload", "positive_fixture", "negative_fixture",
-    "remediation", "forbidden", "summary", "verification_cmd", "diffstat",
+    "remediation", "forbidden", "summary", "verification_cmd", "diffstat", "rationale",
 })
 
 
@@ -134,6 +136,23 @@ def _validate_cli_numeric_and_scalar_fields(args: argparse.Namespace) -> None:
             raise ValueError(f"--{field.replace('_', '-')} must not be empty or whitespace")
 
 
+def _validate_tags_and_escalation_args(args: argparse.Namespace) -> None:
+    """Validate comma-separated --tags and numeric escalation policy bounds."""
+    tags = getattr(args, "tags", None)
+    if tags is not None and not (getattr(args, "command", None) == "escalation" and tags == ""):
+        if any(not part.strip() for part in tags.split(",")):
+            raise ValueError("--tags must not be empty or contain whitespace-only entries")
+    bounds = (
+        ("expires_days", 1, "positive integer (> 0)"),
+        ("min_approvals", 1, "positive integer (> 0)"),
+        ("fan_in", 0, "non-negative integer (>= 0)"),
+    )
+    for name, min_val, label in bounds:
+        val = getattr(args, name, None)
+        if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val < min_val):
+            raise ValueError(f"--{name.replace('_', '-')} must be a {label}")
+
+
 def _validate_cli_limits_and_tags(args: argparse.Namespace) -> None:
     """Validate limit, max_skill_bytes, done diffstat, and comma-separated tags."""
     limit_val = getattr(args, "limit", None)
@@ -150,9 +169,7 @@ def _validate_cli_limits_and_tags(args: argparse.Namespace) -> None:
             from stigmerig.db import parse_diffstat_metrics
 
             parse_diffstat_metrics(args.diffstat)
-    tags = getattr(args, "tags", None)
-    if tags is not None and any(not part.strip() for part in tags.split(",")):
-        raise ValueError("--tags must not be empty or contain whitespace-only entries")
+    _validate_tags_and_escalation_args(args)
 
 
 def _validate_note_string_list(notes: Any, flag: str, item_noun: str, max_len: int) -> None:
@@ -169,11 +186,15 @@ def _validate_note_string_list(notes: Any, flag: str, item_noun: str, max_len: i
 
 
 def _validate_cli_note_lists(args: argparse.Namespace) -> None:
-    """Validate --friction and --follow-up note lists."""
+    """Validate --friction, --follow-up, and --tradeoff note lists."""
     if (friction_notes := getattr(args, "friction_notes", None)) is not None:
         _validate_note_string_list(friction_notes, "friction", "note", 500)
     if (follow_ups := getattr(args, "follow_ups", None)) is not None:
         _validate_note_string_list(follow_ups, "follow-up", "title", 240)
+    if (tradeoffs := getattr(args, "tradeoffs", None)) is not None:
+        _validate_note_string_list(tradeoffs, "tradeoff", "bullet", 240)
+        if len(tradeoffs) > 3:
+            raise ValueError("--tradeoff supports at most 3 items per invocation")
 
 
 def _validate_cli_path_lists(args: argparse.Namespace) -> list[str]:
@@ -334,6 +355,14 @@ def _validate_cli_args(args: argparse.Namespace) -> None:
     _validate_task_done_and_list_cli_args(args)
     res_dir = _resolve_and_check_cli_dirs(args)
     _validate_cli_evidence_paths(ev_strs, res_dir)
+    if (raw_gr := getattr(args, "gate_receipt", None)) is not None and raw_gr != "auto":
+        from stigmerig.cli_dispatch import validate_gate_receipt_path
+
+        validate_gate_receipt_path(raw_gr, res_dir)
+    if getattr(args, "command", None) == "pushback" and getattr(args, "paths", None) is not None:
+        for item in args.paths:
+            if not str(item).strip() or any(_bad_part(part, out=True) for part in Path(str(item)).parts):
+                raise ValueError(f"--paths '{item}' must not be blank or target protected directories")
     if getattr(args, "output", None) is not None:
         _write_output(args.output, None, res_dir)
     if getattr(args, "command", None) == "traps":
@@ -614,6 +643,17 @@ def _add_extension_parsers(subparsers: Any) -> None:
     register_extra_subcommands(subparsers)
 
 
+def _add_task_receipt_flags(parser: Any, *, include_summary: bool = True) -> None:
+    """Attach optional ClosureReceipt flags (--summary, --tradeoff, --closure-reason, --gate-receipt)."""
+    from stigmerig.rules import CLOSURE_REASONS
+
+    if include_summary:
+        parser.add_argument("--summary", default=None, help="Summary of changes and rationale")
+    parser.add_argument("--tradeoff", action="append", default=None, dest="tradeoffs", help="Repeatable tradeoff bullet (max 3)")
+    parser.add_argument("--closure-reason", default=None, choices=CLOSURE_REASONS, help="Explicit closure rationale")
+    parser.add_argument("--gate-receipt", default=None, help="Gate receipt mode ('auto') or repo-contained JSON path")
+
+
 def _add_task_review_and_approve_parsers(task_sub: Any) -> None:
     """Register `task review` and `task approve` subparsers including transitional health waivers."""
     p_trev = task_sub.add_parser("review", help="Submit a working task for review")
@@ -630,6 +670,7 @@ def _add_task_review_and_approve_parsers(task_sub: Any) -> None:
     p_trev.add_argument("--waiver-reason", default=None, help="Justification for transitional code-health waiver (>=20 chars)")
     p_trev.add_argument("--waiver-payback", default=None, help="Follow-up payback title with <=90d \x40remove-when tag")
     p_trev.add_argument("--friction", action="append", default=None, dest="friction_notes", help="Repeatable post-ship tooling or workflow friction note")
+    _add_task_receipt_flags(p_trev, include_summary=False)
 
     p_tapp = task_sub.add_parser("approve", help="Approve a task in review")
     p_tapp.add_argument("--id", required=True, help="Task ID to approve")
@@ -641,6 +682,7 @@ def _add_task_review_and_approve_parsers(task_sub: Any) -> None:
     p_tapp.add_argument("--follow-up", action="append", default=None, dest="follow_ups", help="Repeatable follow-up task title to spawn on approval")
     p_tapp.add_argument("--check-code-health", action="store_true", default=False, help="Enforce monotonic code-health diff ratchet")
     p_tapp.add_argument("--approve-health-waiver", action="store_true", default=False, help="Approve pending transitional code-health waiver and spawn payback follow-up")
+    _add_task_receipt_flags(p_tapp, include_summary=True)
 
 
 def _add_audit_and_board_parsers(subparsers: Any) -> None:
@@ -744,6 +786,7 @@ def _add_task_done_parser(task_sub: Any) -> None:
     p_tdone.add_argument("--health-waiver", default=None, help=argparse.SUPPRESS)
     p_tdone.add_argument("--waiver-reason", default=None, help=argparse.SUPPRESS)
     p_tdone.add_argument("--waiver-payback", default=None, help=argparse.SUPPRESS)
+    _add_task_receipt_flags(p_tdone, include_summary=True)
 
 
 def build_parser() -> Any:
@@ -796,6 +839,7 @@ def build_parser() -> Any:
         dest="friction_notes",
         help="Repeatable post-ship tooling or workflow friction note",
     )
+    _add_task_receipt_flags(p_tfail, include_summary=True)
 
     _add_audit_and_board_parsers(subparsers)
     _add_extension_parsers(subparsers)
@@ -967,6 +1011,8 @@ def _run_init_cli(args: argparse.Namespace, rig: Any) -> int:
     print(f"Initialized StigmeRig in {rig.rig_dir}")
     if hint:
         print(hint)
+    if not (rig.rig_dir / "traps.json").exists():
+        print("Tip: seed polyglot starter traps with 'stigmerig traps seed --pack <go|rust|python|typescript|appsec|all>'")
     return 0
 
 
@@ -1178,7 +1224,10 @@ def _build_review_success_payload(
 
 def _handle_task_review_and_approve(args: Any, rig: Any) -> int:
     """Execute `stigmerig task review` and `stigmerig task approve` commands."""
+    from stigmerig.cli_dispatch import build_closure_receipt_from_args
+
     merged_touched = list(dict.fromkeys([*(getattr(args, "touched_paths", None) or ()), *_detect_git_touched_paths(rig.rig_dir, args.id)]))
+    receipt = build_closure_receipt_from_args(args, rig.rig_dir)
     if args.subcommand == "review":
         review_diff_metrics = _resolve_review_diff_metrics(args, rig.rig_dir)
         waiver_arg = (
@@ -1191,6 +1240,7 @@ def _handle_task_review_and_approve(args: Any, rig: Any) -> int:
             diffstat=args.diffstat, evidence_paths=args.evidence, model_id=args.model,
             diff_metrics=review_diff_metrics, touched_paths=merged_touched or None,
             check_code_health=bool(getattr(args, "check_code_health", False)), health_waiver=waiver_arg,
+            receipt=receipt,
         )
         if not ok:
             print(f"[ERROR] Failed to submit task {args.id} for review: {msg}", file=sys.stderr)
@@ -1204,6 +1254,7 @@ def _handle_task_review_and_approve(args: Any, rig: Any) -> int:
         touched_paths=merged_touched or None, model_id=args.model, follow_ups=getattr(args, "follow_ups", None),
         follow_up_ids_out=fu_ids, check_code_health=bool(getattr(args, "check_code_health", False)),
         approve_health_waiver=bool(getattr(args, "approve_health_waiver", False)),
+        receipt=receipt,
     )
     if not ok:
         print(f"[ERROR] Failed to approve task {args.id}: {msg}", file=sys.stderr)

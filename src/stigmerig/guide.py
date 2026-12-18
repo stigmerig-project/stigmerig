@@ -32,7 +32,7 @@ GUIDE_TOPICS: Dict[str, Dict[str, Any]] = {
     "task": {
         "summary": "Create, list, claim, review, approve, or close tasks.",
         "commands": ["stigmerig task create", "stigmerig task list", "stigmerig task claim", "stigmerig task review", "stigmerig task approve", "stigmerig task done", "stigmerig task fail"],
-        "flags": ["--id", "--title", "--archetype", "--agent", "--verifier", "--ttl", "--evidence", "--follow-up", "--friction", "--reason", "--json"],
+        "flags": ["--id", "--title", "--archetype", "--agent", "--verifier", "--ttl", "--summary", "--tradeoff", "--closure-reason", "--gate-receipt", "--evidence", "--follow-up", "--friction", "--reason", "--json"],
         "exit_codes": {"0": "Transition committed", "1": "Lease, backpressure, self-approval, or friction error"},
         "json_keys": ["id", "status", "version", "next_workflow_step"],
     },
@@ -123,6 +123,27 @@ GUIDE_TOPICS: Dict[str, Dict[str, Any]] = {
         "flags": ["--ensure", "--port", "--auto-port", "--open", "--app-window", "--hook", "--quiet", "--allow-sentinel", "--json"],
         "exit_codes": {"0": "UI running, already healthy, or hook succeeded", "1": "Sentinel refusal, port conflict, or shutdown failure"},
         "json_keys": ["ok", "running", "already_running", "url", "port", "pid", "rig_dir"],
+    },
+    "pushback": {
+        "summary": "Run deterministic preflight tripwires before large or risky changes.",
+        "commands": ["stigmerig pushback check --paths <paths> --json"],
+        "flags": ["--paths", "--task", "--new-subsystem", "--json"],
+        "exit_codes": {"0": "Pushback check completed", "1": "Invalid paths or repository error"},
+        "json_keys": ["schema_version", "triggered", "tripwires", "recommended_action"],
+    },
+    "press": {
+        "summary": "Render three-tier Post, Journal, and Front Page progress digests.",
+        "commands": ["stigmerig press --scope front_page --format json", "stigmerig press --scope journal --id <EPIC-ID>"],
+        "flags": ["--scope", "--id", "--format"],
+        "exit_codes": {"0": "Digest rendered", "1": "Target not found or invalid arguments"},
+        "json_keys": ["schema_version", "tier", "repo_id", "headline_counts", "journals"],
+    },
+    "escalation": {
+        "summary": "Inspect, resolve, promote, simulate, and export escalation precedents.",
+        "commands": ["stigmerig escalation list --json", "stigmerig escalation resolve", "stigmerig escalation promote", "stigmerig escalation check --json", "stigmerig escalation simulate --scope <glob> --json", "stigmerig escalation export --jsonl"],
+        "flags": ["--task", "--scope-glob", "--decision-class", "--disposition", "--rationale", "--principal", "--expires-days", "--scope", "--jsonl", "--json"],
+        "exit_codes": {"0": "Escalation command succeeded", "1": "Policy violation, unverified principal, or invalid disposition"},
+        "json_keys": ["schema_version", "band", "precedents", "promoted"],
     },
 }
 

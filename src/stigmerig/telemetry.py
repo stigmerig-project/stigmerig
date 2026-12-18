@@ -7,11 +7,13 @@ import inspect
 import json
 import math
 import re
+import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from stigmerig.db import BAND_METRICS, DEFAULT_FRONTIER_MODEL_TOKENS, StigmeRigDB, _escape_md_cell, _is_self_approval, _validate_diff_metrics
 from stigmerig.plan import is_doc_lock_task
+from stigmerig.rules import classify_wait_state
 
 
 VERIFY_ONLY_ARCHETYPES: frozenset[str] = frozenset({
@@ -30,6 +32,69 @@ BAND_ACTION_MAP: Dict[str, str] = {
 }
 
 _BAND_TIER_NAMES: Tuple[str, ...] = ("normal", "1sigma", "2sigma", "3sigma")
+
+
+def _is_system_bookkeeping_event(ev: Mapping[str, Any]) -> bool:
+    """Return True for daemon/system actors or unchanged wake-noop events."""
+    actor = str(ev.get("agent") or "").strip().lower()
+    if actor in ("system", "daemon") or actor.endswith("@system"):
+        return True
+    payload = _parse_payload_dict(ev.get("payload") or ev.get("message"))
+    return bool(payload.get("wake_noop") or payload.get("wake_ack"))
+
+
+def _count_waiting_human_tasks(leaf_tasks: Sequence[Mapping[str, Any]]) -> int:
+    count = 0
+    for task in leaf_tasks:
+        tags = [x.strip() for x in str(task.get("tags") or "").split(",") if x.strip()]
+        if classify_wait_state(str(task.get("status") or ""), tags) == "waiting_human":
+            count += 1
+    return count
+
+
+def _extract_blocked_reason(ev: Mapping[str, Any]) -> str:
+    """Extract normalized reason string from one blocked task_event."""
+    p_raw = ev.get("payload")
+    empty_payload = p_raw is None or p_raw == {} or (isinstance(p_raw, str) and "".join(p_raw.split()) in ("", "{}"))
+    payload_raw = (ev.get("message") if empty_payload else p_raw) or ""
+    if not payload_raw:
+        return "unspecified"
+    try:
+        parsed = payload_raw if isinstance(payload_raw, dict) else json.loads(payload_raw)
+        raw_r = parsed.get("reason") if isinstance(parsed, dict) else parsed
+        return raw_r.strip() if isinstance(raw_r, str) and raw_r.strip() else "unspecified"
+    except (json.JSONDecodeError, TypeError):
+        return payload_raw.strip() if isinstance(payload_raw, str) and payload_raw.strip() else "unspecified"
+
+
+def _collect_blocked_reasons(events: Sequence[Mapping[str, Any]]) -> Dict[str, int]:
+    """Count non-bookkeeping blocked reasons across task events."""
+    reason_counts: Dict[str, int] = {}
+    for ev in events:
+        if ev.get("event_type") != "blocked" or _is_system_bookkeeping_event(ev):
+            continue
+        reason = _extract_blocked_reason(ev)
+        reason_counts[reason] = reason_counts.get(reason, 0) + 1
+    return reason_counts
+
+
+def _query_pushback_override_rate(db: StigmeRigDB) -> float:
+    if not db.audit_db_path.is_file():
+        return 0.0
+    try:
+        with db.get_audit_conn() as conn:
+            rows = conn.execute(
+                "SELECT action, COUNT(*) FROM audit_log "
+                "WHERE action IN ('pushback_triggered', 'pushback_override') GROUP BY action"
+            ).fetchall()
+    except (sqlite3.Error, OSError):
+        return 0.0
+    counts = {str(r[0]): int(r[1]) for r in rows}
+    triggered = counts.get("pushback_triggered", 0)
+    overrides = counts.get("pushback_override", 0)
+    if triggered <= 0:
+        return 0.0
+    return round(min(1.0, overrides / triggered), 4)
 
 
 def evaluate_western_electric_bands(
@@ -619,13 +684,16 @@ class TelemetryExporter:
                     if eff_arch in verify_only_arch and any(str(tok).lower() in str(raw_m).lower() for tok in frontier_tokens):
                         over_ids.add(tid)
             if ev_type == "claimed":
+                if _is_system_bookkeeping_event(ev):
+                    continue
                 actor = str(ev.get("agent") or "").strip().lower()
                 if actor:
                     claimants_by_task.setdefault(tid, set()).add(actor)
                 if _has_force_claimed_marker(ev.get("payload")) or _has_force_claimed_marker(ev.get("message")):
                     force_claimed_leaf_ids.add(tid)
             elif ev_type == "blocked":
-                blocked_leaf_ids.add(tid)
+                if not _is_system_bookkeeping_event(ev):
+                    blocked_leaf_ids.add(tid)
             elif ev_type == "completed" and self._is_verified_completion(ev):
                 verified_completed_ids.add(tid)
         diff_metrics_by_task = self._collect_diff_metrics_by_task(events, leaf_ids=leaf_ids)
@@ -721,21 +789,7 @@ class TelemetryExporter:
                 "topology_class": topology_class,
             }
 
-        reason_counts: Dict[str, int] = {}
-        for ev in events:
-            if ev.get("event_type") != "blocked":
-                continue
-            p_raw = ev.get("payload")
-            payload_raw = (ev.get("message") if p_raw is None or p_raw == {} or (isinstance(p_raw, str) and "".join(p_raw.split()) in ("", "{}")) else p_raw) or ""
-            reason = "unspecified"
-            if payload_raw:
-                try:
-                    parsed = payload_raw if isinstance(payload_raw, dict) else json.loads(payload_raw)
-                    raw_r = parsed.get("reason") if isinstance(parsed, dict) else parsed
-                    reason = raw_r.strip() if isinstance(raw_r, str) and raw_r.strip() else "unspecified"
-                except (json.JSONDecodeError, TypeError):
-                    reason = payload_raw.strip() if isinstance(payload_raw, str) and payload_raw.strip() else "unspecified"
-            reason_counts[reason] = reason_counts.get(reason, 0) + 1
+        reason_counts = _collect_blocked_reasons(events)
 
         traps_list, recurring_candidates = self._load_traps_summary()
         health_waiver_count = self._count_health_waivers(events)
@@ -764,6 +818,8 @@ class TelemetryExporter:
             **ratios,
             "rework_tasks": rework_tasks,
             "rework_rate": rework_rate,
+            "waiting_human_tasks": _count_waiting_human_tasks(leaf_tasks),
+            "pushback_override_rate": _query_pushback_override_rate(self.db),
             "pending_review_tasks": pending_review_tasks,
             "review_wait_ratio": review_wait_ratio,
             "review_bottleneck_alert": review_bottleneck_alert,

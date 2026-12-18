@@ -737,13 +737,28 @@ def _single_file_blocked(file_path: Path, base_root: Path, opts: dict[str, Any])
     )
 
 
+def _resolve_health_root(args: argparse.Namespace) -> Path:
+    """Resolve health target root, falling back to sub-rig workspace when CWD misses."""
+    raw = Path(args.root)
+    if not raw.is_absolute() and not raw.exists():
+        explicit = getattr(args, "rig_dir", None) or os.environ.get("STIGMERIG_ROOT")
+        if explicit:
+            from stigmerig.traps import resolve_rig_dir
+
+            cand = resolve_rig_dir(explicit).parent / raw
+            if cand.exists():
+                return cand.resolve()
+    return raw.resolve()
+
+
 def run_health_command(args: argparse.Namespace) -> int:
     """Execute `stigmerig health` subcommand and return CLI exit code."""
     cmd = getattr(args, "health_command", "")
     if cmd == "diff":
-        defaults, _ = _load_health_rig_defaults(args, Path(args.root).resolve())
+        root = _resolve_health_root(args)
+        defaults, _ = _load_health_rig_defaults(args, root)
         res = audit_git_diff(
-            args.root,
+            str(root),
             base_ref=args.base,
             target_ref=args.target,
             max_loc=args.max_loc,
@@ -762,7 +777,7 @@ def run_health_command(args: argparse.Namespace) -> int:
 
 def _run_scan(args: argparse.Namespace) -> int:
     """Scan all source files under args.root against ceilings and cross-module clones."""
-    root = Path(args.root).resolve()
+    root = _resolve_health_root(args)
     defaults, base_root = _load_health_rig_defaults(args, root)
     files = (
         ([] if _single_file_blocked(root, base_root, defaults) else [root])
@@ -796,14 +811,14 @@ def _collect_scan_files(root: Path, opts: dict[str, Any] | None = None) -> list[
     return [p for p, _ in _iter_unpruned_source_files(root, root, opts or {})]
 
 
-def _evaluate_orphans_gate(args: argparse.Namespace, graph: Any) -> tuple[list[dict[str, Any]] | None, bool]:
+def _evaluate_orphans_gate(args: argparse.Namespace, graph: Any, root: Path) -> tuple[list[dict[str, Any]] | None, bool]:
     """Compute optional orphan report and failure boolean for aged orphans."""
     want_orphans = bool(getattr(args, "orphans", False) or getattr(args, "fail_on_orphans", False))
     if not want_orphans:
         return None, False
     from stigmerig.topology import find_orphan_modules
 
-    orphans = find_orphan_modules(args.root, graph)
+    orphans = find_orphan_modules(str(root), graph)
     min_age = int(getattr(args, "min_age_days", 90))
     aged = [o for o in orphans if o.get("age_days") is not None and o["age_days"] >= min_age]
     return orphans, bool(getattr(args, "fail_on_orphans", False) and aged)
@@ -811,9 +826,10 @@ def _evaluate_orphans_gate(args: argparse.Namespace, graph: Any) -> tuple[list[d
 
 def _run_topology(args: argparse.Namespace) -> int:
     """Run polyglot topology analysis and enforce optional cycle/fan-in/orphan gates."""
-    defaults, _ = _load_health_rig_defaults(args, Path(args.root).resolve())
+    root = _resolve_health_root(args)
+    defaults, _ = _load_health_rig_defaults(args, root)
     graph, _ = build_polyglot_topology(
-        args.root,
+        str(root),
         include_lazy_imports=bool(args.include_lazy_imports),
         extra_pruned_dirs=defaults["extra_pruned_dirs"],
         sentinel_files=defaults["sentinel_files"],
@@ -822,7 +838,7 @@ def _run_topology(args: argparse.Namespace) -> int:
     max_fan = max(metrics["in_degree"].values(), default=0)
     cycle_fail = bool(args.fail_on_cycles) and len(metrics["cycles"]) > 0
     fan_fail = args.max_fan_in is not None and max_fan > int(args.max_fan_in)
-    orphans, orphan_fail = _evaluate_orphans_gate(args, graph)
+    orphans, orphan_fail = _evaluate_orphans_gate(args, graph, root)
     payload: dict[str, Any] = {
         "ok": not (cycle_fail or fan_fail or orphan_fail),
         "total_nodes": metrics["total_nodes"],

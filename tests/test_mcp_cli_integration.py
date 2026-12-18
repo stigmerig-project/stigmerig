@@ -152,7 +152,7 @@ def _verify_handshake_and_tools(proc: subprocess.Popen[str], reader: _LineReader
     list_resp = _rpc_call(proc, reader, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
     assert "error" not in list_resp
     tools = list_resp["result"]["tools"]
-    assert len(tools) == 17
+    assert len(tools) == 21
     assert EXPECTED_TOOLS.issubset({tool["name"] for tool in tools})
 
 

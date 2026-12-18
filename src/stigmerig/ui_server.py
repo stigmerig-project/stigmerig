@@ -25,8 +25,11 @@ from stigmerig import __version__
 from stigmerig.db import StigmeRigDB, _is_link_or_junction
 from stigmerig.db_helpers import load_rig_config, resolve_rig_dir
 from stigmerig.ui_actions import (
+    apply_ui_needs_you_resolve,
     apply_ui_status_transition,
     apply_ui_task_edit,
+    build_needs_you_queue,
+    build_press_payload,
     build_review_card,
     build_telemetry_summary,
     query_public_tasks,
@@ -119,6 +122,31 @@ def _load_cached_rig_policy(rig_dir: Path, cache: dict[str, Any]) -> dict[str, A
     return policy
 
 
+def compute_oversight_etag(
+    conn: sqlite3.Connection,
+    rig_dir: Path,
+    hooks: Optional[ServerHooks],
+    query_key: str = "",
+) -> str:
+    """Compute weak ETag over queue, events, escalation_precedents, rig.json mtime, and task_filter."""
+    cur = conn.cursor()
+    cols = resolve_event_cols(cur)
+    ev_max = cur.execute(f"SELECT COALESCE(MAX({cols['id_col']}), 0) FROM task_events").fetchone()[0]
+    upd_max = cur.execute("SELECT COALESCE(MAX(updated_at), '') FROM tasks").fetchone()[0]
+    esc_max = 0
+    if cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='escalation_precedents'").fetchone():
+        esc_max = cur.execute("SELECT COALESCE(MAX(rowid), 0) FROM escalation_precedents").fetchone()[0]
+    cfg_path = rig_dir / "rig.json"
+    try:
+        rig_mtime = cfg_path.stat().st_mtime_ns if cfg_path.is_file() else -1
+    except OSError:
+        rig_mtime = -1
+    tf = getattr(hooks, "task_filter", None)
+    filter_id = f"{getattr(tf, '__module__', '')}.{getattr(tf, '__qualname__', '')}" if tf is not None else "none"
+    raw = f"{ev_max}|{upd_max}|{esc_max}|{rig_mtime}|{filter_id}|{query_key}"
+    return f'W/"{hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]}"'
+
+
 def compute_board_snapshot(
     conn: sqlite3.Connection,
     rig_dir: Path,
@@ -128,21 +156,28 @@ def compute_board_snapshot(
     cur = conn.cursor()
     row = cur.execute(
         "SELECT COUNT(*), COALESCE(SUM(CASE WHEN LOWER(TRIM(status)) = 'review' THEN 1 ELSE 0 END), 0), "
+        "COALESCE(SUM(CASE WHEN LOWER(TRIM(status)) = 'blocked' AND LOWER(COALESCE(tags, '')) LIKE '%human-hold%' THEN 1 ELSE 0 END), 0), "
         "COALESCE(MAX(updated_at), ''), COALESCE(SUM(version), 0) FROM tasks"
     ).fetchone()
-    total, pending_rev, max_upd, sum_ver = int(row[0] or 0), int(row[1] or 0), str(row[2] or ""), int(row[3] or 0)
+    total, pending_rev, wh_cnt, max_upd, sum_ver = (
+        int(row[0] or 0), int(row[1] or 0), int(row[2] or 0), str(row[3] or ""), int(row[4] or 0)
+    )
     cols = resolve_event_cols(cur)
     ev_max = cur.execute(f"SELECT COALESCE(MAX({cols['id_col']}), 0) FROM task_events").fetchone()[0]
+    esc_max = 0
+    if cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='escalation_precedents'").fetchone():
+        esc_max = cur.execute("SELECT COALESCE(MAX(rowid), 0) FROM escalation_precedents").fetchone()[0]
     ae_cnt, ae_max = 0, 0
     if cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_events'").fetchone():
         ae_row = cur.execute("SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM agent_events").fetchone()
         ae_cnt, ae_max = int(ae_row[0] or 0), int(ae_row[1] or 0)
     policy = _load_cached_rig_policy(rig_dir, policy_cache)
-    digest = hashlib.sha256(f"{total}|{pending_rev}|{max_upd}|{sum_ver}|{ev_max}|{ae_cnt}|{ae_max}".encode("utf-8")).hexdigest()[:16]
+    digest = hashlib.sha256(f"{total}|{pending_rev}|{wh_cnt}|{max_upd}|{sum_ver}|{ev_max}|{esc_max}|{ae_cnt}|{ae_max}".encode("utf-8")).hexdigest()[:16]
     return {
         "version": digest,
         "total_tasks": total,
         "pending_review": pending_rev,
+        "waiting_human_count": wh_cnt,
         "max_pending_review": policy["max_pending_review"],
         "agent_events_seq": ae_max,
     }
@@ -240,11 +275,34 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
         provided = self.headers.get("X-CSRF-Token") or ""
         return bool(provided) and hmac.compare_digest(str(provided), str(expected))
 
-    def _send_json(self, status_code: int, payload: Any) -> None:
+    def _send_json(self, status_code: int, payload: Any, *, etag: Optional[str] = None) -> None:
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if etag is not None:
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache")
         self.end_headers()
         self.wfile.write(json.dumps(payload).encode("utf-8"))
+
+    def _etag_matches(self, etag: str) -> bool:
+        hdr = (self.headers.get("If-None-Match") or "").strip()
+        if not hdr:
+            return False
+        if hdr == "*":
+            return True
+        norm = etag[2:] if etag.startswith("W/") else etag
+        for part in hdr.split(","):
+            tok = part.strip()
+            tok_norm = tok[2:] if tok.startswith("W/") else tok
+            if tok == etag or tok_norm == norm:
+                return True
+        return False
+
+    def _send_304(self, etag: str) -> None:
+        self.send_response(304)
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
 
     def _read_bounded_json(self) -> Optional[dict[str, Any]]:
         try:
@@ -426,6 +484,37 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
                 last_ping = time.monotonic()
             time.sleep(0.5)
 
+    def _handle_get_needs_you(self) -> None:
+        rig_dir, hooks = self._rig_dir(), self._hooks()
+        with contextlib.closing(_open_readonly_or_rw_conn(rig_dir, hooks)) as conn:
+            etag = compute_oversight_etag(conn, rig_dir, hooks, "needs-you")
+            if self._etag_matches(etag):
+                self._send_304(etag)
+                return
+            payload = build_needs_you_queue(conn, rig_dir, hooks.task_filter)
+        self._send_json(200, payload, etag=etag)
+
+    def _handle_get_press(self, parsed: urllib.parse.ParseResult) -> None:
+        qs = urllib.parse.parse_qs(parsed.query)
+        scope = (qs.get("scope") or ["front_page"])[0].strip().lower()
+        target_id = (qs.get("id") or [None])[0]
+        if scope not in ("front_page", "journal", "post"):
+            self._send_json(400, {"error": f"Invalid press scope: {scope}"})
+            return
+        rig_dir, hooks = self._rig_dir(), self._hooks()
+        with contextlib.closing(_open_readonly_or_rw_conn(rig_dir, hooks)) as conn:
+            if scope in ("journal", "post") and target_id:
+                trow = conn.execute("SELECT * FROM tasks WHERE id = ?", (target_id,)).fetchone()
+                if trow and hooks.task_filter is not None and not hooks.task_filter(dict(trow)):
+                    self._send_json(403, {"error": "Personal task access forbidden over HTTP"})
+                    return
+            etag = compute_oversight_etag(conn, rig_dir, hooks, f"press|{scope}|{target_id or ''}")
+            if self._etag_matches(etag):
+                self._send_304(etag)
+                return
+            code, payload = build_press_payload(conn, rig_dir, scope=scope, target_id=target_id, task_filter=hooks.task_filter)
+        self._send_json(code, payload, etag=etag if code == 200 else None)
+
     def _dispatch_api_get(self, parsed: urllib.parse.ParseResult) -> bool:
         path = parsed.path
         hooks = self._hooks()
@@ -437,7 +526,11 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
         elif path == "/api/session":
             self._handle_session()
         elif path == "/api/telemetry/summary":
-            self._send_json(200, build_telemetry_summary(self._rig_dir()))
+            self._send_json(200, build_telemetry_summary(self._rig_dir(), task_filter=hooks.task_filter))
+        elif path == "/api/needs-you":
+            self._handle_get_needs_you()
+        elif path == "/api/press":
+            self._handle_get_press(parsed)
         elif path == "/api/custom-theme.css":
             self._handle_custom_theme()
         elif path == "/api/events/stream":
@@ -516,6 +609,24 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
         code, body = apply_ui_task_edit(rig_dir, data)
         self._send_json(code, body)
 
+    def _handle_post_needs_you_resolve(self, data: dict[str, Any]) -> None:
+        task_id = str(data.get("task_id") or "").strip()
+        if not task_id:
+            self._send_json(400, {"error": "Missing task_id"})
+            return
+        rig_dir, hooks = self._rig_dir(), self._hooks()
+        with contextlib.closing(_open_readonly_or_rw_conn(rig_dir, hooks)) as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if not row:
+                self._send_json(404, {"error": "Task not found"})
+                return
+            ok, msg = self._allow_task(dict(row))
+            if not ok:
+                self._send_json(403, {"error": msg})
+                return
+        code, body = apply_ui_needs_you_resolve(rig_dir, data)
+        self._send_json(code, body)
+
     def _handle_post_shutdown(self) -> None:
         expected = getattr(getattr(self, "server", None), "control_token", None)
         provided = self.headers.get("X-Control-Token") or ""
@@ -544,6 +655,8 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
             self._handle_post_status(data)
         elif parsed.path == "/api/tasks/edit":
             self._handle_post_edit(data)
+        elif parsed.path == "/api/needs-you/resolve":
+            self._handle_post_needs_you_resolve(data)
         else:
             self._send_json(404, {"error": "Unknown POST endpoint"})
 

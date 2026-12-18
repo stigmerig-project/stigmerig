@@ -5,6 +5,8 @@ from __future__ import annotations
 import datetime
 import fnmatch
 import hashlib
+import hmac
+import json
 import math
 import os
 import posixpath
@@ -348,6 +350,7 @@ Active multi-agent coordination environment managed by StigmeRig.
 DEFAULT_RIG_JSON_TEMPLATE = f"""{{
   "version": "{__version__}",
   "icm_enabled": true,
+  "enforce_code_health": true,
   "max_pending_review": 3,
   "high_friction_tags": [
     "security",
@@ -764,3 +767,223 @@ def select_next_claimable_task(
 
 
 load_rig_config = _traps_mod.load_rig_config
+
+_CODEOWNERS_CANDIDATES: Tuple[str, ...] = ("CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS")
+
+
+def _is_reparse_link(path: Path) -> bool:
+    """Return True when path is a POSIX symlink or Windows reparse junction."""
+    if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISLNK(st.st_mode) or (getattr(st, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS)
+
+
+def _check_safe_policy_file(path: Path, label: str) -> None:
+    """Fail closed if a policy or lock file is a symlink or unreadable."""
+    resolved_ancs = path.parents
+    if _is_reparse_link(path) or any(_is_reparse_link(p) for p in resolved_ancs if p.exists()):
+        raise PermissionError(f"{label} must not be or traverse a symlink or junction: {path}")
+
+
+def _read_json_policy_file(path: Path, label: str) -> Dict[str, Any]:
+    """Read and validate a JSON policy or lock object, failing closed on error."""
+    _check_safe_policy_file(path, label)
+    if not path.is_file():
+        raise PermissionError(f"Missing {label}: {path}")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise PermissionError(f"Invalid {label} JSON ({path}): {exc}") from exc
+    if not isinstance(raw, dict):
+        raise PermissionError(f"Expected JSON object in {label}: {path}")
+    return raw
+
+
+def _collect_policy_chain_paths(
+    rig_dir: Path,
+    policy_chain: Optional[Sequence[str | Path]],
+    lock_cfg: Mapping[str, Any],
+) -> Tuple[List[Path], Optional[str]]:
+    """Resolve ordered external policy paths and optional pinned floor_sha256."""
+    raw_floor = lock_cfg.get("floor_sha256")
+    floor_sha: Optional[str] = None
+    if raw_floor is not None:
+        floor_sha = str(raw_floor).strip().lower()
+        if not SHA256_HEX_PATTERN.fullmatch(floor_sha):
+            raise PermissionError("policy.lock.json floor_sha256 must be a 64-char SHA-256 hex digest")
+    raw_paths: List[str | Path] = []
+    if policy_chain is not None:
+        raw_paths = [p for p in policy_chain if str(p).strip()]
+    elif (env_chain := os.environ.get("STIGMERIG_POLICY_CHAIN", "").strip()):
+        raw_paths = [tok.strip() for tok in env_chain.split(os.pathsep) if tok.strip()]
+    elif (env_pair := [os.environ.get(k, "").strip() for k in ("STIGMERIG_ORG_POLICY", "STIGMERIG_TEAM_POLICY")]):
+        raw_paths = [p for p in env_pair if p]
+    if not raw_paths and isinstance(lock_cfg.get("policy_chain"), Sequence) and not isinstance(lock_cfg.get("policy_chain"), (str, bytes)):
+        raw_paths = [str(p).strip() for p in lock_cfg["policy_chain"] if str(p).strip()]
+    resolved: List[Path] = []
+    for item in raw_paths:
+        cand = Path(item)
+        resolved.append(cand if cand.is_absolute() else (rig_dir.parent / cand))
+    return resolved, floor_sha
+
+
+def _verify_floor_sha256(chain_paths: Sequence[Path], floor_sha: Optional[str]) -> None:
+    """Enforce policy.lock.json floor_sha256 against the first layer file."""
+    if not floor_sha:
+        return
+    if not chain_paths:
+        raise PermissionError("policy.lock.json requires a non-empty STIGMERIG_POLICY_CHAIN first layer")
+    first = chain_paths[0]
+    _check_safe_policy_file(first, "policy floor layer")
+    if not first.is_file():
+        raise PermissionError(f"Policy floor layer not found: {first}")
+    actual_sha = hashlib.sha256(first.read_bytes()).hexdigest().lower()
+    if not hmac.compare_digest(actual_sha, floor_sha):
+        raise PermissionError(f"Policy floor_sha256 mismatch for {first.name}")
+
+
+def _extract_layer_mapping(raw: Mapping[str, Any]) -> Dict[str, Any]:
+    """Merge top-level escalation policy keys and nested escalation_policy block."""
+    out = dict(raw)
+    nested = raw.get("escalation_policy")
+    if isinstance(nested, Mapping):
+        for k, v in nested.items():
+            out.setdefault(k, v)
+    return out
+
+
+def _normalize_team_members_map(raw_map: Any) -> Dict[str, List[str]]:
+    """Normalize team_members dict keys as team: and values as normalized principals."""
+    from stigmerig.rules import normalize_principal
+
+    if not isinstance(raw_map, Mapping):
+        return {}
+    out: Dict[str, List[str]] = {}
+    for raw_team, raw_members in raw_map.items():
+        team_id = normalize_principal(str(raw_team), default_kind="team")
+        members: List[str] = []
+        if isinstance(raw_members, Sequence) and not isinstance(raw_members, (str, bytes)):
+            for m in raw_members:
+                members.append(normalize_principal(str(m), default_kind="human"))
+        out[team_id] = sorted(set(members))
+    return out
+
+
+def _apply_monotonic_scalars(eff: Dict[str, Any], layer: Mapping[str, Any]) -> None:
+    """Apply scalar monotonic tightening rules to effective policy."""
+    thresh = layer.get("approval_threshold")
+    if isinstance(thresh, int) and not isinstance(thresh, bool):
+        eff["approval_threshold"] = max(int(eff["approval_threshold"]), max(1, int(thresh)))
+    exp = layer.get("default_expires_days")
+    if isinstance(exp, int) and not isinstance(exp, bool):
+        eff["default_expires_days"] = min(int(eff["default_expires_days"]), max(1, int(exp)))
+    fan = layer.get("max_delegated_fan_in")
+    if isinstance(fan, int) and not isinstance(fan, bool):
+        eff["max_delegated_fan_in"] = min(int(eff["max_delegated_fan_in"]), max(1, int(fan)))
+    if bool(layer.get("require_verified_principal", False)):
+        eff["require_verified_principal"] = True
+    rid = layer.get("repo_id")
+    if isinstance(rid, str) and rid.strip() and rid.strip().isprintable() and len(rid.strip()) <= 128:
+        eff["repo_id"] = rid.strip()
+
+
+def _apply_monotonic_policy_layer(eff: Dict[str, Any], raw_layer: Mapping[str, Any]) -> None:
+    """Apply one policy layer ensuring lower layers can only tighten or keep equal."""
+    layer = _extract_layer_mapping(raw_layer)
+    for list_key in ("immutable_tags", "immutable_globs", "always_ask_globs"):
+        vals = layer.get(list_key)
+        if isinstance(vals, Sequence) and not isinstance(vals, (str, bytes)):
+            eff[list_key] = sorted(set(eff[list_key]) | {str(v).strip() for v in vals if str(v).strip()})
+    if "team_members" in layer:
+        for team_id, members in _normalize_team_members_map(layer["team_members"]).items():
+            eff["team_members"][team_id] = sorted(set(eff["team_members"].get(team_id, ())) | set(members))
+    _apply_monotonic_scalars(eff, layer)
+
+
+def _load_repo_codeowners(repo_root: Path) -> Tuple[Tuple[str, Tuple[str, ...]], ...]:
+    """Parse the first non-symlink CODEOWNERS file found under repo_root."""
+    from stigmerig.rules import parse_codeowners
+
+    for rel in _CODEOWNERS_CANDIDATES:
+        cand = repo_root / rel
+        if cand.is_file() and not _is_reparse_link(cand):
+            return parse_codeowners(cand.read_text(encoding="utf-8", errors="replace"))
+    return ()
+
+
+def load_effective_escalation_policy(
+    rig_dir: Path,
+    *,
+    policy_chain: Optional[Sequence[str | Path]] = None,
+) -> Dict[str, Any]:
+    """Load monotonically tightened escalation policy across org/team chain and rig.json."""
+    resolved_rig = Path(rig_dir).resolve()
+    lock_path = resolved_rig / "policy.lock.json"
+    lock_cfg: Dict[str, Any] = _read_json_policy_file(lock_path, "policy.lock.json") if (lock_path.exists() or _is_reparse_link(lock_path)) else {}
+    chain_paths, floor_sha = _collect_policy_chain_paths(resolved_rig, policy_chain, lock_cfg)
+    _verify_floor_sha256(chain_paths, floor_sha)
+
+    eff: Dict[str, Any] = {
+        "default_expires_days": 60,
+        "max_delegated_fan_in": 5,
+        "require_verified_principal": False,
+        "approval_threshold": 3,
+        "immutable_tags": [],
+        "immutable_globs": [],
+        "always_ask_globs": [],
+        "team_members": {},
+        "repo_id": None,
+    }
+    for path in chain_paths:
+        _apply_monotonic_policy_layer(eff, _read_json_policy_file(path, "policy chain layer"))
+    if lock_cfg:
+        _apply_monotonic_policy_layer(eff, lock_cfg)
+    rig_cfg_path = resolved_rig / "rig.json"
+    if rig_cfg_path.exists() or _is_reparse_link(rig_cfg_path):
+        _apply_monotonic_policy_layer(eff, _read_json_policy_file(rig_cfg_path, "rig.json"))
+    eff["codeowners"] = _load_repo_codeowners(resolved_rig.parent)
+    digest_payload = {k: v for k, v in eff.items() if k != "codeowners"}
+    digest_payload["codeowners"] = [[pat, list(owners)] for pat, owners in eff["codeowners"]]
+    eff["policy_sha256"] = hashlib.sha256(
+        json.dumps(digest_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return eff
+
+
+def resolve_verified_principal(
+    claimed_principal: Optional[str],
+    effective_policy: Mapping[str, Any],
+) -> Tuple[str, Tuple[str, ...]]:
+    """Resolve typed principal and groups, failing closed when require_verified_principal=True."""
+    from stigmerig.rules import normalize_principal
+
+    team_map = effective_policy.get("team_members") or {}
+    groups: set[str] = set()
+    raw_groups = os.environ.get("STIGMERIG_VERIFIED_GROUPS", "").strip()
+    if raw_groups:
+        for tok in raw_groups.split(","):
+            if tok.strip():
+                groups.add(normalize_principal(tok.strip(), default_kind="team"))
+
+    if bool(effective_policy.get("require_verified_principal", False)):
+        env_p = os.environ.get("STIGMERIG_VERIFIED_PRINCIPAL", "").strip()
+        if not env_p:
+            raise PermissionError("STIGMERIG_VERIFIED_PRINCIPAL is required by effective policy")
+        verified = normalize_principal(env_p, default_kind="human")
+        if not claimed_principal or not str(claimed_principal).strip():
+            raise PermissionError("Explicit claimed principal required when verified identity lock is active")
+        claimed_norm = normalize_principal(claimed_principal, default_kind="human")
+        if claimed_norm != verified:
+            raise PermissionError(f"Claimed principal {claimed_norm!r} does not match verified principal {verified!r}")
+        principal = verified
+    else:
+        principal = normalize_principal(claimed_principal or "human:operator", default_kind="human")
+
+    for team_id, members in team_map.items():
+        if principal in (members or ()):
+            groups.add(str(team_id))
+    return principal, tuple(sorted(groups))

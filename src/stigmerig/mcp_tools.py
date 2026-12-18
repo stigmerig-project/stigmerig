@@ -1,4 +1,4 @@
-"""Typed 16-tool MCP catalog and safe CLI argv builder for StigmeRig."""
+"""Typed 21-tool MCP catalog and safe CLI argv builder for StigmeRig."""
 
 from __future__ import annotations
 
@@ -343,13 +343,49 @@ _SPECS: tuple[ToolSpec, ...] = (
         json_flag=True,
         timeout_sec=60,
     ),
+    _spec(
+        "stigmerig_needs_you",
+        "List tasks awaiting human escalation or review verification (read-only).",
+        ("task", "list"),
+        {"status": _str_prop("Filter status (waiting_human, blocked, or review)"), "parent": _str_prop("Optional parent epic ID")},
+        {"status": "--status", "parent": "--parent"},
+        json_flag=True,
+    ),
+    _spec(
+        "stigmerig_press",
+        "Render three-tier Post, Journal, or Front Page progress digest (read-only).",
+        ("press",),
+        {"scope": _str_prop("Digest tier (front_page, journal, post)"), "id": _str_prop("Optional epic or task ID"), "format": _str_prop("Output format (json or markdown)")},
+        {"scope": "--scope", "id": "--id", "format": "--format"},
+    ),
+    _spec(
+        "stigmerig_pushback_check",
+        "Run deterministic preflight pushback tripwires on repo-relative paths (read-only).",
+        ("pushback", "check"),
+        {"paths": _str_or_list_prop("Repo-relative paths to check"), "task": _str_prop("Optional task ID"), "new_subsystem": _bool_prop("Flag new subsystem creation")},
+        {"paths": "--paths", "task": "--task", "new_subsystem": "--new-subsystem"},
+        required=("paths",),
+        bool_fields=("new_subsystem",),
+        multi_value=("paths",),
+        list_path_fields=("paths",),
+        json_flag=True,
+    ),
+    _spec(
+        "stigmerig_escalation_check",
+        "Check effective escalation band, CODEOWNERS owners, and fan-in drift (read-only).",
+        ("escalation", "check"),
+        {"scope": _str_prop("Repo-relative scope path"), "decision_class": _str_prop("Optional decision class"), "tags": _str_prop("Comma-separated task tags"), "fan_in": _int_prop("Optional fan-in count override")},
+        {"scope": "--scope", "decision_class": "--decision-class", "tags": "--tags", "fan_in": "--fan-in"},
+        required=("scope",),
+        json_flag=True,
+    ),
 )
 
 TOOL_SPECS: dict[str, ToolSpec] = {spec.name: spec for spec in _SPECS}
 
 
 def list_tool_definitions() -> list[dict[str, Any]]:
-    """Return MCP tools/list entries for all 17 typed StigmeRig tools."""
+    """Return MCP tools/list entries for all 21 typed StigmeRig tools."""
     return [
         {"name": spec.name, "description": spec.description, "inputSchema": spec.input_schema}
         for spec in _SPECS

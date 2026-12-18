@@ -9,6 +9,8 @@ from typing import Any, Callable, Optional
 
 from stigmerig.db import StigmeRigDB, _atomic_write_text, _is_link_or_junction, utc_now_iso
 from stigmerig.db_helpers import load_rig_config
+from stigmerig.press import build_front_page_digest, build_journal_digest, build_post_digest
+from stigmerig.rules import SCHEMA_VERSION, classify_wait_state, sanitize_repo_id
 
 ALLOWED_UI_STATUSES = frozenset({
     "todo",
@@ -120,31 +122,43 @@ def query_public_tasks(
     return result
 
 
+def _merge_review_receipt_fields(picked: dict[str, Any], parsed: dict[str, Any]) -> None:
+    """Populate empty closure receipt fields from parsed event payload."""
+    if not picked["tradeoffs"] and isinstance(parsed.get("tradeoffs"), list):
+        picked["tradeoffs"] = [str(x).strip() for x in parsed["tradeoffs"] if str(x).strip()][:3]
+    if picked["closure_reason"] is None and isinstance(parsed.get("closure_reason"), str):
+        picked["closure_reason"] = parsed["closure_reason"].strip()
+    if picked["gate_receipt"] is None and isinstance(parsed.get("gate_receipt"), dict):
+        picked["gate_receipt"] = dict(parsed["gate_receipt"])
+
+
 def _merge_review_json_event(picked: dict[str, Any], parsed: dict[str, Any]) -> None:
-    """Populate empty review summary, verification, evidence, diff, and touched fields."""
+    """Populate empty review summary, verification, evidence, diff, touched, and receipt fields."""
     for key in ("summary", "verification_cmd"):
         if not picked[key] and isinstance(parsed.get(key), str):
             picked[key] = parsed[key].strip()
     if not picked["evidence_paths"]:
         raw_ev = parsed.get("evidence_paths") or parsed.get("evidence")
         if isinstance(raw_ev, list):
-            picked["evidence_paths"] = [
-                str(p.get("path") or "") if isinstance(p, dict) else str(p) for p in raw_ev if p
-            ]
+            picked["evidence_paths"] = [str(p.get("path") or "") if isinstance(p, dict) else str(p) for p in raw_ev if p]
     if not picked["diff_metrics"] and isinstance(parsed.get("diff_metrics"), dict):
         picked["diff_metrics"] = dict(parsed["diff_metrics"])
     if not picked["touched_paths"] and isinstance(parsed.get("touched_paths"), list):
         picked["touched_paths"] = [str(p) for p in parsed["touched_paths"] if p]
+    _merge_review_receipt_fields(picked, parsed)
 
 
 def _extract_review_payload(events: list[dict[str, Any]]) -> dict[str, Any]:
-    """Extract summary, verification_cmd, evidence_paths, diff_metrics, touched_paths."""
+    """Extract summary, verification_cmd, evidence_paths, diff_metrics, touched_paths, receipt."""
     picked: dict[str, Any] = {
         "summary": "",
         "verification_cmd": "",
         "evidence_paths": [],
         "diff_metrics": {},
         "touched_paths": [],
+        "tradeoffs": [],
+        "closure_reason": None,
+        "gate_receipt": None,
     }
     for ev in events:
         raw_msg = ev.get("message")
@@ -162,10 +176,23 @@ def _extract_review_payload(events: list[dict[str, Any]]) -> dict[str, Any]:
     return picked
 
 
+def _count_visible_pending_review(
+    cur: sqlite3.Cursor,
+    task_filter: Optional[Callable[[dict[str, Any]], bool]],
+) -> int:
+    if task_filter is None:
+        return int(cur.execute("SELECT COUNT(*) FROM tasks WHERE LOWER(TRIM(status)) = 'review'").fetchone()[0] or 0)
+    return sum(
+        1 for r in cur.execute("SELECT * FROM tasks WHERE LOWER(TRIM(status)) = 'review'").fetchall()
+        if task_filter(dict(r))
+    )
+
+
 def build_review_card(
     conn: sqlite3.Connection,
     rig_dir: Path,
     task_id: str,
+    task_filter: Optional[Callable[[dict[str, Any]], bool]] = None,
 ) -> tuple[int, dict[str, Any]]:
     """Build 4-chunk plain-English review decision card payload."""
     cur = conn.cursor()
@@ -177,21 +204,28 @@ def build_review_card(
     dm = meta["diff_metrics"]
     cfg = load_rig_config(rig_dir)
     max_rev = int(cfg.get("max_pending_review") or 3)
-    pending = int(cur.execute("SELECT COUNT(*) FROM tasks WHERE LOWER(TRIM(status)) = 'review'").fetchone()[0] or 0)
+    pending = _count_visible_pending_review(cur, task_filter)
     hf_tags = {str(t).strip().lower() for t in (cfg.get("high_friction_tags") or ())}
     risk_tags = [t.strip() for t in str(task.get("tags") or "").split(",") if t.strip().lower() in hf_tags]
     ev_paths = meta["evidence_paths"]
+    gr = meta.get("gate_receipt") if isinstance(meta.get("gate_receipt"), dict) else {}
+    tags_list = [t.strip() for t in str(task.get("tags") or "").split(",") if t.strip()]
     return 200, {
+        "schema_version": SCHEMA_VERSION,
         "task_id": task_id,
         "title": str(task.get("title") or ""),
         "status": str(task.get("status") or ""),
+        "wait_state": classify_wait_state(str(task.get("status") or ""), tags_list),
         "summary": meta["summary"] or f"Task {task_id} awaiting review verification.",
+        "tradeoffs": meta["tradeoffs"],
+        "closure_reason": meta["closure_reason"],
         "verification_cmd": meta["verification_cmd"],
         "gates": {
-            "secrets": True,
-            "traps": True,
-            "health_diff": True,
-            "test_lock": True,
+            "secrets": bool(gr.get("secrets", False)),
+            "traps": bool(gr.get("traps", False)),
+            "health_diff": bool(gr.get("health_diff", False)),
+            "test_lock": bool(gr.get("test_lock", False)),
+            "verified_source": str(gr.get("source") or "unverified"),
             "evidence_attached": bool(ev_paths),
             "evidence_paths": ev_paths[:6],
         },
@@ -212,25 +246,41 @@ def build_review_card(
     }
 
 
-def build_telemetry_summary(rig_dir: Path) -> dict[str, Any]:
+def _collect_queue_counts(qdb: Path, task_filter: Optional[Callable[[dict[str, Any]], bool]]) -> tuple[int, int, int]:
+    """Count pending review, active WIP, and derived waiting_human rows respecting task_filter."""
+    if not qdb.is_file():
+        return 0, 0, 0
+    conn = sqlite3.connect(str(qdb), timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = [dict(r) for r in conn.execute("SELECT * FROM tasks").fetchall()]
+    finally:
+        conn.close()
+    pending_rev, active_wip, waiting_human = 0, 0, 0
+    for row in rows:
+        if task_filter is not None and not task_filter(row):
+            continue
+        st = str(row.get("status") or "").strip().lower()
+        arch = str(row.get("archetype") or "").strip()
+        if st == "review":
+            pending_rev += 1
+        if st in ("todo", "working", "review", "blocked") and arch != "stigmerig_coordinator":
+            active_wip += 1
+        if st == "blocked":
+            tags = [t.strip() for t in str(row.get("tags") or "").split(",") if t.strip()]
+            if classify_wait_state(st, tags) == "waiting_human":
+                waiting_human += 1
+    return pending_rev, active_wip, waiting_human
+
+
+def build_telemetry_summary(
+    rig_dir: Path,
+    task_filter: Optional[Callable[[dict[str, Any]], bool]] = None,
+) -> dict[str, Any]:
     """Compute lightweight read-only governance summary for the UI header strip."""
     cfg = load_rig_config(rig_dir)
     max_rev = int(cfg.get("max_pending_review") or 3)
-    pending_review, active_wip = 0, 0
-    qdb = rig_dir / "queue.db"
-    if qdb.is_file():
-        conn = sqlite3.connect(str(qdb), timeout=5.0)
-        try:
-            row = conn.execute(
-                "SELECT "
-                "COALESCE(SUM(CASE WHEN LOWER(TRIM(status)) = 'review' THEN 1 ELSE 0 END), 0), "
-                "COALESCE(SUM(CASE WHEN LOWER(TRIM(status)) IN ('todo','working','review','blocked') "
-                "AND COALESCE(archetype, '') != 'stigmerig_coordinator' THEN 1 ELSE 0 END), 0) "
-                "FROM tasks"
-            ).fetchone()
-            pending_review, active_wip = int(row[0] or 0), int(row[1] or 0)
-        finally:
-            conn.close()
+    pending_review, active_wip, waiting_human = _collect_queue_counts(rig_dir / "queue.db", task_filter)
     audit_ok: Optional[bool] = None
     if (rig_dir / "audit.db").is_file():
         audit_ok, _ = StigmeRigDB(rig_dir=rig_dir).verify_audit_chain()
@@ -240,13 +290,155 @@ def build_telemetry_summary(rig_dir: Path) -> dict[str, Any]:
         if fpath.is_file()
         else 0
     )
+    urgency = "critical" if (waiting_human > 0 or pending_review >= max_rev) else ("elevated" if (friction_count > 0 and active_wip > 0) else "normal")
     return {
         "audit_chain_ok": audit_ok,
         "pending_review": pending_review,
         "max_pending_review": max_rev,
         "active_wip": active_wip,
+        "waiting_human_count": waiting_human,
         "friction_count": friction_count,
+        "context_urgency": urgency,
     }
+
+
+def _suggested_cli_for_needs_you(task_id: str, card: dict[str, Any]) -> str:
+    if card.get("wait_state") == "waiting_human":
+        touched = (card.get("diff") or {}).get("touched_files") or []
+        scope = touched[0] if touched else f"task:{task_id}"
+        return f'stigmerig escalation resolve --task {task_id} --scope-glob "{scope}" --decision-class general --disposition approve_once --rationale "Verified" --principal human:operator'
+    return f"stigmerig task approve --id {task_id} --verifier human:operator"
+
+
+def build_needs_you_queue(
+    conn: sqlite3.Connection,
+    rig_dir: Path,
+    task_filter: Optional[Callable[[dict[str, Any]], bool]] = None,
+) -> dict[str, Any]:
+    """Build prioritized human triage queue (waiting_human, blocked, review) with airgap filtering."""
+    visible = query_public_tasks(conn, task_filter)
+    items: list[dict[str, Any]] = []
+    wh_cnt, rev_cnt, blk_cnt = 0, 0, 0
+    for row in visible:
+        st = str(row.get("status") or "").strip().lower()
+        if st not in ("review", "blocked"):
+            continue
+        tid = str(row.get("id") or "")
+        _, card = build_review_card(conn, rig_dir, tid, task_filter=task_filter)
+        card["suggested_cli"] = _suggested_cli_for_needs_you(tid, card)
+        items.append(card)
+        if card["wait_state"] == "waiting_human":
+            wh_cnt += 1
+        if st == "review":
+            rev_cnt += 1
+        else:
+            blk_cnt += 1
+    rank = {"waiting_human": 0, "stalled": 1, "review": 2}
+    items.sort(key=lambda c: (rank.get(str(c.get("wait_state") or ""), 3), str(c.get("task_id") or "")))
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "count": len(items),
+        "waiting_human_count": wh_cnt,
+        "review_count": rev_cnt,
+        "blocked_count": blk_cnt,
+        "items": items,
+    }
+
+
+def _load_visible_press_data(
+    conn: sqlite3.Connection,
+    rig_dir: Path,
+    visible_ids: set[str],
+) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
+    """Load task events and friction notes strictly scoped to visible_ids."""
+    cols = resolve_event_cols(conn.cursor())
+    events_by_task: dict[str, list[dict[str, Any]]] = {}
+    for row in conn.execute(
+        f"SELECT task_id, event_type, {cols['actor_col']} as actor, {cols['msg_col']} as payload, "
+        f"{cols['ts_col']} as created_at FROM task_events ORDER BY {cols['id_col']} ASC"
+    ).fetchall():
+        d = dict(row)
+        tid = str(d.get("task_id") or "")
+        if tid in visible_ids:
+            events_by_task.setdefault(tid, []).append(d)
+    friction: list[dict[str, Any]] = []
+    fpath = rig_dir / "friction.jsonl"
+    if fpath.is_file():
+        for ln in fpath.read_text(encoding="utf-8", errors="replace").splitlines():
+            if ln.strip().startswith("{"):
+                try:
+                    entry = json.loads(ln)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(entry, dict) and str(entry.get("task_id") or "") in visible_ids:
+                    friction.append(entry)
+    return events_by_task, friction
+
+
+def _latest_task_audit_hash(rig_dir: Path, task_id: str) -> Optional[str]:
+    if not (rig_dir / "audit.db").is_file():
+        return None
+    with StigmeRigDB(rig_dir=rig_dir).get_audit_conn() as aconn:
+        arow = aconn.execute("SELECT entry_hash FROM audit_log WHERE task_id = ? ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
+    return str(arow["entry_hash"]) if arow else None
+
+
+def _check_press_target(
+    by_id_all: dict[str, dict[str, Any]],
+    scope: str,
+    target_id: Optional[str],
+    task_filter: Optional[Callable[[dict[str, Any]], bool]],
+) -> Optional[tuple[int, dict[str, Any]]]:
+    if scope not in ("journal", "post"):
+        return None
+    if not target_id or target_id not in by_id_all:
+        return 404, {"error": f"Target {target_id or ''} not found"}
+    if task_filter is not None and not task_filter(by_id_all[target_id]):
+        return 403, {"error": "Personal task access forbidden over HTTP"}
+    return None
+
+
+def _read_raw_repo_id(rig_dir: Path) -> str:
+    """Read optional raw rig.json repo_id override cleanly without stripping keys."""
+    override: Optional[str] = None
+    cfg_path = rig_dir / "rig.json"
+    if cfg_path.is_file() and not _is_link_or_junction(cfg_path):
+        try:
+            raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw_cfg = {}
+        if isinstance(raw_cfg, dict) and isinstance(raw_cfg.get("repo_id"), str):
+            cand = raw_cfg["repo_id"].strip()
+            if cand and cand.isprintable() and len(cand) <= 128:
+                override = cand
+    return sanitize_repo_id(None, rig_dir.parent.name, override=override)
+
+
+def build_press_payload(
+    conn: sqlite3.Connection,
+    rig_dir: Path,
+    *,
+    scope: str = "front_page",
+    target_id: Optional[str] = None,
+    task_filter: Optional[Callable[[dict[str, Any]], bool]] = None,
+) -> tuple[int, dict[str, Any]]:
+    """Build airgap-isolated Front Page, Journal, or Post digest payload for /api/press."""
+    repo_id = _read_raw_repo_id(rig_dir)
+    all_rows = [dict(r) for r in conn.execute("SELECT * FROM tasks ORDER BY priority ASC, created_at DESC").fetchall()]
+    by_id_all = {str(r.get("id") or ""): r for r in all_rows}
+    if err := _check_press_target(by_id_all, scope, target_id, task_filter):
+        return err
+    visible = [r for r in all_rows if task_filter is None or task_filter(r)]
+    visible_ids = {str(r.get("id") or "") for r in visible}
+    events_by_task, friction = _load_visible_press_data(conn, rig_dir, visible_ids)
+    if scope == "front_page":
+        telem = build_telemetry_summary(rig_dir, task_filter=task_filter)
+        return 200, build_front_page_digest(visible, events_by_task, friction, telem, task_filter=task_filter, repo_id=repo_id)
+    target_row = by_id_all[str(target_id)]
+    if scope == "journal":
+        children = [r for r in visible if str(r.get("parent_id") or "") == target_id]
+        return 200, build_journal_digest(target_row, children, events_by_task, friction, repo_id=repo_id)
+    return 200, build_post_digest(target_row, events_by_task.get(str(target_id), ()), audit_hash=_latest_task_audit_hash(rig_dir, str(target_id)), repo_id=repo_id)
 
 
 def _dispatch_native_transition(
@@ -363,3 +555,42 @@ def apply_ui_task_edit(rig_dir: Path, payload: dict[str, Any]) -> tuple[int, dic
     if safe_path is not None and isinstance(context_content, str):
         _atomic_write_text(safe_path, context_content)
     return 200, {"success": True}
+
+
+def _default_resolve_scope(rig: StigmeRigDB, task_id: str) -> str:
+    with rig.get_queue_conn() as conn:
+        meta = _extract_review_payload(query_task_events(conn.cursor(), task_id))
+    touched = meta.get("touched_paths") or []
+    return touched[0] if touched else f"task:{task_id}"
+
+
+def apply_ui_needs_you_resolve(
+    rig_dir: Path,
+    data: dict[str, Any],
+) -> tuple[int, dict[str, Any]]:
+    """Resolve an active Needs You item via StigmeRigDB with verified principal and SoD checks."""
+    task_id = str(data.get("task_id") or "").strip()
+    if not task_id:
+        return 400, {"error": "Missing task_id"}
+    rig = StigmeRigDB(rig_dir=rig_dir)
+    if not rig.get_task(task_id):
+        return 404, {"error": "Task not found"}
+    scope_glob = str(data.get("scope_glob") or "").strip() or _default_resolve_scope(rig, task_id)
+    disposition = str(data.get("disposition") or "approve_once").strip()
+    decision_class = str(data.get("decision_class") or "general").strip() or "general"
+    rationale = str(data.get("rationale") or "Resolved via Needs You UI").strip() or "Resolved via Needs You UI"
+    principal = str(data.get("principal") or "human:operator").strip()
+    try:
+        res = rig.record_escalation_resolution(
+            task_id=task_id,
+            scope_glob=scope_glob,
+            disposition=disposition,
+            principal=principal,
+            decision_class=decision_class,
+            rationale=rationale,
+        )
+    except PermissionError as exc:
+        return 403, {"ok": False, "task_id": task_id, "error": str(exc)}
+    except ValueError as exc:
+        return 400, {"ok": False, "task_id": task_id, "error": str(exc)}
+    return 200, res

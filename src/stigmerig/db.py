@@ -23,6 +23,15 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from stigmerig import __version__
 import stigmerig.traps as _traps_mod
+from stigmerig.rules import (
+    SCHEMA_VERSION,
+    ClosureReceipt,
+    EscalationQuery,
+    match_codeowners,
+    resolve_escalation_band,
+    sanitize_repo_id,
+    validate_closure_receipt,
+)
 from stigmerig.traps import trap_file_lock
 
 from stigmerig.db_helpers import (
@@ -101,6 +110,8 @@ from stigmerig.db_helpers import (
     build_health_waiver_request,
     _filter_waived_code_health_violations,
     load_rig_config,
+    load_effective_escalation_policy,
+    resolve_verified_principal,
 )
 
 
@@ -636,7 +647,35 @@ class StigmeRigDB:
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_parent_status ON tasks(parent_id, status);")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_task_events_task_id ON task_events(task_id, id);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_task_events_type_task_id ON task_events(event_type, task_id, id DESC);")
+        StigmeRigDB._ensure_escalation_precedents_table(conn)
         conn.commit()
+
+    @staticmethod
+    def _ensure_escalation_precedents_table(conn: sqlite3.Connection) -> None:
+        """Create additive escalation_precedents ledger table and lookup index."""
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS escalation_precedents (
+                id TEXT PRIMARY KEY,
+                schema_version INTEGER NOT NULL DEFAULT 1,
+                task_id TEXT NOT NULL,
+                scope_glob TEXT NOT NULL,
+                decision_class TEXT NOT NULL,
+                proposed_action TEXT NOT NULL,
+                disposition TEXT NOT NULL,
+                rationale TEXT NOT NULL,
+                principal TEXT NOT NULL,
+                required_approver_group TEXT,
+                policy_sha256 TEXT,
+                expires_at TEXT,
+                created_at TEXT NOT NULL,
+                audit_hash TEXT NOT NULL
+            );"""
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_escalation_scope_created "
+            "ON escalation_precedents(scope_glob, decision_class, created_at DESC);"
+        )
 
     def init_rig(self, scaffold_icm: bool = True, sync_icm: bool = False) -> Optional[str]:
         """Initialize directory layout, SQLite databases with WAL pragmas, and ICM scaffolding."""
@@ -1611,6 +1650,38 @@ Add task details and acceptance criteria here.
                 scaffold = f"# {fu_id}: {fu_title}\n\n- **Parent**: None\n- **Origin**: {task_id}\n- **Archetype**: `diff_synthesizer`\n- **Tags**: follow-up\n- **Author**: {fu_author}\n- **Created**: {now}\n\n## Description\n\nFollow-up task spawned from {task_id}.\n"
                 _atomic_write_text(fu_file, scaffold)
 
+    def _record_closure_receipt(
+        self,
+        task: Mapping[str, Any],
+        status: str,
+        receipt: Optional[ClosureReceipt],
+        event_payload: Dict[str, Any],
+        touched_paths: Sequence[str] = (),
+    ) -> None:
+        """Validate optional ClosureReceipt and embed schema_version=1 metadata."""
+        if receipt is None:
+            return
+        if not isinstance(receipt, ClosureReceipt):
+            raise ValueError("receipt must be a ClosureReceipt instance")
+        verdict = validate_closure_receipt(status, receipt)
+        if not verdict.ok:
+            raise ValueError(verdict.error or "Invalid closure receipt")
+        if (
+            self._matches_intentional_friction(task, touched_paths)
+            and isinstance(receipt.gate_receipt, Mapping)
+            and receipt.gate_receipt.get("source") == "cache"
+        ):
+            raise ValueError("High-friction tasks require a fresh gate scan (source='cache' rejected)")
+        event_payload["schema_version"] = verdict.schema_version
+        if receipt.summary and str(receipt.summary).strip():
+            event_payload["summary"] = str(receipt.summary).strip()
+        if verdict.normalized_tradeoffs:
+            event_payload["tradeoffs"] = list(verdict.normalized_tradeoffs)
+        if verdict.closure_reason is not None:
+            event_payload["closure_reason"] = verdict.closure_reason
+        if receipt.gate_receipt is not None:
+            event_payload["gate_receipt"] = dict(receipt.gate_receipt)
+
     def complete_task(
         self,
         task_id: str,
@@ -1626,6 +1697,7 @@ Add task details and acceptance criteria here.
         diff_metrics: Optional[Mapping[str, Any]] = None,
         archetype: Optional[str] = None,
         check_code_health: bool = False,
+        receipt: Optional[ClosureReceipt] = None,
     ) -> Tuple[bool, str]:
         """Mark task as done enforcing anti-self-approval and intentional friction when required."""
         self._validate_task_id(task_id)
@@ -1645,11 +1717,8 @@ Add task details and acceptance criteria here.
         norm_touched = self._validate_touched_paths(touched_paths)
         norm_diff_metrics = _validate_diff_metrics(diff_metrics)
         norm_follow_ups = self._validate_follow_ups(follow_ups, follow_up_ids_out)
-        if norm_follow_ups:
-            if _is_link_or_junction(self.tasks_dir):
-                raise ValueError(f"Refusing symlink or junction for tasks directory: {self.tasks_dir}")
-            if self.tasks_dir.exists() and not self.tasks_dir.is_dir():
-                raise ValueError(f"Tasks path is not a directory: {self.tasks_dir}")
+        if norm_follow_ups and (_is_link_or_junction(self.tasks_dir) or (self.tasks_dir.exists() and not self.tasks_dir.is_dir())):
+            raise ValueError(f"Invalid tasks directory (symlink or junction) for follow-ups: {self.tasks_dir}")
         self._ensure_queue_ready()
         self._ensure_audit_ready()
         task = self.get_task(task_id)
@@ -1714,18 +1783,14 @@ Add task details and acceptance criteria here.
         seat = derive_seat(agent)
         if resolved_model is None:
             resolved_model = self.resolve_task_model(task.get("archetype"))
-        event_payload: Dict[str, Any] = {
-            "verifier": verifier,
-            "implementer": implementer,
-            "seat": seat,
-            "session_id": session_id,
-        }
+        event_payload: Dict[str, Any] = {"verifier": verifier, "implementer": implementer, "seat": seat, "session_id": session_id}
         if resolved_model is not None:
             event_payload["model_id"] = resolved_model
         if norm_diff_metrics is not None:
             event_payload["diff_metrics"] = norm_diff_metrics
         if evidence_records:
             event_payload["evidence"] = evidence_records
+        self._record_closure_receipt(task, "done", receipt, event_payload, norm_touched)
         version = task.get("version", 0)
 
         return self._commit_completion_and_follow_ups(
@@ -1920,6 +1985,7 @@ Add task details and acceptance criteria here.
     ) -> Tuple[bool, str]:
         """Transition a working task to review with verification receipt and SHA-256 evidence."""
         raw_waiver = kwargs.pop("health_waiver", None)
+        raw_receipt = kwargs.pop("receipt", None)
         if kwargs:
             raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(kwargs))}")
         self._validate_task_id(task_id)
@@ -1954,12 +2020,7 @@ Add task details and acceptance criteria here.
 
         if resolved_model is None:
             resolved_model = self.resolve_task_model(task.get("archetype"))
-        event_payload: Dict[str, Any] = {
-            "summary": summary.strip(),
-            "implementer": task.get("claimed_by") or agent,
-            "seat": derive_seat(agent),
-            "session_id": session_id,
-        }
+        event_payload: Dict[str, Any] = {"summary": summary.strip(), "implementer": task.get("claimed_by") or agent, "seat": derive_seat(agent), "session_id": session_id}
         if resolved_model is not None:
             event_payload["model_id"] = resolved_model
         if verification_cmd is not None:
@@ -1974,6 +2035,7 @@ Add task details and acceptance criteria here.
             event_payload["evidence"] = evidence_records
         if validated_waiver is not None:
             event_payload["health_waiver_request"] = validated_waiver
+        self._record_closure_receipt(task, "review", raw_receipt, event_payload, norm_touched)
 
         version = task.get("version", 0)
         cas_lost = False
@@ -2026,6 +2088,7 @@ Add task details and acceptance criteria here.
     ) -> Tuple[bool, str]:
         """Approve a task in review and transition it to done with independent verifier enforcement."""
         approve_health_waiver = bool(kwargs.pop("approve_health_waiver", False))
+        raw_receipt = kwargs.pop("receipt", None)
         if kwargs:
             raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(kwargs))}")
         self._validate_task_id(task_id)
@@ -2037,11 +2100,8 @@ Add task details and acceptance criteria here.
         resolved_model = resolve_model_id(model_id)
         norm_touched = self._validate_touched_paths(touched_paths)
         norm_follow_ups = self._validate_follow_ups(follow_ups, follow_up_ids_out)
-        if norm_follow_ups:
-            if _is_link_or_junction(self.tasks_dir):
-                raise ValueError(f"Refusing symlink or junction for tasks directory: {self.tasks_dir}")
-            if self.tasks_dir.exists() and not self.tasks_dir.is_dir():
-                raise ValueError(f"Tasks path is not a directory: {self.tasks_dir}")
+        if norm_follow_ups and (_is_link_or_junction(self.tasks_dir) or (self.tasks_dir.exists() and not self.tasks_dir.is_dir())):
+            raise ValueError(f"Invalid tasks directory (symlink or junction) for follow-ups: {self.tasks_dir}")
 
         self._ensure_queue_ready()
         self._ensure_audit_ready()
@@ -2103,12 +2163,7 @@ Add task details and acceptance criteria here.
         verifier_seat = derive_seat(verifier)
         if resolved_model is None:
             resolved_model = self.resolve_task_model(verifier_seat)
-        event_payload: Dict[str, Any] = {
-            "verifier": verifier,
-            "implementer": history["implementer"] or verifier,
-            "seat": verifier_seat,
-            "session_id": session_id,
-        }
+        event_payload: Dict[str, Any] = {"verifier": verifier, "implementer": history["implementer"] or verifier, "seat": verifier_seat, "session_id": session_id}
         if resolved_model is not None:
             event_payload["model_id"] = resolved_model
         if history["diff_metrics"] is not None:
@@ -2117,6 +2172,7 @@ Add task details and acceptance criteria here.
             event_payload["evidence"] = evidence_records
         if pending_waiver is not None:
             event_payload["health_waiver_approved"] = pending_waiver
+        self._record_closure_receipt(task, "done", raw_receipt, event_payload, combined_touched)
 
         return self._commit_completion_and_follow_ups(
             task=task,
@@ -2193,96 +2249,52 @@ Add task details and acceptance criteria here.
         ).fetchall()
         return [dict(r) for r in rows]
 
-    def fail_task(self, task_id: str, agent: str, reason: str) -> bool:
+    def _build_fail_task_sql(self, conn: sqlite3.Connection, task: Mapping[str, Any], tx_now: str, agent: str, expected_version: int) -> None:
+        task_id = str(task["id"])
+        cur = conn.cursor()
+        if task["status"] == "todo" and task.get("claimed_by") is None:
+            cur.execute("UPDATE tasks SET status = 'blocked', lease_until = NULL, version = version + 1, updated_at = ? WHERE id = ? AND version = ? AND status = 'todo' AND claimed_by IS NULL", (tx_now, task_id, expected_version))
+        else:
+            cur.execute(
+                "UPDATE tasks SET status = 'blocked', lease_until = NULL, version = version + 1, updated_at = ? "
+                "WHERE id = ? AND version = ? AND status NOT IN ('done', 'cancelled', 'canceled', 'archived') "
+                "AND NOT (status = 'working' AND claimed_by IS NOT NULL AND TRIM(claimed_by) != '' AND claimed_by != ? "
+                "AND (lease_until IS NULL OR TRIM(lease_until) = '' OR lease_until >= ?))",
+                (tx_now, task_id, expected_version, agent, tx_now),
+            )
+        if cur.rowcount != 1:
+            raise PermissionError(f"Concurrent modification detected on task '{task_id}' (expected version {expected_version}).")
+
+    def fail_task(
+        self,
+        task_id: str,
+        agent: str,
+        reason: str,
+        receipt: Optional[ClosureReceipt] = None,
+    ) -> bool:
         """Mark task as blocked or failed."""
         self._validate_task_id(task_id)
         header_err = _validate_audit_header_fields(task_id, "task_blocked", agent, "failed")
-        if (
-            header_err is not None
-            or not isinstance(reason, str)
-            or not reason.strip()
-            or not reason.replace("\t", " ").replace("\n", " ").replace("\r", " ").isprintable()
-        ):
+        if header_err is not None or not isinstance(reason, str) or not reason.strip() or not reason.replace("\t", " ").replace("\n", " ").replace("\r", " ").isprintable():
             raise ValueError(header_err or "reason must be a non-empty printable string without control characters")
         self._ensure_queue_ready()
         self._ensure_audit_ready()
         task = self.get_task(task_id)
         if not task:
             raise KeyError(f"Task '{task_id}' not found.")
-
-        now = utc_now_iso()
-        expected_version = task.get("version", 0)
-
-        # Block terminal overwrites
+        now, expected_version = utc_now_iso(), task.get("version", 0)
         if task["status"] in ("done", "cancelled", "canceled", "archived"):
             raise PermissionError(f"Cannot fail task '{task_id}' in terminal status '{task['status']}'.")
-
-        # Block stale-claimant and NULL-lease non-owner split-brain overwrites (F-02)
-        claimed_by = task.get("claimed_by")
-        lease_until = task.get("lease_until")
-        if (
-            task["status"] == "working"
-            and claimed_by is not None
-            and str(claimed_by).strip() != ""
-            and claimed_by != agent
-            and (lease_until is None or not str(lease_until).strip() or lease_until >= now)
-        ):
-            raise PermissionError(
-                f"Task '{task_id}' is actively leased by '{claimed_by}'; '{agent}' cannot fail it."
-            )
+        claimed_by, lease_until = task.get("claimed_by"), task.get("lease_until")
+        if task["status"] == "working" and claimed_by is not None and str(claimed_by).strip() != "" and claimed_by != agent and (lease_until is None or not str(lease_until).strip() or lease_until >= now):
+            raise PermissionError(f"Task '{task_id}' is actively leased by '{claimed_by}'; '{agent}' cannot fail it.")
 
         def _queue_fn(conn: sqlite3.Connection, tx_now: str) -> List[Tuple[str, str, str, str, str]]:
-            cur = conn.cursor()
-            if task["status"] == "todo" and task.get("claimed_by") is None:
-                cur.execute(
-                    """
-                    UPDATE tasks
-                    SET status = 'blocked',
-                        lease_until = NULL,
-                        version = version + 1,
-                        updated_at = ?
-                    WHERE id = ?
-                      AND version = ?
-                      AND status = 'todo'
-                      AND claimed_by IS NULL
-                    """,
-                    (tx_now, task_id, expected_version),
-                )
-            else:
-                cur.execute(
-                    """
-                    UPDATE tasks
-                    SET status = 'blocked',
-                        lease_until = NULL,
-                        version = version + 1,
-                        updated_at = ?
-                    WHERE id = ?
-                      AND version = ?
-                      AND status NOT IN ('done', 'cancelled', 'canceled', 'archived')
-                      AND NOT (
-                          status = 'working'
-                          AND claimed_by IS NOT NULL
-                          AND TRIM(claimed_by) != ''
-                          AND claimed_by != ?
-                          AND (lease_until IS NULL OR TRIM(lease_until) = '' OR lease_until >= ?)
-                      )
-                    """,
-                    (tx_now, task_id, expected_version, agent, tx_now),
-                )
-
-            if cur.rowcount != 1:
-                raise PermissionError(
-                    f"Concurrent modification detected on task '{task_id}' (expected version {expected_version})."
-                )
-
-            payload_json = json.dumps({"reason": reason})
-            conn.execute(
-                """
-                INSERT INTO task_events (task_id, event_type, agent, payload, timestamp)
-                VALUES (?, 'blocked', ?, ?, ?)
-                """,
-                (task_id, agent, payload_json, tx_now),
-            )
+            self._build_fail_task_sql(conn, task, tx_now, agent, expected_version)
+            payload_dict: Dict[str, Any] = {"reason": reason}
+            self._record_closure_receipt(task, "blocked", receipt, payload_dict)
+            payload_json = json.dumps(payload_dict)
+            conn.execute("INSERT INTO task_events (task_id, event_type, agent, payload, timestamp) VALUES (?, 'blocked', ?, ?, ?)", (task_id, agent, payload_json, tx_now))
             return [(task_id, "task_blocked", agent, "failed", payload_json)]
 
         self._run_coupled_queue_audit_tx(_queue_fn, now=now)
@@ -2948,3 +2960,268 @@ Add task details and acceptance criteria here.
                 finally:
                     staging_path.unlink(missing_ok=True)
                 return {"archived_count": len(records), "archive_path": str(self.friction_archive_path)}
+
+    @staticmethod
+    def _find_escalation_pkg_root(repo_root: Path, clean: str) -> Path:
+        """Locate the nearest nested package manifest root within repo_root for scope_path."""
+        probe = (repo_root / clean).resolve()
+        if not probe.is_relative_to(repo_root):
+            return repo_root
+        cur = probe if probe.is_dir() else probe.parent
+        while cur != repo_root and cur.is_relative_to(repo_root):
+            if any((cur / m).is_file() for m in ("pyproject.toml", "package.json", "Cargo.toml", "go.mod")):
+                return cur
+            cur = cur.parent
+        return repo_root
+
+    def _escalation_live_fan_in(self, scope_path: str) -> int:
+        """Compute live fan-in / blast radius for scope_path from cache or package topology."""
+        clean = str(scope_path or "").strip().replace("\\", "/").lstrip("./")
+        if not clean:
+            return 0
+        cache_path = self.rig_dir / "topology_cache.json"
+        if cache_path.is_file() and not _is_link_or_junction(cache_path):
+            try:
+                adj = json.loads(cache_path.read_text(encoding="utf-8")).get("adj") or {}
+                if isinstance(adj, Mapping) and adj:
+                    return sum(1 for deps in adj.values() if isinstance(deps, Sequence) and clean in deps)
+            except (OSError, ValueError):
+                pass
+        repo_root = self.rig_dir.parent.resolve()
+        pkg_root = self._find_escalation_pkg_root(repo_root, clean)
+        from stigmerig.topology import build_polyglot_topology, get_module_blast_radius
+
+        graph, _ = build_polyglot_topology(pkg_root)
+        try:
+            rel_key = (repo_root / clean).resolve().relative_to(pkg_root.resolve()).as_posix()
+        except ValueError:
+            rel_key = clean
+        return len(get_module_blast_radius(graph, rel_key)) if rel_key in set(graph.nodes()) else 0
+
+    def list_escalation_precedents(
+        self,
+        *,
+        scope_glob: Optional[str] = None,
+        decision_class: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        """List recorded escalation precedents ordered newest-first without mutating state."""
+        self._ensure_queue_ready()
+        with self.get_queue_conn() as conn:
+            has_tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='escalation_precedents'"
+            ).fetchone()
+            if not has_tbl:
+                return []
+            clauses: List[str] = []
+            params: List[Any] = []
+            if scope_glob:
+                clauses.append("scope_glob = ?")
+                params.append(scope_glob)
+            if decision_class:
+                clauses.append("decision_class = ?")
+                params.append(decision_class)
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            params.append(max(1, int(limit)))
+            rows = conn.execute(
+                f"SELECT * FROM escalation_precedents {where} ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def _check_escalation_guards(
+        self,
+        task_id: str,
+        scope_glob: str,
+        disposition: str,
+        identity: Tuple[str, Sequence[str]],
+        eff: Mapping[str, Any],
+    ) -> Optional[str]:
+        """Enforce disposition enum, Separation of Duties, and CODEOWNERS team delegation."""
+        norm_principal, groups = identity
+        valid = ("approve_once", "approve_and_delegate_scope", "reject_always_ask", "rollback")
+        if disposition not in valid:
+            raise ValueError(f"Invalid escalation disposition {disposition!r}; must be in {valid}")
+        if not scope_glob.strip() or not scope_glob.isprintable():
+            raise ValueError("scope_glob must be a non-empty printable string")
+        task = self.get_task(task_id) if task_id and task_id != "PREFLIGHT" else None
+        if task and self._matches_intentional_friction(task, [scope_glob]):
+            if _is_self_approval(task.get("claimed_by"), norm_principal):
+                raise PermissionError(f"Separation of Duties: {norm_principal} cannot self-approve high-friction escalation")
+        owners = match_codeowners(scope_glob, eff.get("codeowners") or ())
+        if disposition == "approve_and_delegate_scope" and owners:
+            allowed = set(owners)
+            if not ({norm_principal, *groups} & allowed):
+                raise PermissionError(f"CODEOWNERS sign-off required by one of {sorted(allowed)}")
+        return ",".join(owners) if owners else None
+
+    def _persist_escalation_precedent(
+        self,
+        row: Tuple[Any, ...],
+        payload_str: str,
+        now: str,
+    ) -> str:
+        """Atomically insert escalation_precedents row and matching WORM audit record."""
+        row_id, _, task_id, _, _, _, disp, _, norm_p = row[:9]
+        with self.get_queue_conn() as init_c:
+            self._ensure_escalation_precedents_table(init_c)
+            init_c.commit()
+
+        def _queue_fn(conn: sqlite3.Connection, tx_now: str) -> List[Tuple[str, str, str, str, str]]:
+            prev = conn.execute("SELECT entry_hash FROM audit_db.audit_log ORDER BY id DESC LIMIT 1").fetchone()
+            prev_h = prev["entry_hash"] if prev else GENESIS_HASH
+            p_h = hashlib.sha256(payload_str.encode("utf-8")).hexdigest()
+            exp_h = hashlib.sha256(f"{tx_now}:{task_id}:escalation_{disp}:{norm_p}:{disp}:{p_h}:{prev_h}".encode("utf-8")).hexdigest()
+            conn.execute(
+                """INSERT INTO escalation_precedents (
+                    id, schema_version, task_id, scope_glob, decision_class, proposed_action,
+                    disposition, rationale, principal, required_approver_group, policy_sha256,
+                    expires_at, created_at, audit_hash
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (*row, tx_now, exp_h),
+            )
+            return [(task_id, f"escalation_{disp}", norm_p, disp, payload_str)]
+
+        _, hashes = self._run_coupled_queue_audit_tx(_queue_fn, now=now)
+        return hashes[0] if hashes else ""
+
+    def record_escalation_resolution(
+        self,
+        task_id: str,
+        scope_glob: str,
+        disposition: str,
+        principal: str,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """Record an operator escalation precedent and commit coupled WORM audit entry."""
+        self._validate_task_id(task_id)
+        self._ensure_queue_ready()
+        self._ensure_audit_ready()
+        eff = load_effective_escalation_policy(self.rig_dir, policy_chain=kwargs.get("policy_chain"))
+        norm_p, groups = resolve_verified_principal(principal, eff)
+        d_cls = str(kwargs.get("decision_class") or "general").strip() or "general"
+        p_act = str(kwargs.get("proposed_action") or "proceed").strip() or "proceed"
+        rat = str(kwargs.get("rationale") or "Operator resolution").strip() or "Operator resolution"
+        derived_grp = self._check_escalation_guards(task_id, scope_glob, disposition, (norm_p, groups), eff)
+        req_grp = kwargs.get("required_approver_group") or derived_grp
+        now = utc_now_iso()
+        exp_days = max(1, int(kwargs.get("expires_days") or eff.get("default_expires_days", 60)))
+        exp_at = (datetime.datetime.strptime(now, "%Y-%m-%dT%H:%M:%SZ") + datetime.timedelta(days=exp_days)).strftime("%Y-%m-%dT%H:%M:%SZ") if disposition == "approve_and_delegate_scope" else None
+        row_id = f"ESC-{uuid.uuid4().hex[:12]}"
+        payload = json.dumps({"scope_glob": scope_glob, "decision_class": d_cls, "disposition": disposition, "principal": norm_p})
+        audit_hash = self._persist_escalation_precedent(
+            (row_id, SCHEMA_VERSION, task_id, scope_glob, d_cls, p_act, disposition, rat, norm_p, req_grp, eff["policy_sha256"], exp_at),
+            payload,
+            now,
+        )
+        return {
+            "ok": True, "id": row_id, "schema_version": SCHEMA_VERSION, "task_id": task_id,
+            "scope_glob": scope_glob, "decision_class": d_cls, "disposition": disposition,
+            "principal": norm_p, "required_approver_group": req_grp, "policy_sha256": eff["policy_sha256"],
+            "expires_at": exp_at, "created_at": now, "audit_hash": audit_hash,
+        }
+
+    def check_escalation_requirement(
+        self,
+        scope_path: str,
+        task_tags: Sequence[str] = (),
+        decision_class: str = "general",
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """Determine effective escalation band factoring policy chain, precedents, CODEOWNERS, and fan-in drift."""
+        eff = load_effective_escalation_policy(self.rig_dir, policy_chain=kwargs.get("policy_chain"))
+        raw_fan_in = kwargs.get("current_fan_in")
+        fan_in = int(raw_fan_in) if raw_fan_in is not None else self._escalation_live_fan_in(scope_path)
+        precedents = self.list_escalation_precedents(decision_class=decision_class, limit=250)
+        query = EscalationQuery(
+            scope_path=scope_path,
+            task_tags=tuple(task_tags),
+            decision_class=decision_class,
+            current_fan_in=fan_in,
+            codeowners_rules=eff.get("codeowners") or (),
+        )
+        band = resolve_escalation_band(query, eff, precedents)
+        max_fan = int(eff.get("max_delegated_fan_in", 5))
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "band": band,
+            "scope_path": scope_path,
+            "decision_class": decision_class,
+            "current_fan_in": fan_in,
+            "max_delegated_fan_in": max_fan,
+            "fan_in_demoted": fan_in > max_fan,
+            "codeowners": list(match_codeowners(scope_path, eff.get("codeowners") or ())),
+            "policy_sha256": eff["policy_sha256"],
+        }
+
+    def promote_escalation_scope(
+        self,
+        scope_glob: str,
+        decision_class: str,
+        principal: str,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """Promote scope to delegated_auto after threshold consistent approvals without reject or fan-in drift."""
+        eff = load_effective_escalation_policy(self.rig_dir, policy_chain=kwargs.get("policy_chain"))
+        norm_principal, groups = resolve_verified_principal(principal, eff)
+        owners = match_codeowners(scope_glob, eff.get("codeowners") or ())
+        if owners and not ({norm_principal, *groups} & set(owners)):
+            raise PermissionError(f"CODEOWNERS owning-team delegation required ({sorted(set(owners))})")
+        req_n = max(int(eff.get("approval_threshold", 3)), int(kwargs.get("min_approvals") or eff.get("approval_threshold", 3)))
+        fan_in = self._escalation_live_fan_in(scope_glob) if kwargs.get("current_fan_in") is None else int(kwargs["current_fan_in"])
+        if fan_in > int(eff.get("max_delegated_fan_in", 5)):
+            return {"ok": False, "promoted": False, "approval_count": 0, "required_approvals": req_n, "reason": f"Fan-in drift ({fan_in} > {eff.get('max_delegated_fan_in', 5)}) blocks promotion"}
+        streak = 0
+        for row in self.list_escalation_precedents(scope_glob=scope_glob, decision_class=decision_class, limit=250):
+            disp = str(row.get("disposition") or "")
+            if disp in ("reject_always_ask", "rollback"):
+                break
+            if disp in ("approve_once", "approve_and_delegate_scope"):
+                streak += 1
+        if streak < req_n:
+            return {"ok": False, "promoted": False, "approval_count": streak, "required_approvals": req_n, "reason": f"Need {req_n} unbroken approvals (found {streak})"}
+        rec = self.record_escalation_resolution(
+            task_id=str(kwargs.get("task_id") or "PREFLIGHT"),
+            scope_glob=scope_glob,
+            disposition="approve_and_delegate_scope",
+            principal=norm_principal,
+            decision_class=decision_class,
+            rationale=str(kwargs.get("rationale") or f"Promoted after {streak} consistent approvals"),
+            expires_days=kwargs.get("expires_days") or eff.get("default_expires_days", 60),
+            policy_chain=kwargs.get("policy_chain"),
+        )
+        return {"ok": True, "promoted": True, "approval_count": streak, "required_approvals": req_n, **rec}
+
+    def simulate_escalation_policy(
+        self,
+        scope_glob: str,
+        decision_class: str = "general",
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """Dry-run read-only simulation of effective escalation band with zero DB mutations."""
+        res = self.check_escalation_requirement(
+            scope_glob,
+            task_tags=kwargs.get("task_tags") or (),
+            decision_class=decision_class,
+            current_fan_in=kwargs.get("current_fan_in"),
+            policy_chain=kwargs.get("policy_chain"),
+        )
+        matching = self.list_escalation_precedents(scope_glob=scope_glob, decision_class=decision_class, limit=250)
+        return {**res, "dry_run": True, "matching_precedents": len(matching)}
+
+    def export_escalation_precedents(
+        self,
+        *,
+        scope_glob: Optional[str] = None,
+        as_jsonl: bool = False,
+    ) -> Any:
+        """Export versioned escalation_precedents rows (list of dicts or schema_version=1 JSONL)."""
+        eff = load_effective_escalation_policy(self.rig_dir)
+        repo_id = sanitize_repo_id(None, self.rig_dir.parent.name, override=eff.get("repo_id"))
+        rows = [
+            {**row, "schema_version": SCHEMA_VERSION, "repo_id": repo_id}
+            for row in self.list_escalation_precedents(scope_glob=scope_glob, limit=1000)
+        ]
+        if as_jsonl:
+            return "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + ("\n" if rows else "")
+        return rows

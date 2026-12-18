@@ -27,7 +27,13 @@
     pendingMove: null,
     sseSource: null,
     sseBackoffMs: 1000,
-    fallbackTimer: null
+    fallbackTimer: null,
+    needsYouEtag: '',
+    needsYouData: null,
+    pressScope: 'front_page',
+    pressTargetId: null,
+    pressEtags: {},
+    pressCache: {}
   };
 
   let toastTimer = null;
@@ -377,54 +383,311 @@
     COLUMNS.forEach(col => board.appendChild(createColumnSection(col)));
   }
 
+  function renderOversightEmpty(board, title, subtitle) {
+    const box = document.createElement('div');
+    box.className = 'oversight-empty';
+    const h = document.createElement('h3');
+    h.textContent = title;
+    const p = document.createElement('p');
+    p.textContent = subtitle;
+    box.append(h, p);
+    board.appendChild(box);
+  }
+
+  function buildGateBadgesRow(gates) {
+    const row = document.createElement('div');
+    row.className = 'gate-badges-row';
+    const g = gates || {};
+    ['secrets', 'traps', 'health_diff', 'test_lock', 'evidence_attached'].forEach(k => {
+      const ok = Boolean(g[k]);
+      const span = document.createElement('span');
+      span.className = `gate-badge ${ok ? 'pass' : 'miss'}`;
+      span.textContent = `${k.replace('_attached', '')}: ${ok ? 'PASS' : 'MISS'}`;
+      row.appendChild(span);
+    });
+    return row;
+  }
+
+  function buildTriageCardTop(item) {
+    const top = document.createElement('div');
+    top.className = 'triage-card-top';
+    const idEl = document.createElement('span');
+    idEl.className = 'card-id';
+    idEl.textContent = item.task_id;
+    const pills = document.createElement('div');
+    pills.className = 'triage-pills';
+    const ws = document.createElement('span');
+    ws.className = `wait-pill ${item.wait_state === 'waiting_human' ? 'urgent' : ''}`;
+    ws.textContent = item.wait_state || item.status;
+    pills.appendChild(ws);
+    if (item.risk && item.risk.high_friction) {
+      const hf = document.createElement('span');
+      hf.className = 'tag-chip risk';
+      hf.textContent = 'HIGH FRICTION';
+      pills.appendChild(hf);
+    }
+    top.append(idEl, pills);
+    return top;
+  }
+
+  function buildTriageCardSummary(item) {
+    const summary = document.createElement('div');
+    summary.className = 'triage-summary';
+    const titleEl = document.createElement('strong');
+    titleEl.textContent = item.title || item.task_id;
+    const sumText = document.createElement('p');
+    sumText.textContent = item.summary || '';
+    summary.append(titleEl, sumText);
+    const tradeoffs = Array.isArray(item.tradeoffs) ? item.tradeoffs.slice(0, 3) : [];
+    if (tradeoffs.length) {
+      const ul = document.createElement('ul');
+      ul.className = 'tradeoff-list';
+      tradeoffs.forEach(t => {
+        const li = document.createElement('li');
+        li.textContent = t;
+        ul.appendChild(li);
+      });
+      summary.appendChild(ul);
+    }
+    return summary;
+  }
+
+  async function submitNeedsYouResolve(taskId, scopeGlob, disposition, errEl) {
+    try {
+      const res = await postJSON('/api/needs-you/resolve', {
+        task_id: taskId,
+        scope_glob: scopeGlob || '',
+        disposition,
+        decision_class: 'general',
+        rationale: 'Resolved via UI',
+        principal: 'human:operator'
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        const msg = err.error || `Resolve failed (${res.status})`;
+        if (errEl) { errEl.textContent = msg; errEl.classList.remove('hidden'); }
+        toast(msg);
+        return false;
+      }
+      if (errEl) errEl.classList.add('hidden');
+      toast(`Resolved ${taskId} (${disposition})`);
+      await Promise.all([fetchNeedsYou(), fetchTasks()]);
+      return true;
+    } catch (e) {
+      const msg = `Network error: ${e.message}`;
+      if (errEl) { errEl.textContent = msg; errEl.classList.remove('hidden'); }
+      toast(msg);
+      return false;
+    }
+  }
+
+  function buildTriageActionFooter(item, errEl) {
+    const touched = (item.diff && Array.isArray(item.diff.touched_files)) ? item.diff.touched_files : [];
+    const scopeGlob = touched[0] || `task:${item.task_id}`;
+    const footer = document.createElement('div');
+    footer.className = 'triage-actions';
+    footer.dataset.taskId = item.task_id;
+    const approveBtn = document.createElement('button');
+    approveBtn.type = 'button';
+    approveBtn.className = 'btn-primary';
+    approveBtn.dataset.action = 'approve-once';
+    approveBtn.textContent = 'Approve Once';
+    approveBtn.addEventListener('click', () => submitNeedsYouResolve(item.task_id, scopeGlob, 'approve_once', errEl));
+    const rejectBtn = document.createElement('button');
+    rejectBtn.type = 'button';
+    rejectBtn.className = 'btn-ghost';
+    rejectBtn.dataset.action = 'reject-always-ask';
+    rejectBtn.textContent = 'Reject';
+    rejectBtn.addEventListener('click', () => submitNeedsYouResolve(item.task_id, scopeGlob, 'reject_always_ask', errEl));
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'btn-ghost';
+    copyBtn.dataset.action = 'copy-cli';
+    copyBtn.textContent = 'Copy CLI';
+    copyBtn.addEventListener('click', () => {
+      const cmd = item.suggested_cli || `stigmerig task approve --id ${item.task_id} --verifier human:operator`;
+      navigator.clipboard?.writeText(cmd).catch(() => {});
+      toast(`Copied CLI for ${item.task_id}`);
+    });
+    const inspectBtn = document.createElement('button');
+    inspectBtn.type = 'button';
+    inspectBtn.className = 'btn-ghost';
+    inspectBtn.textContent = 'Inspect';
+    inspectBtn.addEventListener('click', () => selectTask(item.task_id));
+    footer.append(approveBtn, rejectBtn, copyBtn, inspectBtn);
+    return footer;
+  }
+
+  function buildTriageCard(item) {
+    const card = document.createElement('article');
+    card.className = `triage-card${item.risk && item.risk.high_friction ? ' high-friction' : ''}`;
+    card.dataset.taskId = item.task_id;
+    const errEl = document.createElement('div');
+    errEl.className = 'resolve-error hidden';
+    const footer = buildTriageActionFooter(item, errEl);
+    card.append(buildTriageCardTop(item), buildTriageCardSummary(item), buildGateBadgesRow(item.gates), errEl, footer);
+    return card;
+  }
+
+  function renderNeedsYouView(board) {
+    board.className = 'board oversight-view';
+    delete board.dataset.ready;
+    board.replaceChildren();
+    const data = state.needsYouData;
+    const items = (data && Array.isArray(data.items)) ? data.items : [];
+    const hdr = document.createElement('div');
+    hdr.className = 'oversight-header';
+    const h2 = document.createElement('h2');
+    h2.textContent = `Needs You (${items.length})`;
+    const sub = document.createElement('span');
+    sub.className = 'mono';
+    sub.textContent = data ? `waiting_human=${data.waiting_human_count || 0} | review=${data.review_count || 0} | blocked=${data.blocked_count || 0}` : 'Loading...';
+    hdr.append(h2, sub);
+    board.appendChild(hdr);
+    if (!items.length) {
+      renderOversightEmpty(board, 'All Clear', 'No tasks require human decision or escalation review.');
+      return;
+    }
+    const grid = document.createElement('div');
+    grid.className = 'triage-grid';
+    items.forEach(item => grid.appendChild(buildTriageCard(item)));
+    board.appendChild(grid);
+  }
+
+  function buildPressNav() {
+    const nav = document.createElement('div');
+    nav.className = 'breadcrumb-bar';
+    const fpBtn = document.createElement('button');
+    fpBtn.type = 'button';
+    fpBtn.className = `btn-ghost${state.pressScope === 'front_page' ? ' active' : ''}`;
+    fpBtn.textContent = 'Front Page';
+    fpBtn.addEventListener('click', () => { state.pressScope = 'front_page'; state.pressTargetId = null; fetchPress(); });
+    nav.appendChild(fpBtn);
+    if (state.pressScope !== 'front_page' && state.pressTargetId) {
+      const sep = document.createElement('span');
+      sep.textContent = ' / ';
+      const cur = document.createElement('span');
+      cur.className = 'mono';
+      cur.textContent = `${state.pressScope}: ${state.pressTargetId}`;
+      nav.append(sep, cur);
+    }
+    return nav;
+  }
+
+  function buildPressPostSummaryCard(p) {
+    const card = document.createElement('article');
+    card.className = 'press-card clickable';
+    const t = document.createElement('strong');
+    t.textContent = `${p.task_id}: ${p.title} [${p.status}]`;
+    const s = document.createElement('p');
+    s.textContent = p.summary || '';
+    card.append(t, s);
+    card.addEventListener('click', () => { state.pressScope = 'post'; state.pressTargetId = p.task_id; fetchPress(); });
+    return card;
+  }
+
+  function renderPressFrontPage(deck, digest) {
+    const head = document.createElement('div');
+    head.className = 'press-headline';
+    const hc = digest.headline_counts || {};
+    head.textContent = `${digest.repo_id || 'local'} • Visible ${hc.visible_tasks || 0} • Epics ${hc.epics || 0} • Needs You ${digest.needs_you_count || 0}`;
+    deck.appendChild(head);
+    (digest.journals || []).forEach(j => {
+      const card = document.createElement('article');
+      card.className = 'press-card clickable';
+      const t = document.createElement('strong');
+      t.textContent = `${j.epic_id}: ${j.title}`;
+      const c = document.createElement('span');
+      c.className = 'mono';
+      const jc = j.counts || {};
+      c.textContent = `done=${jc.done || 0}/${jc.total || 0} | review=${jc.review || 0} | waiting_human=${jc.waiting_human || 0}`;
+      card.append(t, c);
+      card.addEventListener('click', () => { state.pressScope = 'journal'; state.pressTargetId = j.epic_id; fetchPress(); });
+      deck.appendChild(card);
+    });
+    (digest.unassigned_posts || []).forEach(p => deck.appendChild(buildPressPostSummaryCard(p)));
+  }
+
+  function renderPressPostDetail(deck, digest) {
+    const card = document.createElement('article');
+    card.className = 'press-card';
+    const t = document.createElement('strong');
+    t.textContent = `${digest.task_id}: ${digest.title} [${digest.status}]`;
+    const s = document.createElement('p');
+    s.textContent = digest.summary || '';
+    const audBtn = document.createElement('button');
+    audBtn.type = 'button';
+    audBtn.className = 'btn-ghost';
+    audBtn.textContent = `WORM Audit${digest.audit_hash ? ` (${digest.audit_hash.slice(0, 10)})` : ''}`;
+    audBtn.addEventListener('click', () => {
+      selectTask(digest.task_id);
+      document.querySelector('.tab-btn[data-tab="audit"]')?.click();
+    });
+    card.append(t, s, buildGateBadgesRow(digest.gate_receipt), audBtn);
+    deck.appendChild(card);
+  }
+
+  function renderPressView(board) {
+    board.className = 'board oversight-view';
+    delete board.dataset.ready;
+    board.replaceChildren();
+    board.appendChild(buildPressNav());
+    const digest = state.pressCache[`${state.pressScope}:${state.pressTargetId || ''}`];
+    if (!digest) {
+      renderOversightEmpty(board, 'The Press', 'Loading digest...');
+      return;
+    }
+    const deck = document.createElement('div');
+    deck.className = 'press-deck';
+    if (digest.tier === 'front_page') renderPressFrontPage(deck, digest);
+    else if (digest.tier === 'journal') (digest.posts || []).forEach(p => deck.appendChild(buildPressPostSummaryCard(p)));
+    else renderPressPostDetail(deck, digest);
+    board.appendChild(deck);
+  }
+
+  function renderBoardColumn(col, items) {
+    const sec = document.getElementById(`col-${col.id}`);
+    const list = document.getElementById(`list-${col.id}`);
+    const cnt = document.getElementById(`count-${col.id}`);
+    const collapsedLbl = sec.querySelector('.collapsed-label');
+    const notice = document.getElementById(`notice-${col.id}`);
+    const isCol = Boolean(state.collapsed[col.id]);
+    sec.classList.toggle('collapsed', isCol);
+    list.classList.toggle('hidden', isCol);
+    if (collapsedLbl) collapsedLbl.classList.toggle('hidden', !isCol);
+    if (notice) notice.classList.toggle('hidden', isCol);
+    if (cnt) cnt.textContent = String(items.length);
+    const hdrTitle = sec.querySelector('.col-title');
+    const hdrBtn = sec.querySelector('.col-collapse-btn');
+    if (hdrTitle) hdrTitle.classList.toggle('hidden', isCol);
+    if (hdrBtn) hdrBtn.classList.toggle('hidden', isCol);
+    sec.querySelector('.col-header').style.flexDirection = isCol ? 'column' : '';
+    sec.querySelector('.col-title-wrap').style.flexDirection = isCol ? 'column' : '';
+    if (!isCol) reconcileList(list, items, col.id);
+    const showBtn = document.getElementById(`showall-${col.id}`);
+    if (showBtn) {
+      showBtn.classList.toggle('hidden', items.length <= TERMINAL_CAP);
+      showBtn.textContent = state.showAll[col.id] ? 'Cap 25' : `All (${items.length})`;
+    }
+  }
+
   function renderBoard() {
+    const board = document.getElementById('board');
+    if (board && state.view === 'needs-you') { renderNeedsYouView(board); return; }
+    if (board && state.view === 'press') { renderPressView(board); return; }
+    if (board && board.classList.contains('oversight-view')) {
+      board.className = 'board';
+      board.replaceChildren();
+    }
     ensureBoardColumns();
     const filtered = getFilteredTasks();
     const grouped = { todo: [], working: [], review: [], blocked: [], done: [], canceled: [] };
     filtered.forEach(t => grouped[normalizeColumn(t.status)].push(t));
-
     const activeIds = new Set(filtered.map(t => t.id));
     for (const k of state.cardCache.keys()) {
       if (!activeIds.has(k)) state.cardCache.delete(k);
     }
-
-    COLUMNS.forEach(col => {
-      const sec = document.getElementById(`col-${col.id}`);
-      const list = document.getElementById(`list-${col.id}`);
-      const cnt = document.getElementById(`count-${col.id}`);
-      const collapsedLbl = sec.querySelector('.collapsed-label');
-      const notice = document.getElementById(`notice-${col.id}`);
-      const isCol = Boolean(state.collapsed[col.id]);
-
-      sec.classList.toggle('collapsed', isCol);
-      list.classList.toggle('hidden', isCol);
-      if (collapsedLbl) collapsedLbl.classList.toggle('hidden', !isCol);
-      if (notice) notice.classList.toggle('hidden', isCol);
-      if (cnt) cnt.textContent = String(grouped[col.id].length);
-
-      const hdrTitle = sec.querySelector('.col-title');
-      const hdrBtn = sec.querySelector('.col-collapse-btn');
-      if (hdrTitle) hdrTitle.classList.toggle('hidden', isCol);
-      if (hdrBtn) hdrBtn.classList.toggle('hidden', isCol);
-      if (isCol) {
-        sec.querySelector('.col-header').style.flexDirection = 'column';
-        sec.querySelector('.col-title-wrap').style.flexDirection = 'column';
-      } else {
-        sec.querySelector('.col-header').style.flexDirection = '';
-        sec.querySelector('.col-title-wrap').style.flexDirection = '';
-      }
-
-      if (!isCol) {
-        reconcileList(list, grouped[col.id], col.id);
-      }
-      const showBtn = document.getElementById(`showall-${col.id}`);
-      if (showBtn) {
-        const total = grouped[col.id].length;
-        showBtn.classList.toggle('hidden', total <= TERMINAL_CAP);
-        showBtn.textContent = state.showAll[col.id] ? 'Cap 25' : `All (${total})`;
-      }
-    });
-
+    COLUMNS.forEach(col => renderBoardColumn(col, grouped[col.id]));
     updateBackpressureGauge(grouped.review.length, state.maxPendingReview);
     syncFilterChips();
   }
@@ -498,6 +761,47 @@
     });
   }
 
+  async function fetchNeedsYou() {
+    try {
+      const hdrs = state.needsYouEtag ? { 'If-None-Match': state.needsYouEtag } : {};
+      const res = await fetch('/api/needs-you', { headers: hdrs });
+      if (res.status === 304) return;
+      if (!res.ok) return;
+      state.needsYouEtag = res.headers.get('ETag') || '';
+      state.needsYouData = await res.json();
+      syncNeedsYouBadge(state.needsYouData.count, state.needsYouData.waiting_human_count);
+      if (state.view === 'needs-you') renderBoard();
+    } catch (_) {}
+  }
+
+  async function fetchPress() {
+    const scope = state.pressScope || 'front_page';
+    const tid = state.pressTargetId || '';
+    const key = `${scope}:${tid}`;
+    const q = tid ? `?scope=${encodeURIComponent(scope)}&id=${encodeURIComponent(tid)}` : `?scope=${encodeURIComponent(scope)}`;
+    try {
+      const hdrs = state.pressEtags[key] ? { 'If-None-Match': state.pressEtags[key] } : {};
+      const res = await fetch(`/api/press${q}`, { headers: hdrs });
+      if (res.status === 304) {
+        if (state.view === 'press') renderBoard();
+        return;
+      }
+      if (!res.ok) return;
+      state.pressEtags[key] = res.headers.get('ETag') || '';
+      state.pressCache[key] = await res.json();
+      if (state.view === 'press') renderBoard();
+    } catch (_) {}
+  }
+
+  function syncNeedsYouBadge(count, whCount) {
+    const badge = document.getElementById('needs-you-badge');
+    if (!badge) return;
+    const total = Number(count || 0);
+    badge.textContent = String(total);
+    badge.classList.toggle('hidden', total <= 0);
+    badge.classList.toggle('urgent', Number(whCount || 0) > 0);
+  }
+
   async function fetchTasks() {
     const btn = document.getElementById('refresh-btn');
     try {
@@ -508,6 +812,8 @@
       state.tasks = data;
       renderBoard();
       fetchTelemetrySummary();
+      if (state.view === 'needs-you') fetchNeedsYou();
+      if (state.view === 'press') fetchPress();
       if (state.session.capabilities && state.session.capabilities.agents) fetchAgents();
       if (btn) btn.textContent = 'Sync';
     } catch (_) {
@@ -529,6 +835,7 @@
       }
       if (wip) wip.textContent = String(d.active_wip ?? 0);
       if (fr) fr.textContent = String(d.friction_count ?? 0);
+      syncNeedsYouBadge(Number(d.waiting_human_count || 0) + Number(d.pending_review || 0), Number(d.waiting_human_count || 0));
       updateBackpressureGauge(Number(d.pending_review || 0), Number(d.max_pending_review || state.maxPendingReview));
     } catch (_) {}
   }
@@ -599,19 +906,20 @@
   }
 
   function bindGlobalChrome() {
+    const setViewBtn = (viewName, activeId) => {
+      state.view = viewName;
+      ['btn-view-tasks', 'btn-view-epics', 'btn-view-needs-you', 'btn-view-press'].forEach(id => {
+        document.getElementById(id)?.classList.toggle('active', id === activeId);
+      });
+      if (viewName === 'needs-you') fetchNeedsYou();
+      if (viewName === 'press') fetchPress();
+      renderBoard();
+    };
     document.getElementById('refresh-btn')?.addEventListener('click', fetchTasks);
-    document.getElementById('btn-view-tasks')?.addEventListener('click', () => {
-      state.view = 'task';
-      document.getElementById('btn-view-tasks').classList.add('active');
-      document.getElementById('btn-view-epics').classList.remove('active');
-      renderBoard();
-    });
-    document.getElementById('btn-view-epics')?.addEventListener('click', () => {
-      state.view = 'epic';
-      document.getElementById('btn-view-epics').classList.add('active');
-      document.getElementById('btn-view-tasks').classList.remove('active');
-      renderBoard();
-    });
+    document.getElementById('btn-view-tasks')?.addEventListener('click', () => setViewBtn('task', 'btn-view-tasks'));
+    document.getElementById('btn-view-epics')?.addEventListener('click', () => setViewBtn('epic', 'btn-view-epics'));
+    document.getElementById('btn-view-needs-you')?.addEventListener('click', () => setViewBtn('needs-you', 'btn-view-needs-you'));
+    document.getElementById('btn-view-press')?.addEventListener('click', () => setViewBtn('press', 'btn-view-press'));
     document.getElementById('btn-theme')?.addEventListener('click', () => {
       const cur = document.documentElement.dataset.theme || 'obsidian';
       const idx = state.themes.findIndex(t => t.id === cur);
@@ -659,6 +967,7 @@
     selectTask,
     onSelect: cb => state.selectListeners.push(cb),
     postJSON,
+    resolveNeedsYou: submitNeedsYouResolve,
     toast,
     setTheme,
     refresh: fetchTasks,

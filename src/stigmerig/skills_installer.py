@@ -14,8 +14,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 SKILL_PACKS: Dict[str, Tuple[str, ...]] = {
     "core": ("stigmerig",),
-    "workflows": ("stigmerig-plan-review", "stigmerig-sprint-batch", "stigmerig-retro"),
-    "all": ("stigmerig", "stigmerig-plan-review", "stigmerig-sprint-batch", "stigmerig-retro"),
+    "workflows": ("stigmerig-plan-review", "stigmerig-sprint-batch", "stigmerig-retro", "stigmerig-pushback"),
+    "all": ("stigmerig", "stigmerig-plan-review", "stigmerig-sprint-batch", "stigmerig-retro", "stigmerig-pushback"),
 }
 
 INSTALLABLE_CLIENTS: Dict[str, Dict[str, Any]] = {

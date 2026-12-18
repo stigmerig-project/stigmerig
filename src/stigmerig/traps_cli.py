@@ -256,6 +256,13 @@ def add_traps_parser(subparsers: Any) -> None:
         help="Regex matching mode (default: line)",
     )
     p_reg.add_argument(
+        "--ignore-comments",
+        action="store_true",
+        default=False,
+        dest="ignore_comments",
+        help="Mask source comments when evaluating this trap",
+    )
+    p_reg.add_argument(
         "--id",
         "--trap-id",
         dest="id",
@@ -642,6 +649,10 @@ def _run_traps_scan_with_rig(
     groups: Dict[Optional[Path], List[Path]] = {}
     for raw_target in raw_targets:
         target_p = Path(raw_target)
+        if not target_p.exists() and not target_p.is_absolute() and ws_root is not None:
+            ws_cand = ws_root / target_p
+            if ws_cand.exists():
+                target_p = ws_cand
         if not target_p.exists():
             raise FileNotFoundError(f"Scan path not found: {raw_target}")
         groups.setdefault(_resolve_scan_eff_root(target_p, ws_root), []).append(target_p)
@@ -765,6 +776,33 @@ def _run_freshness_cli(args: argparse.Namespace, rig_dir: Path) -> int:
     for path_str in stale:
         print(f"  [STALE] {path_str}")
     return 1 if failed else 0
+
+def _collect_duplicate_fixture_matches(
+    reg_path: Path,
+    pos_fixture: str,
+    created_id: str,
+) -> List[Dict[str, str]]:
+    """Return active existing traps whose regex matches pos_fixture."""
+    if not pos_fixture or not reg_path.exists():
+        return []
+    active = _traps_mod().load_promoted_traps(reg_path, include_candidates=True)
+    others = [
+        t for t in active
+        if str(t.get("trap_id") or t.get("id") or "") != created_id
+        and str(t.get("status") or "").lower() != "dismissed"
+    ]
+    if not others:
+        return []
+    hits = _traps_mod().audit_content_for_traps(pos_fixture, others)
+    seen: set[str] = set()
+    matches: List[Dict[str, str]] = []
+    for hit in hits:
+        tid = str(hit.get("trap_id") or "")
+        if tid and tid not in seen:
+            seen.add(tid)
+            matches.append({"id": tid, "title": str(hit.get("title") or "")})
+    return matches
+
 
 def run_traps_command(args: argparse.Namespace, rig_dir: Path) -> int:
     """Execute a `stigmerig traps` subcommand and return an exit status code."""
@@ -942,7 +980,20 @@ def run_traps_command(args: argparse.Namespace, rig_dir: Path) -> int:
             trap_id=args.id,
             registry_path=reg_path,
             enforce_prescriptive_remediation=(args.status == "promoted"),
+            ignore_comments=bool(getattr(args, "ignore_comments", False)),
         )
+        dup_matches = _collect_duplicate_fixture_matches(
+            reg_path,
+            args.positive_fixture,
+            str(entry.get("trap_id") or entry.get("id") or ""),
+        )
+        if dup_matches:
+            entry["duplicate_matches"] = dup_matches
+            summary = ", ".join(f"{m['id']} ({m['title']})" for m in dup_matches)
+            print(
+                f"[WARN] Positive fixture also matched by existing active trap(s): {summary}",
+                file=sys.stderr,
+            )
         print(json.dumps(entry, indent=2))
         return 0
 

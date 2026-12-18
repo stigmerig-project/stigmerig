@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import datetime
+import json
 import os
 from pathlib import Path
 import subprocess
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from stigmerig.rules import SCHEMA_VERSION
 
 _GIT_ENV_STRIP = frozenset({
     "GIT_DIR",
@@ -56,12 +60,17 @@ def _run_git_text(ws_root: Path, *git_args: str) -> str:
     return "\n".join(lines) if lines else ""
 
 
-def _normalize_git_paths(lines: Sequence[str]) -> List[str]:
-    """Deduplicate git path lines and skip internal StigmeRig/SQLite sidecar files."""
+def _normalize_git_paths(lines: Sequence[str], rel_prefix: str = "") -> List[str]:
+    """Deduplicate git path lines, strip nested sub-rig prefix, and skip StigmeRig internals."""
     seen: set[str] = set()
     out: List[str] = []
+    prefix_slash = f"{rel_prefix}/" if rel_prefix else ""
     for raw in lines:
         norm = raw.strip().replace("\\", "/").lstrip("/")
+        if prefix_slash:
+            if not norm.startswith(prefix_slash):
+                continue
+            norm = norm[len(prefix_slash):]
         if (
             not norm
             or norm in (".stigmerig", ".worktrees")
@@ -75,13 +84,28 @@ def _normalize_git_paths(lines: Sequence[str]) -> List[str]:
     return out
 
 
+def _resolve_git_rel_prefix(ws_root: Path) -> Optional[str]:
+    """Return POSIX prefix from git toplevel to ws_root, '' at root, or None outside git."""
+    if (ws_root / ".git").exists():
+        return ""
+    lines = _run_git_lines(ws_root, "rev-parse", "--show-toplevel")
+    if not lines:
+        return None
+    try:
+        rel = ws_root.resolve().relative_to(Path(lines[0].strip()).resolve()).as_posix()
+    except ValueError:
+        return None
+    return "" if rel == "." else rel
+
+
 def _collect_mode_paths(ws_root: Path, mode: str) -> Optional[List[str]]:
     """Collect relative POSIX file paths for changed/staged modes, or None on git failure."""
-    if not (ws_root / ".git").exists():
+    rel_prefix = _resolve_git_rel_prefix(ws_root)
+    if rel_prefix is None:
         return []
     if mode == "staged":
         lines = _run_git_lines(ws_root, "diff", "--no-ext-diff", "--cached", "--name-only", "--diff-filter=ACMR", "--", ".", *_GIT_EXCLUDES)
-        return None if lines is None else _normalize_git_paths(lines)
+        return None if lines is None else _normalize_git_paths(lines, rel_prefix)
     clean_env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
     try:
         proc = subprocess.run(
@@ -92,8 +116,13 @@ def _collect_mode_paths(ws_root: Path, mode: str) -> Optional[List[str]]:
         return None
     if proc.returncode != 0:
         return None
+    return _normalize_git_paths(_parse_porcelain_z(proc.stdout), rel_prefix)
+
+
+def _parse_porcelain_z(stdout: str) -> List[str]:
+    """Extract non-deleted file paths from git status --porcelain=v1 -z output."""
     raw_paths: List[str] = []
-    entries = proc.stdout.split("\x00")
+    entries = stdout.split("\x00")
     i = 0
     while i < len(entries):
         rec = entries[i]
@@ -106,7 +135,7 @@ def _collect_mode_paths(ws_root: Path, mode: str) -> Optional[List[str]]:
         if code[0] in ("R", "C") or code[1] in ("R", "C"):
             i += 1
         raw_paths.append(path_str)
-    return _normalize_git_paths(raw_paths)
+    return raw_paths
 
 
 def _is_link_or_sentinel(fpath: Path, ws_root: Path, pruned: set[str], sentinels: set[str]) -> bool:
@@ -499,6 +528,96 @@ def run_gate(
         "violations": all_viols,
         "next_action": _next_gate_action(ok, friction_matches),
     }
+
+
+def build_gate_receipt(
+    report: Mapping[str, Any],
+    *,
+    source: str = "fresh",
+    head_sha: str = "",
+    working_tree_digest: str = "",
+) -> Dict[str, Any]:
+    """Build a schema_version=1 gate receipt with provenance from a run_gate report."""
+    gates = report.get("gates") or {}
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "source": source,
+        "head_sha": head_sha,
+        "working_tree_digest": working_tree_digest,
+        "secrets": bool(gates.get("secrets", False)),
+        "traps": bool(gates.get("traps", False)),
+        "health_diff": bool(gates.get("health_diff", False)),
+        "test_lock": bool(gates.get("test_lock", False)),
+        "high_friction": bool(gates.get("high_friction", False)),
+        "scanned_files": int(report.get("scanned_files", 0)),
+        "checked_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+
+
+def _read_cached_gate_receipt(
+    cache_path: Path,
+    mode: str,
+    task_id: Optional[str],
+    head_sha: str,
+    tree_digest: str,
+) -> Optional[Dict[str, Any]]:
+    from stigmerig.db import _is_link_or_junction
+
+    if not cache_path.is_file() or _is_link_or_junction(cache_path):
+        return None
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    if (
+        raw.get("mode") == mode
+        and raw.get("task_id") == task_id
+        and raw.get("head_sha") == head_sha
+        and raw.get("working_tree_digest") == tree_digest
+        and raw.get("ok") is True
+        and isinstance(raw.get("receipt"), dict)
+    ):
+        receipt = dict(raw["receipt"])
+        receipt["source"] = "cache"
+        return receipt
+    return None
+
+
+def run_gate_cached(
+    rig_dir: Path | str,
+    *,
+    mode: str = "changed",
+    task_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Return a fresh or tree-SHA cached gate receipt for --gate-receipt auto."""
+    from stigmerig.db import _atomic_write_text, _is_link_or_junction
+    from stigmerig.gitops import compute_working_tree_digest
+
+    resolved_rig = Path(rig_dir).resolve()
+    ws_root = resolved_rig.parent.resolve()
+    head_sha, tree_digest = compute_working_tree_digest(ws_root) if (ws_root / ".git").exists() else ("", "")
+    cache_path = resolved_rig / "gate_cache.json"
+    if cached := _read_cached_gate_receipt(cache_path, mode, task_id, head_sha, tree_digest):
+        return cached
+    report = run_gate(resolved_rig, mode=mode, task_id=task_id)
+    receipt = build_gate_receipt(report, source="fresh", head_sha=head_sha, working_tree_digest=tree_digest)
+    if report.get("ok") and not _is_link_or_junction(cache_path):
+        _atomic_write_text(
+            cache_path,
+            json.dumps(
+                {
+                    "mode": mode,
+                    "task_id": task_id,
+                    "head_sha": head_sha,
+                    "working_tree_digest": tree_digest,
+                    "ok": True,
+                    "receipt": receipt,
+                }
+            ),
+        )
+    return receipt
 
 
 def add_gate_parser(subparsers: Any) -> argparse.ArgumentParser:

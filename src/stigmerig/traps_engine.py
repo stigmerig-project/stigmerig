@@ -1346,6 +1346,91 @@ def _is_rust_trap_mask_target(f_path: Optional[Path], target_globs: Sequence[str
     )
 
 
+_C_COMMENT_EXTS: frozenset[str] = frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".rs"})
+_HASH_COMMENT_EXTS: frozenset[str] = frozenset({".py"})
+_C_COMMENT_OR_STRING_RE: re.Pattern[str] = re.compile(
+    r'"(?:\\.|[^"\\\n])*"'
+    r"|'(?:\\.|[^'\\\n])*'"
+    r"|`(?:\\.|[^`\\])*`"
+    r"|//[^\n]*"
+    r"|/\*[\s\S]*?\*/"
+)
+_PY_COMMENT_OR_STRING_RE: re.Pattern[str] = re.compile(
+    r'[rRbBfFuU]{0,2}(?:"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\')|#[^\n]*'
+)
+
+
+def _supports_comment_masking(suffix: str) -> bool:
+    s = suffix.lower()
+    return s in _C_COMMENT_EXTS or s in _HASH_COMMENT_EXTS
+
+
+def _mask_comment_match(match: re.Match[str], prefixes: Tuple[str, ...]) -> str:
+    tok = match.group(0)
+    if tok.startswith(prefixes):
+        return re.sub(r"[^\n]", " ", tok)
+    return tok
+
+
+def _mask_code_comments(content: str, suffix: str) -> str:
+    """Replace comments with spaces (preserving newlines and string literals) for supported languages."""
+    s = suffix.lower()
+    if s in _C_COMMENT_EXTS:
+        if "//" not in content and "/*" not in content:
+            return content
+        return _C_COMMENT_OR_STRING_RE.sub(lambda m: _mask_comment_match(m, ("//", "/*")), content)
+    if s in _HASH_COMMENT_EXTS:
+        if "#" not in content:
+            return content
+        return _PY_COMMENT_OR_STRING_RE.sub(lambda m: _mask_comment_match(m, ("#",)), content)
+    return content
+
+
+def _build_masked_trap_text(
+    content: str,
+    f_path: Optional[Path],
+    rust_cfg: bool,
+    strip_comments: bool,
+    view_cache: Dict[Tuple[bool, bool], Tuple[str, Optional[List[str]]]],
+) -> str:
+    """Compute and cache masked scan text for rust cfg(test) and/or comment-stripping."""
+    base_entry = view_cache.get((rust_cfg, False))
+    base_text = base_entry[0] if base_entry is not None else (_mask_rust_cfg_test_blocks(content) if rust_cfg else content)
+    if base_entry is None:
+        view_cache[(rust_cfg, False)] = (base_text, None)
+    if strip_comments and f_path is not None:
+        return _mask_code_comments(base_text, f_path.suffix)
+    return base_text
+
+
+def _select_trap_scan_view(
+    content: str,
+    lines: List[str],
+    f_path: Optional[Path],
+    trap: Mapping[str, Any],
+    view_cache: Dict[Tuple[bool, bool], Tuple[str, Optional[List[str]]]],
+) -> Tuple[str, Sequence[str]]:
+    """Return possibly masked (scan_content, scan_lines) for a single trap without mutating line numbers."""
+    raw_globs = trap.get("target_globs")
+    rust_cfg = _is_rust_trap_mask_target(f_path, raw_globs if isinstance(raw_globs, list) else ())
+    strip_comments = bool(trap.get("ignore_comments")) and f_path is not None and _supports_comment_masking(f_path.suffix)
+    if not rust_cfg and not strip_comments:
+        return content, lines
+
+    key = (rust_cfg, strip_comments)
+    cached = view_cache.get(key)
+    if cached is None:
+        text = _build_masked_trap_text(content, f_path, rust_cfg, strip_comments, view_cache)
+        cached = (text, lines if text == content else None)
+        view_cache[key] = cached
+
+    scan_text, scan_lines = cached
+    if str(trap.get("match_mode") or "line") != "multiline" and scan_lines is None:
+        scan_lines = scan_text.splitlines()
+        view_cache[key] = (scan_text, scan_lines)
+    return scan_text, (scan_lines if scan_lines is not None else lines)
+
+
 def _collect_single_trap_hits(
     trap: Mapping[str, Any],
     compiled: re.Pattern[str],
@@ -1399,8 +1484,7 @@ def audit_content_for_traps(
     violations: List[Dict[str, Any]] = []
     lines = content.splitlines()
     f_path = Path(file_path) if file_path else None
-    _masked_content: Optional[str] = None
-    _masked_lines: Optional[List[str]] = None
+    view_cache: Dict[Tuple[bool, bool], Tuple[str, Optional[List[str]]]] = {}
 
     for trap in traps:
         if len(violations) >= MAX_VIOLATIONS_PER_FILE:
@@ -1418,15 +1502,7 @@ def audit_content_for_traps(
         compiled = _safe_compile_trap_regex(str(trap.get("trigger_pattern") or ""), match_mode)
         if compiled is None:
             continue
-        if _is_rust_trap_mask_target(f_path, target_globs):
-            if _masked_content is None:
-                _masked_content = _mask_rust_cfg_test_blocks(content)
-            scan_content = _masked_content
-            if match_mode != "multiline" and _masked_lines is None:
-                _masked_lines = lines if _masked_content == content else _masked_content.splitlines()
-            scan_lines = _masked_lines if match_mode != "multiline" and _masked_lines is not None else lines
-        else:
-            scan_content, scan_lines = content, lines
+        scan_content, scan_lines = _select_trap_scan_view(content, lines, f_path, trap, view_cache)
         scan_ctx = (scan_content, scan_lines, content, lines, file_path)
         _collect_single_trap_hits(trap, compiled, match_mode, scan_ctx, violations)
 
@@ -1667,6 +1743,7 @@ def register_trap(
     trap_id: Optional[str] = None,
     registry_path: Optional[Path] = None,
     enforce_prescriptive_remediation: bool = False,
+    ignore_comments: bool = False,
 ) -> Dict[str, Any]:
     """Validate and register or deduplicate a trap invariant with lockfile protection."""
     target_path = resolve_traps_registry_path(registry_path)
@@ -1712,6 +1789,8 @@ def register_trap(
                     entry["target_globs"] = list(target_globs)
                 if match_mode != "line":
                     entry["match_mode"] = match_mode
+                if ignore_comments:
+                    entry["ignore_comments"] = True
                 if remediation:
                     _apply_remediation_in_place(entry, remediation, tier_a=tier_a)
                 data["traps"] = existing_traps
@@ -1771,6 +1850,8 @@ def register_trap(
             new_entry["target_globs"] = list(target_globs)
         if match_mode != "line":
             new_entry["match_mode"] = match_mode
+        if ignore_comments:
+            new_entry["ignore_comments"] = True
         if status == "promoted":
             new_entry["promoted_at"] = today
 
