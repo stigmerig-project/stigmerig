@@ -16,6 +16,8 @@ Each decision trades distributed complexity for deterministic local execution an
 - **Builder and Verifier Separation**: Closing reviewed tasks requires an independent verifier principal. Critical paths also require SHA-256 evidence.
 - **Zero-Dependency Loopback UI and Pluggable Themes**: Serves optional views on `127.0.0.1` via stdlib threads, local `.woff2` fonts, and Keyed DOM updates without Electron. Release builds compile screenshots via `scripts/build_ui_screenshots.py` with DOM leak checks.
 - **Bounded Waves and Review Backpressure**: Waves cap concurrency at 5 tasks. Setting `max_pending_review` throttles new claims before review queues flood.
+- **Structured Altitude Oversight (`Needs You` & `Press`)**: Derives `Front Page -> Journal -> Post` digests from structured `ClosureReceipt` fields in SQLite instead of maintaining stateful persona threads.
+- **Deterministic Preflight Pushback (`stigmerig-pushback`)**: Evaluates dependency cycles, blast radius, 48-hour git churn, active task overlaps, and high-friction checkpoints before edits start.
 
 ### Adapt
 
@@ -27,6 +29,7 @@ Each decision trades distributed complexity for deterministic local execution an
 - **Automated L0 and Skill Size Ceilings**: `stigmerig init --check` enforces line, token, and `SKILL.md` byte budgets (`--skills-dir`, `--max-skill-bytes`) before prompt bloat spreads.
 - **Archetype Model Tiering**: `rig.json` assigns stronger models to planning and flags overprovisioned leaf checks (`tier_overprovisioned_alert`).
 - **Scheduled Debt Eviction (`@remove-when`)**: `TRAP-EVG-001` tracks temporary shims and platform targets so obsolete compatibility code gets removed cleanly.
+- **Learned Escalation Precedents (`escalation_precedents`)**: Persists scope-level human resolutions with 60-day TTL decay, blast-radius (`fan-in > 5`) auto-demotion, monotonic `policy.lock.json` floors, and `CODEOWNERS` enforcement.
 
 ### Defer
 
@@ -46,7 +49,7 @@ Each decision trades distributed complexity for deterministic local execution an
 
 - **Stigmergy**: Pierre-Paul Grasse (1959, *Insectes Sociaux* `6(1)`) defined indirect coordination through shared environment state.
 - **Interpretable Context (`ICM`)**: Jake Van Clief and David McDermott ([arXiv:2603.16021](https://arxiv.org/abs/2603.16021 "paper")) formalized layered `AGENTS.md` and `CONTEXT.md` files.
-- **OpenRig**: Marcus Schwarz ([mvschwarz/openrig](https://github.com/mvschwarz/openrig "repo")) inspired `--rig-dir` isolation, workflow rails, and verification overhead ratios.
+- **OpenRig**: Marcus Schwarz ([mvschwarz/openrig](https://github.com/mvschwarz/openrig "repo")) inspired `--rig-dir` isolation, workflow rails, and verification overhead ratios. It also informed `Needs You` triage, tiered `Press` digests, learned escalation, and upward pushback.
 - **Verification Trap Baselines**: Cursor `pstack` ([SKILL.md](https://github.com/cursor/plugins/blob/main/pstack/skills/create-formal-verification-skill/SKILL.md "skill")) and [lacuna-research-mcp](https://github.com/tiptreesystems/lacuna-research-mcp "repo") informed trap baselines and normalized blocker harvesting.
 - **Deterministic Rails and Worktrees**: Anthropic ([Building Effective Agents](https://www.anthropic.com/research/building-effective-agents "essay")) and [affaan-m/ecc](https://github.com/affaan-m/ecc "repo") informed workflow rails and git worktree isolation.
 - **Friction Logs, L0 Ceilings, and Throwaway Migrations**: Kent C. Dodds (*Closing the Agentic Loop*) informed post-ship friction logs and L0 size caps. Justin Poehnelt (*Agent Migrations with ast-grep*) informed pairing throwaway migration skills with shrinking baselines.

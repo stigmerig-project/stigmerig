@@ -5,8 +5,17 @@
     "max_pending_review": 3,
     "tasks": [
       {
+        "id": "EPIC-100",
+        "title": "Payments Security & Oversight Sprint",
+        "priority": 5,
+        "tags": "epic",
+        "status": "working",
+        "agent": "orchestrator"
+      },
+      {
         "id": "API-101",
         "title": "Add idempotency key header validation",
+        "parent_id": "EPIC-100",
         "priority": 20,
         "tags": "api",
         "status": "todo"
@@ -14,6 +23,7 @@
       {
         "id": "API-102",
         "title": "Streamline WAL checkpoint batching",
+        "parent_id": "EPIC-100",
         "priority": 10,
         "tags": "perf,storage",
         "status": "working",
@@ -24,11 +34,15 @@
       {
         "id": "API-103",
         "title": "Harden CSRF origin checks on mutations",
+        "parent_id": "EPIC-100",
         "priority": 5,
         "tags": "security,ui",
         "status": "review",
         "agent": "worker-beta",
         "summary": "Enforced X-CSRF-Token validation, loopback Origin checks, and WORM Done protection.",
+        "tradeoffs": [
+          "Requires CSRF token header on loopback POST mutations; SSE streams validate token in query param"
+        ],
         "verification_cmd": "pytest tests/test_ui_server_and_lifecycle.py -q",
         "touched_paths": [
           "src/payments/csrf.py",
@@ -40,16 +54,18 @@
       },
       {
         "id": "API-104",
-        "title": "Investigate Windows pipe timeout edge case",
-        "priority": 30,
-        "tags": "reliability",
+        "title": "Confirm webhook HMAC rotation schedule",
+        "parent_id": "EPIC-100",
+        "priority": 12,
+        "tags": "reliability,human-hold",
         "status": "blocked",
         "agent": "worker-gamma",
-        "reason": "Waiting on synthetic CI pipe fixture confirmation"
+        "reason": "Waiting on operator sign-off for 30-day secret rotation window"
       },
       {
         "id": "API-105",
         "title": "Verify local font bundling and CSP headers",
+        "parent_id": "EPIC-100",
         "priority": 15,
         "tags": "ui",
         "status": "done",
@@ -83,6 +99,28 @@
         { "type": "wait_for_text", "selector": "#insp-body", "contains": "API-103 Security Context" },
         { "type": "click", "selector": "#btn-cmd" },
         { "type": "wait_for_selector", "selector": "#palette-overlay:not(.hidden)" }
+      ]
+    },
+    {
+      "id": "ui-needs-you",
+      "filename": "stigmerig-ui-needs-you.png",
+      "theme": "obsidian",
+      "viewport": [1440, 900],
+      "actions": [
+        { "type": "click", "selector": "#btn-view-needs-you" },
+        { "type": "wait_for_selector", "selector": ".triage-card[data-task-id=\"API-103\"]" },
+        { "type": "wait_for_text", "selector": "#board", "contains": "API-104" }
+      ]
+    },
+    {
+      "id": "ui-press",
+      "filename": "stigmerig-ui-press.png",
+      "theme": "daylight",
+      "viewport": [1440, 900],
+      "actions": [
+        { "type": "click", "selector": "#btn-view-press" },
+        { "type": "wait_for_selector", "selector": ".press-headline" },
+        { "type": "wait_for_text", "selector": ".press-deck", "contains": "EPIC-100" }
       ]
     }
   ]

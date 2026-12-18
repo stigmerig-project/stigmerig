@@ -33,6 +33,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from stigmerig.db import StigmeRigDB  # noqa: E402
+from stigmerig.rules import ClosureReceipt  # noqa: E402
 from stigmerig.leaks import DEFAULT_SECRET_PATTERNS  # noqa: E402
 from stigmerig.ui_server import create_ui_server  # noqa: E402
 
@@ -134,19 +135,34 @@ def _submit_synthetic_review(
         ev_file.parent.mkdir(parents=True, exist_ok=True)
         ev_file.write_text(str(task.get("evidence_text") or "# Evidence\n"), encoding="utf-8")
         ev_paths.append(str(rel_ev))
+    raw_tradeoffs = [str(t) for t in (task.get("tradeoffs") or ()) if str(t).strip()][:3]
+    summary = str(task.get("summary") or f"Review {tid}")
+    receipt = ClosureReceipt(
+        summary=summary,
+        tradeoffs=tuple(raw_tradeoffs),
+        closure_reason=str(task.get("closure_reason") or "no-follow-on"),
+        gate_receipt={"secrets": True, "traps": True, "health_diff": True, "test_lock": True},
+    )
     rig.submit_for_review(
         tid,
         agent,
-        summary=str(task.get("summary") or f"Review {tid}"),
+        summary=summary,
         verification_cmd=str(task.get("verification_cmd") or ""),
         touched_paths=[str(p) for p in (task.get("touched_paths") or ())],
         evidence_paths=ev_paths,
+        receipt=receipt,
     )
 
 
 def _seed_synthetic_task(rig: StigmeRigDB, rig_dir: Path, task: dict[str, Any]) -> None:
     tid = str(task["id"])
-    rig.create_task(tid, str(task["title"]), priority=int(task.get("priority", 100)), tags=task.get("tags"))
+    rig.create_task(
+        tid,
+        str(task["title"]),
+        parent_id=task.get("parent_id"),
+        priority=int(task.get("priority", 100)),
+        tags=task.get("tags"),
+    )
     status = str(task.get("status", "todo")).lower()
     agent = str(task.get("agent") or "worker-alpha")
     if status != "todo":

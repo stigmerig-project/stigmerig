@@ -30,8 +30,8 @@ StigmeRig runs locally on the Python 3.10+ standard library so multiple AI codin
 Install StigmeRig from GitHub with `pip` or `uv`:
 
 ```bash
-pip install "git+https://github.com/stigmerig-project/stigmerig.git@v0.3.3"
-uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v0.3.3"
+pip install "git+https://github.com/stigmerig-project/stigmerig.git@v0.3.4"
+uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v0.3.4"
 stigmerig --help
 ```
 
@@ -94,6 +94,14 @@ StigmeRig enforces operational security and concurrency invariants across all wo
 - **Forensic Worktree Retention**: When an action raises an exception, StigmeRig marks the task `blocked`. The runner retains the isolated worktree on disk for inspection.
 - **Coupled Queue-Audit Transactions**: Single-connection `ATTACH DATABASE` writes roll back `queue.db` and `audit.db` together on runtime exceptions. SQLite WAL mode keeps multi-file commits atomic per file during `SIGKILL` crashes or power loss.
 - **Cooperative Trust Boundary**: CLI flags such as `--agent` and `--verifier` enforce workflow separation across cooperative local agents.
+
+## v0.3.4 Release Notes
+
+StigmeRig `v0.3.4` updates public documentation, skills, policy references, and UI screenshots for the `v0.3.3` oversight suite:
+
+- **Core Skill Router Sync (`stigmerig`)**: Updates `stigmerig guide --topic` coverage to all `19` command groups (`pushback`, `press`, `escalation`) and documents preflight and digest steps.
+- **Public Docs & Policy Schemas**: Documents `Needs You` and `Press` controls in `docs/UI_AND_THEMING.md` and OpenRig updates in `docs/ARCHITECTURE_LINEAGE.md`. Adds `escalation_policy`, `policy.lock.json`, and environment variables to `README.md`.
+- **Refreshed Sanitized Screenshots**: Adds clean synthetic captures for the `Needs You` triage deck and 3-tier `Press` view alongside updated Apiary Daylight and Obsidian views.
 
 ## v0.3.3 Release Notes
 
@@ -191,10 +199,18 @@ stigmerig task claim --id TASK-001 --agent AgentAlpha --json
 
 ### 4. Submit Tasks for Asynchronous Review
 
-Agents submit completed work for review with SHA-256 verification evidence:
+Agents submit completed work for review with SHA-256 verification evidence and optional structured closure receipts:
 
 ```bash
-stigmerig task review --id TASK-001 --agent AgentAlpha --summary "Implemented auth feature" --evidence auth.py
+stigmerig task review --id TASK-001 --agent AgentAlpha --summary "Implemented auth feature" --evidence auth.py --tradeoff "Keeps 60s token cache TTL" --closure-reason no-follow-on --gate-receipt auto
+```
+
+Run deterministic preflight checks, tiered digests, and escalation simulations directly from the CLI:
+
+```bash
+stigmerig pushback check --paths src/auth.py --json
+stigmerig press --scope front_page --format markdown
+stigmerig escalation simulate --scope src/auth.py --decision-class security --json
 ```
 
 This transitions the task to `review`, clears the lease, and records SHA-256 evidence.
@@ -425,6 +441,9 @@ Environment variables configure default runtime resolution:
 - **`STIGMERIG_MODEL`**: Sets fallback foundation model attribution for `task review`, `task approve`, and `task done` audit payloads.
 - **`STIGMERIG_SEAT`**: Sets explicit seat attribution in completion audit payloads (falls back to `AGENT_SEAT` or agent prefix).
 - **`STIGMERIG_SWARM_NAME`**: Customizes git author and committer prefixes for `WorktreeManager` and `WaveRunner` commits.
+- **`STIGMERIG_POLICY_CHAIN`**: Comma-separated list of ordered enterprise escalation policy JSON files (`org -> team`) loaded before `.stigmerig/rig.json`.
+- **`STIGMERIG_VERIFIED_PRINCIPAL`**: Supplies an identity-verified principal string (`<kind>:<id>`) required when `require_verified_principal` is enabled.
+- **`STIGMERIG_TRUST_REPO_TRAPS`**: Set to `0` to skip auto-discovered `stigmerig.traps.json` and `.github/traps.json` while still honoring explicit `--registry` flags.
 
 ### Policy Configuration (`.stigmerig/rig.json`)
 
@@ -468,6 +487,8 @@ Workflow, scanner, and review settings also live in `.stigmerig/rig.json`:
 - **`plan_review.independence_mode`**: Select `zero_episode` (default zero-history auditor subagent), `cross_model` (independent round-2 model family), or `advisory`.
 - **`traps.registry_path`**: Point trap scans to a custom registry path instead of `.stigmerig/traps.json`.
 - **`scan` (`exclude_dirs`, `sentinel_filenames`, `ignore_files`) and `secrets.extra_patterns`**: Configure excluded directories, sentinel skip markers, ignored file paths, and extra secret regex rules.
+- **`escalation_policy` & `policy.lock.json`**: Configure `approval_threshold`, `default_expires_days` (default `60`), `max_delegated_fan_in` (default `5`), `require_verified_principal`, `immutable_tags`, `immutable_globs`, `always_ask_globs`, and `team_members`. Pair with `.stigmerig/policy.lock.json` (`floor_sha256`) and repo `CODEOWNERS` for monotonic enterprise floors.
+- **`mcp.blocked_dirs` & `mcp.sentinel_files`**: Restrict directories and sentinel markers blocked across `stigmerig mcp` reads and writes.
 
 Query live CLI capabilities and active `rig.json` policy on demand without initializing databases:
 
@@ -524,6 +545,10 @@ StigmeRig includes an optional, offline-first Kanban mission control served on `
 | Apiary Daylight (Board & Review Inspector) | Apiary Obsidian (Context & Command Palette) |
 | :---: | :---: |
 | ![Apiary Daylight Kanban Board](assets/stigmerig-ui-daylight.png) | ![Apiary Obsidian Command Palette](assets/stigmerig-ui-obsidian.png) |
+
+| Needs You Triage View | 3-Tier Press Digest View |
+| :---: | :---: |
+| ![Needs You Triage Cards](assets/stigmerig-ui-needs-you.png) | ![3-Tier Press Digests](assets/stigmerig-ui-press.png) |
 
 ```bash
 stigmerig ui --ensure --open

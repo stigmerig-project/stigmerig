@@ -42,13 +42,22 @@ Built-in presets live in `src/stigmerig/ui/themes.css` and `src/stigmerig/ui/the
 
 Required tokens: `--bg-base`, `--bg-chrome`, `--bg-column`, `--bg-card`, `--bg-card-hover`, `--bg-inset`, `--bg-elevated`, `--border-subtle`, `--border-strong`, `--border-accent`, `--ink-primary`, `--ink-secondary`, `--ink-muted`, `--accent`, `--accent-strong`, `--accent-soft`, `--accent-ink`, `--status-todo`, `--status-working`, `--status-review`, `--status-blocked`, `--status-done`, `--status-canceled`.
 
-## 4. Security and Governance Boundaries
+## 4. Altitude Oversight Views (`Needs You` & `Press`)
+
+The top navigation switcher includes two dedicated oversight tabs alongside `Tasks` and `Epics`:
+
+- **`Needs You` (`GET /api/needs-you`)**: Surfaces `review`, `blocked` + `human-hold`, and high-friction tasks as triage cards. Cards render `PASS`/`MISS` gate badges, recorded `tradeoffs`, `Copy CLI` fallbacks, and one-click `Approve Once` / `Reject` actions (`POST /api/needs-you/resolve`).
+- **`Press` (`GET /api/press`)**: Renders a 3-tier progress hierarchy (**Front Page** -> **Journal** -> **Post**) from structured closure receipts. Task posts link directly to their WORM Audit entries.
+- **Caching & Live Updates**: Both endpoints support weak `ETag` (`304 Not Modified`) polling alongside SSE invalidation events when tasks transition.
+
+## 5. Security and Governance Boundaries
 
 - **Loopback + CSRF + CSP**: Binds exclusively to `127.0.0.1`, validates loopback `Host`/`Origin` headers, enforces per-instance `X-CSRF-Token` on `POST`, and sends `script-src 'self'` with `frame-ancestors 'none'`.
 - **Safe Markdown Inspector**: Renders `Context.md` previews through a strict DOM node allowlist (`document.createElement` + `textContent`) with zero `innerHTML` injection.
 - **WORM `Done` Guard**: Board moves support `todo`, `blocked`, and `cancelled` transitions. Marking tasks `done` over HTTP returns `403`; operators must close work via `stigmerig task approve` with an independent `--verifier`.
+- **Escalation Resolution Controls (`POST /api/needs-you/resolve`)**: Enforces `X-CSRF-Token`, loopback origin, airgap rig allowlists, `STIGMERIG_VERIFIED_PRINCIPAL` checks when required, and separation-of-duties (`403` when the actor implemented the task).
 
-## 5. Extensible Sanitized Public Screenshots
+## 6. Extensible Sanitized Public Screenshots
 
 Public screenshots in `assets/` compile deterministically from synthetic fixtures via `scripts/build_ui_screenshots.py` and `scripts/ui_shots.json`:
 
