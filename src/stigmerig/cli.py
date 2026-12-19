@@ -146,6 +146,7 @@ def _validate_tags_and_escalation_args(args: argparse.Namespace) -> None:
         ("expires_days", 1, "positive integer (> 0)"),
         ("min_approvals", 1, "positive integer (> 0)"),
         ("fan_in", 0, "non-negative integer (>= 0)"),
+        ("min_entries", 0, "non-negative integer (>= 0)"),
     )
     for name, min_val, label in bounds:
         val = getattr(args, name, None)
@@ -235,10 +236,82 @@ def _validate_cli_init_flags(args: argparse.Namespace) -> None:
     check_flag = bool(getattr(args, "check", False))
     sync_flag = bool(getattr(args, "sync_icm", False))
     no_icm_flag = bool(getattr(args, "no_icm", False))
+    dry_run_flag = bool(getattr(args, "dry_run", False))
+    json_flag = bool(getattr(args, "json", False))
     if check_flag and sync_flag:
         raise ValueError("Cannot combine --check with --sync-icm")
     if no_icm_flag and (check_flag or sync_flag):
         raise ValueError("Cannot combine --no-icm with --check or --sync-icm")
+    if dry_run_flag and sync_flag:
+        raise ValueError("Cannot combine --dry-run with --sync-icm")
+    if dry_run_flag and check_flag:
+        raise ValueError("Cannot combine --dry-run with --check")
+    if json_flag and not dry_run_flag:
+        raise ValueError("--json requires --dry-run on init")
+
+
+def _validate_audit_witness_flags(args: argparse.Namespace) -> None:
+    """Validate conflicting and dependent flags on audit witness."""
+    has_verify = bool(getattr(args, "verify_path", None))
+    has_anchor = bool(getattr(args, "anchor_git_tag", None))
+    has_sign = bool(getattr(args, "sign", False))
+    if has_verify and (has_anchor or has_sign):
+        raise ValueError("--verify cannot be combined with --anchor-git-tag or --sign")
+    if has_sign and not has_anchor:
+        raise ValueError("--sign requires --anchor-git-tag on audit witness")
+    min_entries = getattr(args, "min_entries", None)
+    if min_entries is None:
+        return
+    if isinstance(min_entries, bool) or not isinstance(min_entries, int) or min_entries < 0:
+        raise ValueError("--min-entries must be a non-negative integer (>= 0)")
+    if not has_verify:
+        raise ValueError("--min-entries requires --verify on audit witness")
+
+
+def _validate_cli_model_and_audit_flags(args: argparse.Namespace, cmd: Optional[str], sub: Optional[str]) -> None:
+    """Validate STIGMERIG_MODEL fallback and audit log action/status delimiters."""
+    if cmd == "task" and sub in ("done", "review", "approve") and getattr(args, "model", None) is None:
+        if (env_m := os.environ.get("STIGMERIG_MODEL")) is not None and env_m != "" and (not env_m.strip() or _has_ctrl(env_m)):
+            raise ValueError("STIGMERIG_MODEL must not be empty, whitespace, or contain control characters")
+    if ":" in (getattr(args, "action", None) or "") or (cmd == "audit" and ":" in (getattr(args, "status", None) or "")):
+        raise ValueError("audit log --action and --status must not contain ':'")
+
+
+def _validate_audit_report_flags(args: argparse.Namespace) -> None:
+    """Reject empty or whitespace-only --require-control entries on audit report."""
+    reqs = getattr(args, "require_controls", None)
+    if reqs is None:
+        return
+    for item in reqs:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError("--require-control must not be empty or whitespace")
+
+
+def _validate_press_flags(args: argparse.Namespace) -> None:
+    """Reject --strict/--snapshot without --federate, invalid --min-repos, and --json with markdown."""
+    if getattr(args, "strict", False) and not getattr(args, "federate_rigs", None):
+        raise ValueError("--strict requires --federate on press")
+    if getattr(args, "snapshot", False) and not getattr(args, "federate_rigs", None):
+        raise ValueError("--snapshot requires --federate on press")
+    min_repos = getattr(args, "min_repos", None)
+    if min_repos is not None:
+        if not getattr(args, "snapshot", False) or not getattr(args, "strict", False):
+            raise ValueError("--min-repos requires --snapshot and --strict on press")
+        if isinstance(min_repos, bool) or not isinstance(min_repos, int) or min_repos < 1:
+            raise ValueError("--min-repos must be a positive integer")
+    if getattr(args, "json", False) and getattr(args, "format", "json") == "markdown":
+        raise ValueError("--json cannot be combined with --format markdown")
+
+
+def _validate_telemetry_bundle_flags(args: argparse.Namespace) -> None:
+    """Reject --min-entries without --verify-bundle or --verify-manifest on telemetry bundle."""
+    min_entries = getattr(args, "min_entries", None)
+    if min_entries is None:
+        return
+    if isinstance(min_entries, bool) or not isinstance(min_entries, int) or min_entries < 0:
+        raise ValueError("--min-entries must be a non-negative integer (>= 0)")
+    if getattr(args, "verify_bundle", None) is None and getattr(args, "verify_manifest", None) is None:
+        raise ValueError("--min-entries requires --verify-bundle or --verify-manifest")
 
 
 def _validate_cli_command_flags(args: argparse.Namespace) -> None:
@@ -247,11 +320,15 @@ def _validate_cli_command_flags(args: argparse.Namespace) -> None:
     cmd, sub = getattr(args, "command", None), getattr(args, "subcommand", None)
     if cmd == "init":
         _validate_cli_init_flags(args)
-    if cmd == "task" and sub in ("done", "review", "approve") and getattr(args, "model", None) is None:
-        if (env_m := os.environ.get("STIGMERIG_MODEL")) is not None and env_m != "" and (not env_m.strip() or _has_ctrl(env_m)):
-            raise ValueError("STIGMERIG_MODEL must not be empty, whitespace, or contain control characters")
-    if ":" in (getattr(args, "action", None) or "") or (cmd == "audit" and ":" in (getattr(args, "status", None) or "")):
-        raise ValueError("audit log --action and --status must not contain ':'")
+    elif cmd == "audit" and sub == "witness":
+        _validate_audit_witness_flags(args)
+    elif cmd == "audit" and sub == "report":
+        _validate_audit_report_flags(args)
+    elif cmd == "press":
+        _validate_press_flags(args)
+    elif cmd == "telemetry" and sub == "bundle":
+        _validate_telemetry_bundle_flags(args)
+    _validate_cli_model_and_audit_flags(args, cmd, sub)
 
 
 def _collect_cli_dir_checks(args: argparse.Namespace) -> list[tuple[str, Any]]:
@@ -592,6 +669,22 @@ def _add_telemetry_parser(subparsers: Any) -> None:
     p_tfric.add_argument("--archive", action="store_true", help="Rotate active entries to friction.archived.jsonl after export")
     p_tfric.add_argument("--output", default=None, help="Output file path")
     p_tfric.add_argument("--json", action="store_true", help="Emit structured JSON friction report instead of markdown")
+    p_tbud = telem_sub.add_parser("budget", help="Evaluate recorded token and USD spend against rig.json budgets")
+    p_tbud.add_argument("--json", action="store_true", help="Emit structured JSON budget verdict")
+    p_tbud.add_argument("--strict", action="store_true", default=False, help="Exit 1 on budget warning (downgrade) while preserving exit 2 on halt")
+    p_totel = telem_sub.add_parser("otel", help="Export OTLP-compatible GenAI semantic spans from task_usage")
+    p_totel.add_argument("--output", default=None, help="Output file path (prints JSON to stdout if omitted)")
+    p_totel.add_argument("--include-governance", action="store_true", default=False, help="Include stigmerig.mcp_rbac and stigmerig.audit_chain summary spans")
+    p_trbac = telem_sub.add_parser("rbac", help="Display read-only aggregate MCP RBAC allow/deny counters")
+    p_trbac.add_argument("--json", action="store_true", help="Emit structured JSON RBAC telemetry summary")
+    p_trbac.add_argument("--strict", action="store_true", default=False, help="Exit 1 when deny > 0 (for CI gates)")
+    p_tbund = telem_sub.add_parser("bundle", help="Export strictly redacted read-only governance evidence bundle")
+    p_tbund.add_argument("--output", default=None, help="Output file path (prints JSON to stdout if omitted)")
+    p_tbund.add_argument("--manifest", action="store_true", default=False, help="Emit compact deterministic integrity manifest instead of full bundle")
+    p_tbund.add_argument("--verify-manifest", default=None, dest="verify_manifest", help="Verify a governance bundle manifest JSON file against live rig state")
+    p_tbund.add_argument("--verify-bundle", default=None, dest="verify_bundle", help="Verify embedded content_sha256 of a saved governance bundle JSON file offline")
+    p_tbund.add_argument("--min-entries", type=int, default=None, dest="min_entries", help="Fail closed if audit entries are below this floor (requires --verify-bundle or --verify-manifest)")
+    p_tbund.add_argument("--json", action="store_true", help="Emit structured JSON governance bundle (default)")
 
 
 def _add_init_parser(subparsers: Any) -> None:
@@ -605,6 +698,9 @@ def _add_init_parser(subparsers: Any) -> None:
     p_init.add_argument("--max-tokens", type=int, default=None, help="Optional AGENTS.md max composite token budget when combined with --check")
     p_init.add_argument("--skills-dir", type=str, default=None, help="Optional skills directory to check when combined with --check")
     p_init.add_argument("--max-skill-bytes", type=int, default=None, help="Optional max SKILL.md byte budget when combined with --check")
+    p_init.add_argument("--profile", choices=("solo", "team", "enterprise"), default=None, help="Optional progressive rig.json profile (idempotent merge)")
+    p_init.add_argument("--dry-run", action="store_true", default=False, help="Preview initialization and profile graduation without writing to disk")
+    p_init.add_argument("--json", action="store_true", default=False, help="Emit structured JSON preview (requires --dry-run)")
 
 
 def _add_extension_parsers(subparsers: Any) -> None:
@@ -635,7 +731,11 @@ def _add_extension_parsers(subparsers: Any) -> None:
     add_ui_parser(subparsers)
     p_refocus = subparsers.add_parser("refocus", help="Print a compact post-compaction intent anchor")
     p_refocus.add_argument("--limit", type=int, default=5, help="Maximum active tasks to list (1-50, default 5)")
+    p_refocus.add_argument("--team", default=None, help="Optional team namespace filter")
+    p_refocus.add_argument("--no-git", action="store_true", default=False, dest="no_git", help="Skip git status probe for sub-150ms refocus")
     p_refocus.add_argument("--json", action="store_true", default=False, help="Emit structured JSON refocus payload")
+    p_doc = _add_doctor_parser(subparsers)
+    _ = p_doc
     p_mcp = subparsers.add_parser("mcp", help="Run native stdio MCP server")
     p_mcp.add_argument("--root", default=".", help="Containment root directory (default: .)")
     p_mcp.add_argument("--allow-rig", action="append", default=None, help="Repeatable allowed relative rig_dir")
@@ -654,6 +754,14 @@ def _add_task_receipt_flags(parser: Any, *, include_summary: bool = True) -> Non
     parser.add_argument("--gate-receipt", default=None, help="Gate receipt mode ('auto') or repo-contained JSON path")
 
 
+def _add_usage_flags(parser: Any) -> None:
+    """Attach optional provider-agnostic token, cost, and duration flags."""
+    parser.add_argument("--tokens-in", type=int, default=None, help="Optional input token count")
+    parser.add_argument("--tokens-out", type=int, default=None, help="Optional output token count")
+    parser.add_argument("--cost-usd", type=float, default=None, help="Optional estimated USD cost")
+    parser.add_argument("--duration-ms", type=int, default=None, help="Optional wall-clock duration in ms")
+
+
 def _add_task_review_and_approve_parsers(task_sub: Any) -> None:
     """Register `task review` and `task approve` subparsers including transitional health waivers."""
     p_trev = task_sub.add_parser("review", help="Submit a working task for review")
@@ -670,6 +778,7 @@ def _add_task_review_and_approve_parsers(task_sub: Any) -> None:
     p_trev.add_argument("--waiver-reason", default=None, help="Justification for transitional code-health waiver (>=20 chars)")
     p_trev.add_argument("--waiver-payback", default=None, help="Follow-up payback title with <=90d \x40remove-when tag")
     p_trev.add_argument("--friction", action="append", default=None, dest="friction_notes", help="Repeatable post-ship tooling or workflow friction note")
+    _add_usage_flags(p_trev)
     _add_task_receipt_flags(p_trev, include_summary=False)
 
     p_tapp = task_sub.add_parser("approve", help="Approve a task in review")
@@ -682,6 +791,7 @@ def _add_task_review_and_approve_parsers(task_sub: Any) -> None:
     p_tapp.add_argument("--follow-up", action="append", default=None, dest="follow_ups", help="Repeatable follow-up task title to spawn on approval")
     p_tapp.add_argument("--check-code-health", action="store_true", default=False, help="Enforce monotonic code-health diff ratchet")
     p_tapp.add_argument("--approve-health-waiver", action="store_true", default=False, help="Approve pending transitional code-health waiver and spawn payback follow-up")
+    _add_usage_flags(p_tapp)
     _add_task_receipt_flags(p_tapp, include_summary=True)
 
 
@@ -695,7 +805,26 @@ def _add_audit_and_board_parsers(subparsers: Any) -> None:
     p_alog.add_argument("--agent", required=True, help="Acting agent")
     p_alog.add_argument("--status", required=True, help="Verification status")
     p_alog.add_argument("--payload", default="", help="Optional event payload string")
-    audit_sub.add_parser("verify", help="Verify SHA-256 hash-chain integrity")
+    p_averify = audit_sub.add_parser("verify", help="Verify SHA-256 hash-chain integrity")
+    p_averify.add_argument("--json", action="store_true", default=False, help="Emit structured JSON verification payload with Merkle root")
+    p_averify.add_argument("--witness", default=None, help="Verify a witness JSON receipt alongside the local audit chain (exit 1 if either fails)")
+    p_averify.add_argument("--min-entries", type=int, default=None, dest="min_entries", help="Fail closed if verified audit entries are below this floor (anti-truncation)")
+    p_asum = audit_sub.add_parser("summary", help="Emit compact read-only audit digest without raw payloads")
+    p_asum.add_argument("--json", action="store_true", default=False, help="Emit structured JSON audit summary")
+    p_asum.add_argument("--min-entries", type=int, default=None, dest="min_entries", help="Fail closed if verified audit entries are below this floor (anti-truncation)")
+    p_arep = audit_sub.add_parser("report", help="Export zero-drag NIST AI 600-1 / SP 800-218A / CAISI compliance report")
+    p_arep.add_argument("--format", choices=("json", "markdown"), default="json", help="Output format")
+    p_arep.add_argument("--output", default=None, help="Optional output file path")
+    p_arep.add_argument("--require-control", action="append", default=None, dest="require_controls", help="Repeatable control ID required to have status 'met' (exit 1 if missing or unmet)")
+    p_arep.add_argument("--strict", action="store_true", default=False, help="Fail closed (exit 1) if any control in the report is not 'met'")
+    p_arep.add_argument("--min-entries", type=int, default=None, dest="min_entries", help="Fail closed (exit 1) if verified audit entries are below this floor (anti-truncation)")
+    p_arep.add_argument("--witness", default=None, help="Optional witness JSON receipt to evaluate AU-10 signed-tag status")
+    p_awit = audit_sub.add_parser("witness", help="Export, anchor, or verify Merkle audit witness JSON")
+    p_awit.add_argument("--output", default=None, help="Optional output file path")
+    p_awit.add_argument("--anchor-git-tag", default=None, dest="anchor_git_tag", help="Create annotated git tag binding witness merkle_root")
+    p_awit.add_argument("--sign", action="store_true", default=False, help="Create cryptographically signed git tag (git tag -s; requires --anchor-git-tag)")
+    p_awit.add_argument("--verify", default=None, dest="verify_path", help="Verify an existing witness JSON file against live audit.db")
+    p_awit.add_argument("--min-entries", type=int, default=None, dest="min_entries", help="Fail closed if live audit entries are below this floor (requires --verify)")
 
     p_board = subparsers.add_parser("board", help="Sync Task_Board.md")
     board_sub = p_board.add_subparsers(dest="subcommand", required=True)
@@ -707,6 +836,7 @@ def _add_task_claim_and_list_parsers(task_sub: Any) -> None:
     p_tlist = task_sub.add_parser("list", help="List active tasks (pass --all for closed history)")
     p_tlist.add_argument("--status", default=None, help="Filter by status (todo, working, review, done, blocked)")
     p_tlist.add_argument("--parent", default=None, help="Filter by parent ID")
+    p_tlist.add_argument("--team", default=None, help="Filter by team namespace")
     p_tlist.add_argument(
         "--all",
         action="store_true",
@@ -786,6 +916,7 @@ def _add_task_done_parser(task_sub: Any) -> None:
     p_tdone.add_argument("--health-waiver", default=None, help=argparse.SUPPRESS)
     p_tdone.add_argument("--waiver-reason", default=None, help=argparse.SUPPRESS)
     p_tdone.add_argument("--waiver-payback", default=None, help=argparse.SUPPRESS)
+    _add_usage_flags(p_tdone)
     _add_task_receipt_flags(p_tdone, include_summary=True)
 
 
@@ -823,6 +954,7 @@ def build_parser() -> Any:
         help="Agent archetype (diff_synthesizer, unit_tester, prose_auditor, topology_reader, etc.)",
     )
     p_tcreate.add_argument("--priority", type=int, default=100, help="Integer priority (default 100)")
+    p_tcreate.add_argument("--team", default="default", help="Tenant team namespace slug (default 'default')")
 
     _add_task_claim_and_list_parsers(task_sub)
     _add_task_done_parser(task_sub)
@@ -855,8 +987,23 @@ def _resolve_rig_dir_light(override: Optional[Path | str] = None) -> Path:
     return (Path.cwd() / ".stigmerig").resolve()
 
 
+def _dispatch_verify_bundle_stateless(args: argparse.Namespace) -> int:
+    from stigmerig import cli_dispatch
+
+    _validate_stateless_cli_paths(args)
+    rig_dir = _resolve_rig_dir_light(args.rig_dir) if args.rig_dir else (Path.cwd() / ".stigmerig").resolve()
+    return cli_dispatch.run_verify_bundle_stateless(args, _write_output, rig_dir=rig_dir)
+
+
+def _emit_rbac_summary(summary: Mapping[str, Any], as_json: bool, strict: bool = False) -> int:
+    from stigmerig.telemetry import format_mcp_rbac_text
+
+    print(json.dumps(summary, indent=2) if as_json else format_mcp_rbac_text(summary))
+    return 1 if (strict and int(summary.get("deny") or 0) > 0) else 0
+
+
 def _dispatch_stateless_extra(args: argparse.Namespace) -> Optional[int]:
-    """Execute install, mcp, and ui stateless commands cleanly."""
+    """Execute install, mcp, ui, policy, rbac, and offline verify-bundle stateless commands."""
     if args.command == "install":
         from stigmerig.skills_installer import run_install_command
 
@@ -870,6 +1017,22 @@ def _dispatch_stateless_extra(args: argparse.Namespace) -> Optional[int]:
         from stigmerig.ui_lifecycle import run_ui_command
 
         return run_ui_command(args)
+    if args.command == "policy":
+        from stigmerig.policy import run_policy_command
+
+        _validate_cli_args(args)
+        raw_rig = Path(args.rig_dir) if args.rig_dir else (Path(os.environ["STIGMERIG_ROOT"]) if os.environ.get("STIGMERIG_ROOT") else (Path.cwd() / ".stigmerig"))
+        return run_policy_command(args, raw_rig)
+    if args.command == "telemetry" and getattr(args, "subcommand", None) == "bundle" and getattr(args, "verify_bundle", None) is not None:
+        return _dispatch_verify_bundle_stateless(args)
+    if args.command == "telemetry" and getattr(args, "subcommand", None) == "rbac":
+        from stigmerig.telemetry import summarize_mcp_rbac_dir
+
+        _validate_cli_args(args)
+        raw_rig = Path(args.rig_dir) if args.rig_dir else (Path(os.environ["STIGMERIG_ROOT"]) if os.environ.get("STIGMERIG_ROOT") else (Path.cwd() / ".stigmerig"))
+        strict = bool(getattr(args, "strict", False))
+        summary = summarize_mcp_rbac_dir(raw_rig, strict=True) if strict else summarize_mcp_rbac_dir(raw_rig)
+        return _emit_rbac_summary(summary, bool(getattr(args, "json", False)), strict=strict)
     return None
 
 
@@ -895,6 +1058,100 @@ def _validate_stateless_cli_paths(args: argparse.Namespace) -> None:
             p = Path(s_item)
             if any(_bad_part(part, out=not allow_env) for c in (p, p.resolve()) for part in c.parts):
                 raise ValueError(f"--paths '{p}' must not target protected directories")
+
+
+def _add_doctor_parser(subparsers: Any) -> Any:
+    p_doc = subparsers.add_parser("doctor", help="Run read-only 4-chunk Cowan health triage")
+    p_doc.add_argument("--json", action="store_true", default=False, help="Emit structured JSON triage report")
+    p_doc.add_argument("--compact", action="store_true", default=False, help="Emit single-line CI status summary (cannot combine with --json or --fix-preview)")
+    p_doc.add_argument("--fix-preview", action="store_true", default=False, dest="fix_preview", help="Emit ordered read-only remediation plan (cannot combine with --compact)")
+    p_doc.add_argument("--guided", action="store_true", default=False, dest="guided", help="Emit Cowan-capped plain-English repair preview with copyable fix commands (read-only)")
+    p_doc.add_argument("--fix", action="store_true", default=False, dest="fix", help="Apply safe allowlisted idempotent remediations (fail closed on unsafe states)")
+    p_doc.add_argument("--dry-run", action="store_true", default=False, dest="dry_run", help="Preview --fix actions without modifying disk")
+    p_doc.add_argument("--check-skills", action="store_true", default=False, dest="check_skills", help="Include read-only installed skill drift and version check")
+    p_doc.add_argument("--markdown", action="store_true", default=False, help="Emit redacted 4-chunk GitHub/PR-ready Markdown triage report")
+    p_doc.add_argument("--strict", action="store_true", default=False, help="Exit 1 on warnings as well as critical issues")
+    p_doc.add_argument("--output", default=None, help="Output file path (prints to stdout if omitted)")
+    return p_doc
+
+
+def _validate_doctor_mode_flags(as_json: bool, as_compact: bool, fix_preview: bool, as_markdown: bool, *, guided: bool = False) -> None:
+    if as_compact and as_json:
+        raise ValueError("--compact cannot be combined with --json")
+    if as_compact and fix_preview:
+        raise ValueError("--compact cannot be combined with --fix-preview")
+    if as_markdown and (as_json or as_compact or fix_preview):
+        raise ValueError("--markdown cannot be combined with --json, --compact, or --fix-preview")
+    if guided and (as_compact or as_markdown or fix_preview):
+        raise ValueError("--guided cannot be combined with --compact, --markdown, or --fix-preview")
+
+
+def _render_doctor_output(args: argparse.Namespace, report: dict[str, Any]) -> str:
+    from stigmerig.doctor import (
+        build_doctor_fix_preview,
+        build_doctor_guided_preview,
+        format_doctor_compact,
+        format_doctor_fix_preview_text,
+        format_doctor_guided_text,
+        format_doctor_markdown,
+        format_doctor_text,
+    )
+
+    as_json = bool(getattr(args, "json", False))
+    if bool(getattr(args, "guided", False)):
+        guided = build_doctor_guided_preview(report)
+        return json.dumps(guided, indent=2) if as_json else format_doctor_guided_text(guided)
+    if bool(getattr(args, "fix_preview", False)):
+        preview = build_doctor_fix_preview(report)
+        return json.dumps(preview, indent=2) if as_json else format_doctor_fix_preview_text(preview)
+    if bool(getattr(args, "markdown", False)):
+        return format_doctor_markdown(report)
+    if as_json:
+        return json.dumps(report, indent=2)
+    if bool(getattr(args, "compact", False)):
+        return format_doctor_compact(report)
+    return format_doctor_text(report)
+
+
+def _validate_doctor_fix_flags(do_fix: bool, dry_run: bool, fix_preview: bool, as_compact: bool, as_markdown: bool, out_path: Any) -> None:
+    if dry_run and not do_fix:
+        raise ValueError("--dry-run requires --fix")
+    if do_fix and (fix_preview or as_compact or as_markdown or out_path is not None):
+        raise ValueError("--fix cannot be combined with --fix-preview, --compact, --markdown, or --output")
+
+
+def _run_doctor_cli(args: argparse.Namespace) -> int:
+    from stigmerig.doctor import format_doctor_fix_text, run_rig_doctor, run_rig_doctor_fix
+
+    as_json, as_compact = bool(getattr(args, "json", False)), bool(getattr(args, "compact", False))
+    fix_preview, do_fix = bool(getattr(args, "fix_preview", False)), bool(getattr(args, "fix", False))
+    dry_run, as_markdown = bool(getattr(args, "dry_run", False)), bool(getattr(args, "markdown", False))
+    guided = bool(getattr(args, "guided", False))
+    strict, out_path = bool(getattr(args, "strict", False)), getattr(args, "output", None)
+    _validate_doctor_fix_flags(do_fix, dry_run, fix_preview, as_compact, as_markdown, out_path)
+    if do_fix and guided:
+        raise ValueError("--fix cannot be combined with --guided")
+    if guided and out_path is not None:
+        raise ValueError("--guided cannot be combined with --output")
+    _validate_doctor_mode_flags(as_json, as_compact, fix_preview, as_markdown, guided=guided)
+    if do_fix:
+        raw_rig = Path(args.rig_dir) if args.rig_dir else Path(".stigmerig")
+        res = run_rig_doctor_fix(raw_rig, check_skills=bool(getattr(args, "check_skills", False)), dry_run=dry_run, strict=strict)
+        print(json.dumps(res, indent=2) if as_json else format_doctor_fix_text(res))
+        return int(res["exit_code"])
+    rig_dir = _resolve_rig_dir_light(args.rig_dir)
+    if out_path is not None:
+        _write_output(out_path, None, rig_dir)
+    report = run_rig_doctor(rig_dir, check_skills=bool(getattr(args, "check_skills", False)), strict=strict)
+    body = _render_doctor_output(args, report)
+    if out_path is not None:
+        _write_output(out_path, body if body.endswith("\n") else body + "\n", rig_dir)
+        print(f"Wrote doctor report to {out_path}")
+    else:
+        print(body)
+    if strict:
+        return 0 if report["status"] == "healthy" else 1
+    return 1 if report["status"] == "critical" else 0
 
 
 def _dispatch_stateless_cli(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Optional[int]:
@@ -939,6 +1196,10 @@ def _dispatch_stateless_cli(args: argparse.Namespace, parser: argparse.ArgumentP
 
         _validate_cli_args(args)
         return run_gate_command(args, _resolve_rig_dir_light(args.rig_dir))
+    if args.command == "doctor":
+        return _run_doctor_cli(args)
+    if args.command == "refocus":
+        return _run_refocus_stateless_cli(args)
     return _dispatch_stateless_extra(args)
 
 
@@ -951,69 +1212,217 @@ def _sync_existing_rig_icm(rig: Any) -> int:
     return 0
 
 
-def _run_init_cli(args: argparse.Namespace, rig: Any) -> int:
-    """Execute `stigmerig init` including optional L0 AGENTS.md and SKILL.md budget checks."""
-    max_lines = getattr(args, "max_lines", None)
-    max_tokens = getattr(args, "max_tokens", None)
-    skills_dir = getattr(args, "skills_dir", None)
-    max_skill_bytes = getattr(args, "max_skill_bytes", None)
-    if (
-        max_lines is not None
-        or max_tokens is not None
-        or skills_dir is not None
-        or max_skill_bytes is not None
-    ) and not getattr(args, "check", False):
-        raise ValueError("--max-lines, --max-tokens, --skills-dir, and --max-skill-bytes require --check")
-    if getattr(args, "check", False):
-        ok, msg = rig.check_icm()
-        if not ok:
-            print(f"[ERROR] {msg}", file=sys.stderr)
-            return 1
-        print(msg)
-        if max_lines is not None or max_tokens is not None:
-            from stigmerig.db import measure_agents_l0_budget
-
-            agents_file = rig.rig_dir.parent / "AGENTS.md"
-            target = agents_file if agents_file.exists() else (rig.rig_dir / "AGENTS.stigmerig.md")
-            budget = measure_agents_l0_budget(
-                target,
-                max_lines=max_lines if max_lines is not None else 80,
-                max_tokens=max_tokens if max_tokens is not None else 1200,
-            )
-            if not budget["ok"]:
-                print(
-                    f"[ERROR] L0 budget exceeded in {target.name}: {budget['line_count']}/{budget['max_lines']} lines, "
-                    f"{budget['estimated_tokens_composite']}/{budget['max_tokens']} tokens",
-                    file=sys.stderr,
-                )
-                return 1
-            print(f"L0 budget OK ({target.name}): {budget['line_count']} lines, ~{budget['estimated_tokens_composite']} tokens")
-        if skills_dir is not None or max_skill_bytes is not None:
-            from stigmerig.db import measure_skills_budget
-
-            target_skills_dir = Path(skills_dir) if skills_dir is not None else (rig.rig_dir.parent / ".agents" / "skills")
-            skill_budget = measure_skills_budget(
-                target_skills_dir,
-                max_skill_bytes=max_skill_bytes if max_skill_bytes is not None else 12000,
-            )
-            if not skill_budget["ok"]:
-                bad = ", ".join(f"{v['name']} ({v['byte_size']}B)" for v in skill_budget["violations"])
-                print(
-                    f"[ERROR] Skill byte budget exceeded (max {skill_budget['max_skill_bytes']}B): {bad}",
-                    file=sys.stderr,
-                )
-                return 1
-            print(f"Skills budget OK ({skill_budget['skills_checked']} skills <= {skill_budget['max_skill_bytes']}B)")
-        return 0
-    if getattr(args, "sync_icm", False) and rig.rig_dir.exists():
-        return _sync_existing_rig_icm(rig)
-    hint = rig.init_rig(scaffold_icm=not getattr(args, "no_icm", False), sync_icm=getattr(args, "sync_icm", False))
-    print(f"Initialized StigmeRig in {rig.rig_dir}")
+def _finalize_init_rig(args: argparse.Namespace, rig: Any) -> int:
+    profile = getattr(args, "profile", None)
+    hint = rig.init_rig(
+        scaffold_icm=not getattr(args, "no_icm", False),
+        sync_icm=getattr(args, "sync_icm", False),
+        profile=profile,
+    )
+    print(f"Initialized StigmeRig in {rig.rig_dir}" + (f" (profile={profile})" if profile else ""))
     if hint:
         print(hint)
     if not (rig.rig_dir / "traps.json").exists():
         print("Tip: seed polyglot starter traps with 'stigmerig traps seed --pack <go|rust|python|typescript|appsec|all>'")
     return 0
+
+
+def _preview_init_icm_targets(rig: Any, prefix: str, would_create: list[str]) -> str:
+    """Append missing AGENTS/sidecar/CONTEXT targets and return the ICM action."""
+    agents_md = rig.rig_dir.parent / "AGENTS.md"
+    sidecar = rig.rig_dir / "AGENTS.stigmerig.md"
+    if not agents_md.exists():
+        would_create.append("AGENTS.md")
+        icm_action = "create_agents_md"
+    elif not sidecar.exists():
+        would_create.append(f"{prefix}/AGENTS.stigmerig.md")
+        icm_action = "create_sidecar"
+    else:
+        icm_action = "keep_existing"
+    if not (rig.rig_dir.parent / "CONTEXT.md").exists():
+        would_create.append("CONTEXT.md")
+    return icm_action
+
+
+def _preview_init_icm_and_files(rig: Any, scaffold_icm: bool, has_profile: bool) -> tuple[list[str], str]:
+    """Read-only preview of files init would create and the resulting ICM action."""
+    from stigmerig.db import _is_link_or_junction
+
+    rig._validate_icm_paths(include_icm_files=scaffold_icm)
+    if (scaffold_icm or has_profile) and _is_link_or_junction(rig.rig_dir / "rig.json"):
+        raise ValueError(f"Refusing symlink or junction for rig.json: {rig.rig_dir / 'rig.json'}")
+    if scaffold_icm and _is_link_or_junction(rig.rig_dir.parent / "CONTEXT.md"):
+        raise ValueError(f"Refusing symlink or junction for CONTEXT.md: {rig.rig_dir.parent / 'CONTEXT.md'}")
+
+    prefix = rig.rig_dir.name
+    would_create: list[str] = [prefix] if not rig.rig_dir.exists() else []
+    for exists, label in (
+        (rig.tasks_dir.exists(), f"{prefix}/tasks/"),
+        (rig.queue_db_path.is_file(), f"{prefix}/queue.db"),
+        (rig.audit_db_path.is_file(), f"{prefix}/audit.db"),
+        (rig.board_path.exists(), f"{prefix}/Task_Board.md"),
+    ):
+        if not exists:
+            would_create.append(label)
+
+    if (scaffold_icm or has_profile) and not (rig.rig_dir / "rig.json").exists():
+        would_create.append(f"{prefix}/rig.json")
+    if not scaffold_icm:
+        return would_create, "skipped"
+    return would_create, _preview_init_icm_targets(rig, prefix, would_create)
+
+
+def _preview_init_rig_json(rig_dir: Path, profile: Optional[str], scaffold_icm: bool) -> dict[str, Any]:
+    """Read-only preview of rig.json profile additions, changes, and redacted warnings."""
+    from stigmerig import policy
+    from stigmerig.db_helpers import DEFAULT_RIG_JSON_TEMPLATE, merge_rig_profile_dict
+
+    existing, had_existing, _pre_sha, err_code = policy._load_existing_rig(rig_dir)
+    if err_code is not None or existing is None:
+        return {"ok": False, "exit_code": 2, "error": err_code or "invalid_rig_json"}
+    guess = policy._guess_current_profile(existing)
+    if profile and (had_existing or not scaffold_icm):
+        diff = policy.diff_rig_profile(rig_dir, profile)
+        if not diff.get("ok"):
+            return {"ok": False, "exit_code": int(diff.get("exit_code", 2)), "error": diff.get("error", "invalid_rig_json")}
+        return {
+            "ok": True,
+            "current_profile_guess": diff["current_profile_guess"],
+            "rig_json_additions": diff["additions"],
+            "rig_json_changes": diff["changes"],
+            "policy_warnings_after": diff["policy_warnings_after"],
+        }
+    if not had_existing and scaffold_icm:
+        base_tpl = json.loads(DEFAULT_RIG_JSON_TEMPLATE)
+        if profile:
+            additions, changes = policy._compute_patch_diff({}, merge_rig_profile_dict(base_tpl, profile))
+        else:
+            additions, changes = base_tpl, {}
+        return {"ok": True, "current_profile_guess": guess, "rig_json_additions": additions, "rig_json_changes": changes, "policy_warnings_after": []}
+    warnings = policy._validate_raw_policy_dict(existing, rig_dir) if had_existing else []
+    return {"ok": True, "current_profile_guess": guess, "rig_json_additions": {}, "rig_json_changes": {}, "policy_warnings_after": warnings}
+
+
+def _format_init_dry_run_text(payload: dict[str, Any]) -> str:
+    """Render concise human-readable text for `stigmerig init --dry-run`."""
+    target = payload.get("profile") or "default"
+    lines = [
+        f"Init Dry Run: {payload['current_profile_guess']} -> {target} | "
+        f"would_create={len(payload['would_create'])} | icm={payload['icm_action']}"
+    ]
+    for item in payload["would_create"]:
+        lines.append(f"  + file {item}")
+    for key, val in payload["rig_json_additions"].items():
+        lines.append(f"  + rig.json {key}={json.dumps(val)}")
+    for key, diff in payload["rig_json_changes"].items():
+        lines.append(f"  ~ rig.json {key}: {diff['from']} -> {diff['to']}")
+    for warn in payload["policy_warnings_after"]:
+        lines.append(f"  ! {warn.get('code', 'warning')}: {warn.get('message', '')}")
+    return "\n".join(lines)
+
+
+def _emit_init_dry_run_error(err_code: str, as_json: bool) -> int:
+    if as_json:
+        print(json.dumps({"ok": False, "dry_run": True, "error": err_code}, indent=2))
+    else:
+        print(f"[ERROR] init --dry-run failed: {err_code}", file=sys.stderr)
+    return 2
+
+
+def _run_init_dry_run(args: argparse.Namespace, rig: Any) -> int:
+    """Execute zero-write `stigmerig init --dry-run [--json]` preview."""
+    scaffold_icm = not bool(getattr(args, "no_icm", False))
+    profile = getattr(args, "profile", None)
+    as_json = bool(getattr(args, "json", False))
+    try:
+        would_create, icm_action = _preview_init_icm_and_files(rig, scaffold_icm, bool(profile))
+    except ValueError:
+        return _emit_init_dry_run_error("policy_symlink_blocked", as_json)
+    preview = _preview_init_rig_json(rig.rig_dir, profile, scaffold_icm)
+    if not preview.get("ok"):
+        return _emit_init_dry_run_error(str(preview.get("error") or "invalid_rig_json"), as_json)
+    payload: dict[str, Any] = {
+        "ok": True,
+        "dry_run": True,
+        "rig_dir": str(rig.rig_dir),
+        "initialized": bool(rig.queue_db_path.is_file() and rig.audit_db_path.is_file()),
+        "profile": profile,
+        "current_profile_guess": preview["current_profile_guess"],
+        "would_create": would_create,
+        "rig_json_additions": preview["rig_json_additions"],
+        "rig_json_changes": preview["rig_json_changes"],
+        "policy_warnings_after": preview["policy_warnings_after"],
+        "icm_action": icm_action,
+    }
+    print(json.dumps(payload, indent=2) if as_json else _format_init_dry_run_text(payload))
+    return 0
+
+
+def _run_init_check_budgets(args: argparse.Namespace, rig: Any) -> int:
+    """Verify ICM directives and optional L0 AGENTS.md and SKILL.md budgets."""
+    max_lines = getattr(args, "max_lines", None)
+    max_tokens = getattr(args, "max_tokens", None)
+    skills_dir = getattr(args, "skills_dir", None)
+    max_skill_bytes = getattr(args, "max_skill_bytes", None)
+    ok, msg = rig.check_icm()
+    if not ok:
+        print(f"[ERROR] {msg}", file=sys.stderr)
+        return 1
+    print(msg)
+    if max_lines is not None or max_tokens is not None:
+        from stigmerig.db import measure_agents_l0_budget
+
+        agents_file = rig.rig_dir.parent / "AGENTS.md"
+        target = agents_file if agents_file.exists() else (rig.rig_dir / "AGENTS.stigmerig.md")
+        budget = measure_agents_l0_budget(
+            target,
+            max_lines=max_lines if max_lines is not None else 80,
+            max_tokens=max_tokens if max_tokens is not None else 1200,
+        )
+        if not budget["ok"]:
+            print(
+                f"[ERROR] L0 budget exceeded in {target.name}: {budget['line_count']}/{budget['max_lines']} lines, "
+                f"{budget['estimated_tokens_composite']}/{budget['max_tokens']} tokens",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"L0 budget OK ({target.name}): {budget['line_count']} lines, ~{budget['estimated_tokens_composite']} tokens")
+    if skills_dir is not None or max_skill_bytes is not None:
+        from stigmerig.db import measure_skills_budget
+
+        target_skills_dir = Path(skills_dir) if skills_dir is not None else (rig.rig_dir.parent / ".agents" / "skills")
+        skill_budget = measure_skills_budget(
+            target_skills_dir,
+            max_skill_bytes=max_skill_bytes if max_skill_bytes is not None else 12000,
+        )
+        if not skill_budget["ok"]:
+            bad = ", ".join(f"{v['name']} ({v['byte_size']}B)" for v in skill_budget["violations"])
+            print(
+                f"[ERROR] Skill byte budget exceeded (max {skill_budget['max_skill_bytes']}B): {bad}",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"Skills budget OK ({skill_budget['skills_checked']} skills <= {skill_budget['max_skill_bytes']}B)")
+    return 0
+
+
+def _run_init_cli(args: argparse.Namespace, rig: Any) -> int:
+    """Execute `stigmerig init` including optional dry-run and L0/SKILL.md budget checks."""
+    budget_flags = (
+        getattr(args, "max_lines", None),
+        getattr(args, "max_tokens", None),
+        getattr(args, "skills_dir", None),
+        getattr(args, "max_skill_bytes", None),
+    )
+    if any(val is not None for val in budget_flags) and not getattr(args, "check", False):
+        raise ValueError("--max-lines, --max-tokens, --skills-dir, and --max-skill-bytes require --check")
+    if getattr(args, "dry_run", False):
+        return _run_init_dry_run(args, rig)
+    if getattr(args, "check", False):
+        return _run_init_check_budgets(args, rig)
+    if getattr(args, "sync_icm", False) and rig.rig_dir.exists():
+        return _sync_existing_rig_icm(rig)
+    return _finalize_init_rig(args, rig)
 
 
 def _emit_telemetry_output(text: str, label: str, output_path: Optional[str], rig_dir: Path) -> int:
@@ -1027,12 +1436,58 @@ def _emit_telemetry_output(text: str, label: str, output_path: Optional[str], ri
     return 0
 
 
+def _run_telemetry_budget(exporter: Any, as_json: bool, strict: bool = False) -> int:
+    """Emit budget envelope status (exit 2 on halt; exit 1 on downgrade with --strict)."""
+    status = exporter.evaluate_budget_status(strict=True) if strict else exporter.evaluate_budget_status()
+    if as_json:
+        print(json.dumps(status, indent=2))
+    else:
+        print(
+            f"BUDGET | status={status['status']} | action={status['recommended_action']} "
+            f"| tokens={status['spent_tokens']} ({status['token_ratio']:.2%}) "
+            f"| usd=${status['spent_usd']:.4f} ({status['cost_ratio']:.2%})"
+        )
+    if status["status"] in ("halt", "error"):
+        return 2
+    if strict and status["status"] in ("downgrade", "warn"):
+        return 1
+    return 0
+
+
+def _run_telemetry_friction(args: argparse.Namespace, rig: Any, as_json: bool) -> int:
+    from stigmerig.telemetry import render_friction_report
+
+    limit = getattr(args, "limit", 100)
+    entries = rig.read_friction(limit=limit)
+    body = render_friction_report(entries, as_json=as_json)
+    if getattr(args, "archive", False):
+        arch = rig.archive_friction()
+        if as_json:
+            payload = json.loads(body)
+            payload["archived_count"] = arch["archived_count"]
+            payload["archive_path"] = arch["archive_path"]
+            body = json.dumps(payload, indent=2)
+        else:
+            body = body.rstrip() + f"\n\nArchived {arch['archived_count']} entries to `{arch['archive_path']}`.\n"
+    label = "friction report JSON" if as_json else "friction report"
+    return _emit_telemetry_output(body, label, args.output, rig.rig_dir)
+
+
 def _run_telemetry_cli(args: argparse.Namespace, rig: Any) -> int:
     """Execute `stigmerig telemetry` subcommands cleanly."""
     from stigmerig.telemetry import TelemetryExporter
 
     exporter = TelemetryExporter(rig)
     as_json = bool(getattr(args, "json", False))
+    if args.subcommand == "budget":
+        return _run_telemetry_budget(exporter, as_json, strict=bool(getattr(args, "strict", False)))
+    if args.subcommand == "rbac":
+        strict = bool(getattr(args, "strict", False))
+        summary = exporter.summarize_mcp_rbac(strict=True) if strict else exporter.summarize_mcp_rbac()
+        return _emit_rbac_summary(summary, as_json, strict=strict)
+    if args.subcommand == "otel":
+        inc_gov = bool(getattr(args, "include_governance", False))
+        return _emit_telemetry_output(json.dumps(exporter.export_otel_genai_spans(include_governance=inc_gov), indent=2), "OTel GenAI spans", args.output, rig.rig_dir)
     if args.subcommand == "sequence":
         diag = exporter.generate_mermaid_sequence(task_id=args.task)
         return _emit_telemetry_output(diag, "sequence diagram", args.output, rig.rig_dir)
@@ -1046,28 +1501,34 @@ def _run_telemetry_cli(args: argparse.Namespace, rig: Any) -> int:
         label = "control bands JSON" if as_json else "control bands markdown"
         return _emit_telemetry_output(body, label, args.output, rig.rig_dir)
     if args.subcommand == "friction":
-        from stigmerig.telemetry import render_friction_report
-
-        limit = getattr(args, "limit", 100)
-        entries = rig.read_friction(limit=limit)
-        body = render_friction_report(entries, as_json=as_json)
-        if getattr(args, "archive", False):
-            arch = rig.archive_friction()
-            if as_json:
-                payload = json.loads(body)
-                payload["archived_count"] = arch["archived_count"]
-                payload["archive_path"] = arch["archive_path"]
-                body = json.dumps(payload, indent=2)
-            else:
-                body = body.rstrip() + f"\n\nArchived {arch['archived_count']} entries to `{arch['archive_path']}`.\n"
-        label = "friction report JSON" if as_json else "friction report"
-        return _emit_telemetry_output(body, label, args.output, rig.rig_dir)
+        return _run_telemetry_friction(args, rig, as_json)
     return 0
 
 
 def _collect_refocus_modified_files(rig_dir: Path) -> list[str]:
-    """Return workspace-relative modified or untracked paths using existing git detection."""
-    return _detect_git_touched_paths(rig_dir, "")
+    """Return workspace-relative modified or untracked paths via one fast git status call."""
+    from stigmerig.cli_dispatch import _git_output_lines
+    from stigmerig.db_helpers import _GIT_ENV_STRIP
+
+    ws_root = rig_dir.parent.resolve()
+    if not (ws_root / ".git").exists():
+        return []
+    clean_env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
+    lines = _git_output_lines(ws_root, clean_env, "status", "--porcelain=v1", "--untracked-files=normal")
+    if lines is None:
+        return []
+    out: list[str] = []
+    for raw in lines:
+        if len(raw) < 4:
+            continue
+        path_part = raw[3:].strip()
+        if " -> " in path_part:
+            path_part = path_part.split(" -> ", 1)[1].strip()
+        norm = path_part.strip('"').replace("\\", "/").lstrip("/")
+        if not norm or norm in (".stigmerig", ".worktrees") or norm.startswith((".stigmerig/", ".worktrees/")) or norm.endswith((".db-wal", ".db-shm")):
+            continue
+        out.append(norm)
+    return list(dict.fromkeys(out))
 
 
 def _format_refocus_next_action(buckets: dict[str, list[dict[str, Any]]]) -> str:
@@ -1083,80 +1544,145 @@ def _format_refocus_next_action(buckets: dict[str, list[dict[str, Any]]]) -> str
     return "Queue idle; inspect uncommitted diff or create a scoped task"
 
 
-def _run_refocus_cli(args: argparse.Namespace, rig: Any) -> int:
-    """Execute `stigmerig refocus` to emit a compact intent anchor after compaction."""
-    active_tasks = rig.list_tasks(active_only=True)
+def _query_active_tasks_ro(raw_rig: Path, team_filter: Optional[str]) -> tuple[Path, list[dict[str, Any]]]:
+    """Read active tasks using one read-only SQLite connection without importing stigmerig.db."""
+    import sqlite3
+    from stigmerig.db_helpers import _has_rig_reparse_link, _is_reparse_link, open_sqlite_readonly, validate_team_slug
+
+    if _has_rig_reparse_link(raw_rig):
+        raise PermissionError(f"Refusing symlink or junction rig directory: {raw_rig}")
+    rig_dir = raw_rig.resolve()
+    queue_db = rig_dir / "queue.db"
+    audit_db = rig_dir / "audit.db"
+    audit_links = (audit_db, *(audit_db.with_name(audit_db.name + s) for s in ("-wal", "-shm", "-journal")))
+    if any(_is_reparse_link(p) for p in audit_links):
+        raise PermissionError(f"Refusing symlink or junction database: {audit_db}")
+    missing = [name for name, path in (("queue.db", queue_db), ("audit.db", audit_db)) if not path.is_file()]
+    if missing:
+        raise FileNotFoundError(f"Uninitialized StigmeRig directory {rig_dir} (missing {', '.join(missing)}); run 'stigmerig init'")
+    norm_team = validate_team_slug(team_filter) if team_filter is not None else None
+    query = "SELECT * FROM tasks WHERE status NOT IN ('done', 'cancelled', 'canceled', 'archived')"
+    params: list[Any] = []
+    conn = open_sqlite_readonly(queue_db, rig_dir=raw_rig)
+    try:
+        master = conn.execute("SELECT type, sql FROM sqlite_master WHERE name='tasks'").fetchone()
+        if not master or master["type"] != "table" or "VIRTUAL TABLE" in (master["sql"] or "").upper():
+            raise sqlite3.OperationalError("tasks table does not exist or is not a non-virtual base table")
+        if norm_team is not None:
+            cols = {c[1] for c in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+            if "team" in cols:
+                query += " AND team = ?"
+                params.append(norm_team)
+            elif norm_team != "default":
+                return rig_dir, []
+        query += " ORDER BY priority ASC, created_at ASC, id ASC"
+        return rig_dir, [dict(row) for row in conn.execute(query, params).fetchall()]
+    finally:
+        conn.close()
+
+
+def _collect_refocus_buckets_from_tasks(active_tasks: list[dict[str, Any]]) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
     buckets: dict[str, list[dict[str, Any]]] = {"working": [], "review": [], "blocked": [], "todo": []}
     for task in active_tasks:
         st = str(task.get("status") or "todo").lower()
         buckets.setdefault(st, buckets["todo"]).append(task)
+    return buckets, buckets["working"] + buckets["review"] + buckets["blocked"] + buckets["todo"]
 
-    ordered = buckets["working"] + buckets["review"] + buckets["blocked"] + buckets["todo"]
-    limited = ordered[: args.limit]
-    compact_tasks = [
-        {
-            "id": t["id"],
-            "status": t["status"],
-            "title": t.get("title", ""),
-            "parent_id": t.get("parent_id"),
-        }
-        for t in limited
-    ]
-    modified_files = _collect_refocus_modified_files(rig.rig_dir)
-    next_action = _format_refocus_next_action(buckets)
-    counts = {
-        "working": len(buckets["working"]),
-        "review": len(buckets["review"]),
-        "blocked": len(buckets["blocked"]),
-        "todo": len(buckets["todo"]),
-        "total_active": len(ordered),
-    }
 
-    from stigmerig.plan import check_active_plans_wip
-
-    plan_wip = check_active_plans_wip(rig.rig_dir)
-    if getattr(args, "json", False):
-        payload: dict[str, Any] = {
-            "rig_dir": str(rig.rig_dir),
-            "counts": counts,
-            "active_tasks": compact_tasks,
-            "modified_files": modified_files,
-            "next_action": next_action,
-        }
-        if plan_wip.get("max_active_plans") is not None:
-            payload["plan_wip"] = {
-                "ok": plan_wip["ok"],
-                "active_count": plan_wip["active_count"],
-                "max_active_plans": plan_wip["max_active_plans"],
-                "active_plans": plan_wip["active_plans"],
-            }
-        print(json.dumps(payload, indent=2))
-        return 0
-
+def _format_refocus_text(rig_dir: Path, view: dict[str, Any]) -> str:
+    counts = view["counts"]
+    plan_wip = view["plan_wip"]
     plan_suffix = (
         f" | plans={plan_wip['active_count']}/{plan_wip['max_active_plans']}"
         if plan_wip.get("max_active_plans") is not None
         else ""
     )
     lines = [
-        f"REFOCUS | rig={rig.rig_dir.name} | working={counts['working']} review={counts['review']} "
+        f"REFOCUS | rig={rig_dir.name} | working={counts['working']} review={counts['review']} "
         f"blocked={counts['blocked']} todo={counts['todo']}{plan_suffix}"
     ]
-    for task in compact_tasks:
+    for task in view["compact_tasks"]:
         title_snippet = str(task["title"])[:70]
         parent_suffix = f" (parent: {task['parent_id']})" if task.get("parent_id") else ""
         lines.append(f"  [{task['status']}] {task['id']}: {title_snippet}{parent_suffix}")
-    if len(ordered) > len(compact_tasks):
-        lines.append(f"  ... (+{len(ordered) - len(compact_tasks)} more active tasks)")
+    if view["total_active"] > len(view["compact_tasks"]):
+        lines.append(f"  ... (+{view['total_active'] - len(view['compact_tasks'])} more active tasks)")
+    modified_files = view["modified_files"]
     if modified_files:
         shown = ", ".join(modified_files[:8])
         extra = f" (+{len(modified_files) - 8} more)" if len(modified_files) > 8 else ""
         lines.append(f"Modified ({len(modified_files)}): {shown}{extra}")
     else:
         lines.append("Modified (0): clean")
-    lines.append(f"Next: {next_action}")
-    print("\n".join(lines[:15]))
+    lines.append(f"Next: {view['next_action']}")
+    return "\n".join(lines[:15])
+
+
+def _render_refocus(args: argparse.Namespace, rig_dir: Path, active_tasks: list[dict[str, Any]]) -> int:
+    """Render compact refocus intent anchor from pre-queried active tasks."""
+    from stigmerig.plan import check_active_plans_wip
+
+    buckets, ordered = _collect_refocus_buckets_from_tasks(active_tasks)
+    compact_tasks = [
+        {"id": t["id"], "status": t["status"], "title": t.get("title", ""), "parent_id": t.get("parent_id")}
+        for t in ordered[: args.limit]
+    ]
+    modified_files = [] if getattr(args, "no_git", False) else _collect_refocus_modified_files(rig_dir)
+    next_action = _format_refocus_next_action(buckets)
+    counts = {k: len(buckets[k]) for k in ("working", "review", "blocked", "todo")}
+    counts["total_active"] = len(ordered)
+    plan_wip = check_active_plans_wip(rig_dir)
+    if getattr(args, "json", False):
+        payload: dict[str, Any] = {
+            "rig_dir": str(rig_dir),
+            "counts": counts,
+            "active_tasks": compact_tasks,
+            "modified_files": modified_files,
+            "next_action": next_action,
+        }
+        if plan_wip.get("max_active_plans") is not None:
+            payload["plan_wip"] = {k: plan_wip[k] for k in ("ok", "active_count", "max_active_plans", "active_plans")}
+        print(json.dumps(payload, indent=2))
+        return 0
+    view = {
+        "counts": counts,
+        "compact_tasks": compact_tasks,
+        "total_active": len(ordered),
+        "modified_files": modified_files,
+        "next_action": next_action,
+        "plan_wip": plan_wip,
+    }
+    print(_format_refocus_text(rig_dir, view))
     return 0
+
+
+def _raw_rig_dir_light(override: Optional[Path | str] = None) -> Path:
+    if override:
+        return Path(override)
+    env_root = os.environ.get("STIGMERIG_ROOT")
+    return Path(env_root) if env_root else (Path.cwd() / ".stigmerig")
+
+
+def _run_refocus_stateless_cli(args: argparse.Namespace) -> int:
+    """Execute `stigmerig refocus` on the stateless read-only path."""
+    target_rig: Optional[Path] = None
+    try:
+        _validate_cli_args(args)
+        target_rig = _raw_rig_dir_light(args.rig_dir)
+        rig_dir, active_tasks = _query_active_tasks_ro(target_rig, getattr(args, "team", None))
+        return _render_refocus(args, rig_dir, active_tasks)
+    except Exception as exc:
+        if not _is_expected_cli_error(exc):
+            raise
+        print(f"[ERROR] {_format_cli_error(exc, target_rig)}", file=sys.stderr)
+        return 1
+
+
+def _run_refocus_cli(args: argparse.Namespace, rig: Any) -> int:
+    """Execute `stigmerig refocus` to emit a compact intent anchor after compaction."""
+    team_filter = getattr(args, "team", None)
+    active_tasks = rig.list_tasks(active_only=True, team=team_filter) if team_filter is not None else rig.list_tasks(active_only=True)
+    return _render_refocus(args, rig.rig_dir, active_tasks)
 
 
 def _format_sqlite_error(msg: str, rig_dir: Optional[Path]) -> str:
@@ -1224,7 +1750,7 @@ def _build_review_success_payload(
 
 def _handle_task_review_and_approve(args: Any, rig: Any) -> int:
     """Execute `stigmerig task review` and `stigmerig task approve` commands."""
-    from stigmerig.cli_dispatch import build_closure_receipt_from_args
+    from stigmerig.cli_dispatch import build_closure_receipt_from_args, record_usage_from_args
 
     merged_touched = list(dict.fromkeys([*(getattr(args, "touched_paths", None) or ()), *_detect_git_touched_paths(rig.rig_dir, args.id)]))
     receipt = build_closure_receipt_from_args(args, rig.rig_dir)
@@ -1245,7 +1771,10 @@ def _handle_task_review_and_approve(args: Any, rig: Any) -> int:
         if not ok:
             print(f"[ERROR] Failed to submit task {args.id} for review: {msg}", file=sys.stderr)
             return 1
-        print(json.dumps(_build_review_success_payload(args, rig, msg, review_diff_metrics, merged_touched), indent=2))
+        payload_out = _build_review_success_payload(args, rig, msg, review_diff_metrics, merged_touched)
+        if usage_rec := record_usage_from_args(rig, args, "review", args.agent):
+            payload_out["usage_recorded"] = usage_rec
+        print(json.dumps(payload_out, indent=2))
         return 0
 
     fu_ids: list[str] = []
@@ -1262,6 +1791,8 @@ def _handle_task_review_and_approve(args: Any, rig: Any) -> int:
     res: dict[str, Any] = {"ok": True, "task_id": args.id, "message": msg, "next_workflow_step": rig.get_next_workflow_step(args.id)}
     if fu_ids:
         res["follow_up_ids"] = fu_ids
+    if usage_rec := record_usage_from_args(rig, args, "approve", args.verifier):
+        res["usage_recorded"] = usage_rec
     print(json.dumps(res, indent=2))
     return 0
 
@@ -1290,6 +1821,13 @@ def _is_expected_cli_error(exc: BaseException) -> bool:
     return False
 
 
+def _require_initialized_dbs(args: Any, rig: Any) -> None:
+    if args.command == "telemetry" and getattr(args, "subcommand", None) == "bundle":
+        return
+    if missing_dbs := [n for n, p in (("queue.db", rig.queue_db_path), ("audit.db", rig.audit_db_path)) if not p.is_file()]:
+        raise FileNotFoundError(f"Uninitialized StigmeRig directory {rig.rig_dir} (missing {', '.join(missing_dbs)}); run 'stigmerig init'")
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """CLI main execution routine."""
     from stigmerig import cli_dispatch
@@ -1314,8 +1852,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _run_init_cli(args, rig)
 
         repo_root = _resolve_worktree_repo_root(args, rig) if args.command == "worktree" else None
-        if missing_dbs := [n for n, p in (("queue.db", rig.queue_db_path), ("audit.db", rig.audit_db_path)) if not p.is_file()]:
-            raise FileNotFoundError(f"Uninitialized StigmeRig directory {rig.rig_dir} (missing {', '.join(missing_dbs)}); run 'stigmerig init'")
+        _require_initialized_dbs(args, rig)
 
         helpers = {
             "repo_root": repo_root,

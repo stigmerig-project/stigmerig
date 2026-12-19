@@ -7,6 +7,8 @@ import shutil, subprocess, threading, pytest
 from stigmerig.db import StigmeRigDB
 from stigmerig.wave import WaveRunner, WorktreeManager
 
+pytestmark = pytest.mark.serial
+
 
 def parse_worktree_porcelain(raw: str) -> list[dict[str, str]]:
     return [{k: v for ln in chunk.splitlines() for k, _, v in (ln.partition(" "),)} for chunk in raw.strip().split("\n\n") if chunk.strip()]

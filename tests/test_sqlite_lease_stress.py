@@ -9,6 +9,8 @@ import threading
 import pytest
 from stigmerig.db import StigmeRigDB
 
+pytestmark = pytest.mark.serial
+
 
 def _build_worker_schedule(worker_idx: int, task_count: int = 20) -> list[tuple[str, bool]]:
     """Pure schedule builder assigning rotated task traversal and deterministic fail targets."""

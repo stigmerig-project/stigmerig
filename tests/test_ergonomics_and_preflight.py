@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from typing import Any, Dict, List, Optional, Tuple
@@ -57,23 +58,47 @@ def _call_cli(argv: List[str], cwd: Path) -> Tuple[int, str, str]:
     return rc, out_buf.getvalue(), err_buf.getvalue()
 
 
-def _init_git_rig(tmp_path: Path, rig_overrides: Optional[Dict[str, Any]] = None) -> tuple[Path, StigmeRigDB]:
-    """Create an initialized git repository with a StigmeRig rig and initial commit."""
-    repo = tmp_path / "repo"
-    repo.mkdir(parents=True, exist_ok=True)
-    _git_cmd(repo, "init")
-    _git_cmd(repo, "config", "user.email", "tester@example.com")
-    _git_cmd(repo, "config", "user.name", "Tester")
+_GIT_RIG_TEMPLATE: Optional[Path] = None
 
-    (repo / "app.py").write_text("def greet() -> str:\n    return 'hi'\n", encoding="utf-8")
-    tests_dir = repo / "tests"
+
+@pytest.fixture(scope="module", autouse=True)
+def _build_git_rig_template(tmp_path_factory: pytest.TempPathFactory) -> None:
+    """Build one clean git + StigmeRig template per module to avoid repeated git init calls."""
+    global _GIT_RIG_TEMPLATE
+    tmpl = tmp_path_factory.mktemp("git_rig_tmpl") / "repo"
+    tmpl.mkdir(parents=True, exist_ok=True)
+    _git_cmd(tmpl, "init")
+    _git_cmd(tmpl, "config", "user.email", "tester@example.com")
+    _git_cmd(tmpl, "config", "user.name", "Tester")
+    (tmpl / "app.py").write_text("def greet() -> str:\n    return 'hi'\n", encoding="utf-8")
+    tests_dir = tmpl / "tests"
     tests_dir.mkdir()
     (tests_dir / "test_sample.py").write_text("def test_ok() -> None:\n    assert True\n", encoding="utf-8")
-    _git_cmd(repo, "add", ".")
-    _git_cmd(repo, "commit", "-m", "initial commit")
+    _git_cmd(tmpl, "add", ".")
+    _git_cmd(tmpl, "commit", "-m", "initial commit")
+    StigmeRigDB(tmpl / ".stigmerig").init_rig(scaffold_icm=False)
+    _GIT_RIG_TEMPLATE = tmpl
 
-    rig = StigmeRigDB(repo / ".stigmerig")
-    rig.init_rig(scaffold_icm=False)
+
+def _init_git_rig(tmp_path: Path, rig_overrides: Optional[Dict[str, Any]] = None) -> tuple[Path, StigmeRigDB]:
+    """Clone the module git+rig template into tmp_path and apply optional rig overrides."""
+    repo = tmp_path / "repo"
+    if _GIT_RIG_TEMPLATE is not None:
+        shutil.copytree(_GIT_RIG_TEMPLATE, repo, symlinks=True)
+        rig = StigmeRigDB(repo / ".stigmerig")
+    else:
+        repo.mkdir(parents=True, exist_ok=True)
+        _git_cmd(repo, "init")
+        _git_cmd(repo, "config", "user.email", "tester@example.com")
+        _git_cmd(repo, "config", "user.name", "Tester")
+        (repo / "app.py").write_text("def greet() -> str:\n    return 'hi'\n", encoding="utf-8")
+        tests_dir = repo / "tests"
+        tests_dir.mkdir()
+        (tests_dir / "test_sample.py").write_text("def test_ok() -> None:\n    assert True\n", encoding="utf-8")
+        _git_cmd(repo, "add", ".")
+        _git_cmd(repo, "commit", "-m", "initial commit")
+        rig = StigmeRigDB(repo / ".stigmerig")
+        rig.init_rig(scaffold_icm=False)
     if rig_overrides:
         cfg_path = repo / ".stigmerig" / "rig.json"
         cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {"version": "0.2.3"}

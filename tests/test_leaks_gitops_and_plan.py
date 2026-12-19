@@ -6,6 +6,7 @@ import concurrent.futures
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import threading
@@ -30,26 +31,56 @@ def _dummy_pem_header() -> str:
     return "-----" + "BEGIN RSA PRIVATE KEY" + "-----"
 
 
-def _init_git_repo(repo_dir: Path) -> None:
-    """Initialize a scratch git repo with deterministic local author config."""
-    subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo_dir, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True, capture_output=True)
+@pytest.fixture(scope="module")
+def _git_repo_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    tpl = tmp_path_factory.mktemp("git_repo_tpl") / "repo"
+    tpl.mkdir()
+    for cmd in (
+        ("init", "-b", "_tpl"),
+        ("config", "user.name", "Test User"),
+        ("config", "user.email", "test@example.com"),
+        ("config", "commit.gpgSign", "false"),
+        ("config", "tag.gpgSign", "false"),
+        ("config", "core.fsmonitor", "false"),
+    ):
+        subprocess.run(["git", *cmd], cwd=tpl, check=True, capture_output=True)
+    return tpl
+
+
+@pytest.fixture(scope="module")
+def _bare_origin_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    bare = tmp_path_factory.mktemp("bare_origin_tpl") / "origin.git"
+    subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+    return bare
+
+
+def _init_git_repo(repo_dir: Path, template_repo: Path) -> None:
+    """Clone a scratch git repo from the module-scoped template directory."""
+    shutil.copytree(template_repo, repo_dir, dirs_exist_ok=True)
 
 
 def _run_cli(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
-    """Run `python -m stigmerig` with local StigmeRig/src pinned on PYTHONPATH."""
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(SRC_DIR)
-    return subprocess.run(
-        [sys.executable, "-m", "stigmerig", *args],
-        cwd=str(cwd),
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
+    """Run stigmerig CLI in-process with cwd switched cleanly and stdout/stderr captured."""
+    import contextlib
+    import io
+    from stigmerig.cli import main as cli_main
+
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    prev_cwd = os.getcwd()
+    try:
+        os.chdir(cwd)
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            try:
+                rc = int(cli_main(args))
+            except SystemExit as exc:
+                rc = int(exc.code) if isinstance(exc.code, int) else 1
+    finally:
+        os.chdir(prev_cwd)
+    return subprocess.CompletedProcess(
+        args=[sys.executable, "-m", "stigmerig", *args],
+        returncode=rc,
+        stdout=out_buf.getvalue(),
+        stderr=err_buf.getvalue(),
     )
 
 
@@ -58,10 +89,10 @@ def test_leaks_module_has_zero_self_matches() -> None:
     assert leaks.scan_file_for_secrets(leaks_src) == []
 
 
-def test_leaks_staged_paths_env_sentinel_and_history(tmp_path: Path) -> None:
+def test_leaks_staged_paths_env_sentinel_and_history(tmp_path: Path, _git_repo_template: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
-    _init_git_repo(repo)
+    _init_git_repo(repo, _git_repo_template)
 
     clean_py = repo / "clean.py"
     clean_py.write_text("VALUE = 42\n", encoding="utf-8")
@@ -102,13 +133,18 @@ def test_leaks_staged_paths_env_sentinel_and_history(tmp_path: Path) -> None:
     assert any(item.get("source") == "git_history" for item in res_hist["findings"])
 
 
-def test_gitops_lock_recovery_and_checkpoint_pre_post_push(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_gitops_lock_recovery_and_checkpoint_pre_post_push(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _git_repo_template: Path,
+    _bare_origin_template: Path,
+) -> None:
     bare_origin = tmp_path / "origin.git"
-    subprocess.run(["git", "init", "--bare", str(bare_origin)], check=True, capture_output=True)
+    shutil.copytree(_bare_origin_template, bare_origin)
 
     repo = tmp_path / "work"
     repo.mkdir()
-    _init_git_repo(repo)
+    _init_git_repo(repo, _git_repo_template)
     subprocess.run(["git", "checkout", "-b", "main"], cwd=repo, check=True, capture_output=True)
     app_file = repo / "app.txt"
     app_file.write_text("v1\n", encoding="utf-8")

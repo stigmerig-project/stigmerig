@@ -1,6 +1,8 @@
 """Hermetic tests for CLI CR/LF, status, audit, upfront verifier, CWD .stigmerig, and .git output guards."""
 
 from pathlib import Path
+import shutil
+import subprocess
 import pytest
 import stigmerig.cli as cli
 
@@ -23,11 +25,29 @@ def _rejects(capsys: pytest.CaptureFixture[str], argv: list[str]) -> bool:
     return cli.main(argv) == 1 and "[ERROR]" in capsys.readouterr().err
 
 
+@pytest.fixture(scope="module")
+def _rig_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    d = tmp_path_factory.mktemp("cli_rig_tmpl") / "ws" / ".stigmerig"
+    d.parent.mkdir(parents=True)
+    assert cli.main(["--rig-dir", str(d), "init", "--no-icm"]) == 0
+    assert cli.main(["--rig-dir", str(d), "task", "create", "--id", "TSK-1", "--title", "S"]) == 0
+    return d
+
+
+@pytest.fixture(scope="module")
+def _git_rig_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    repo = tmp_path_factory.mktemp("cli_git_tmpl") / "repo"
+    repo.mkdir()
+    for gc in (["init", "-b", "main"], ["commit", "--allow-empty", "-m", "init"]):
+        subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@l", "-c", "commit.gpgsign=false", *gc], cwd=repo, check=True, capture_output=True)
+    assert cli.main(["--rig-dir", str(repo / ".stigmerig"), "init", "--no-icm"]) == 0
+    return repo
+
+
 @pytest.fixture
-def rig_dir(tmp_path: Path) -> Path:
+def rig_dir(tmp_path: Path, _rig_template: Path) -> Path:
     d = tmp_path / "ws" / ".stigmerig"
-    (tmp_path / "ws").mkdir()
-    assert cli.main(["--rig-dir", str(d), "init", "--no-icm"]) == 0 and cli.main(["--rig-dir", str(d), "task", "create", "--id", "TSK-1", "--title", "S"]) == 0
+    shutil.copytree(_rig_template, d, symlinks=True)
     return d
 
 
@@ -87,7 +107,7 @@ def test_default_cwd_stigmerig_collision_and_git_output_guards(rig_dir: Path, tm
     assert cli.main(["--rig-dir", str(rig_dir), "telemetry", "metrics", "--output", str(repo / ".github/m.md")]) == 0
 
 
-def test_control_escape_flags_and_worktree_prune_recovery(rig_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_control_escape_flags_and_worktree_prune_recovery(rig_dir: Path, _git_rig_template: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     import json, shutil, subprocess
     from stigmerig.db import StigmeRigDB
     from stigmerig.wave import WorktreeManager
@@ -100,10 +120,7 @@ def test_control_escape_flags_and_worktree_prune_recovery(rig_dir: Path, tmp_pat
     monkeypatch.chdir(rig_dir.parent)
     assert all((capsys.readouterr(), cli.main(a) == 1 and (e := capsys.readouterr().err).startswith("[ERROR]") and "git repository" in e.lower())[1] for a in (["--rig-dir", str(rig_dir), "worktree", "prune"], ["worktree", "prune"]))
     g_repo, g_rig = tmp_path / "git_ws", tmp_path / "git_ws" / ".stigmerig"
-    g_repo.mkdir()
-    for gc in (["init", "-b", "main"], ["commit", "--allow-empty", "-m", "init"]):
-        subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@l", "-c", "commit.gpgsign=false", *gc], cwd=g_repo, check=True, capture_output=True)
-    assert cli.main(["--rig-dir", str(g_rig), "init", "--no-icm"]) == 0
+    shutil.copytree(_git_rig_template, g_repo, symlinks=True)
     db, wt_mgr = StigmeRigDB(rig_dir=g_rig), WorktreeManager(repo_root=g_repo)
     st_map = {"TSK-DONE": "done", "TSK-CANC1": "cancelled", "TSK-CANC2": "canceled", "TSK-ARCH": "archived", "TSK-WORK": "working", "TSK-BLK": "blocked", "TSK-TODO": "todo"}
     with db.get_queue_conn() as conn:
@@ -126,17 +143,15 @@ def test_control_escape_flags_and_worktree_prune_recovery(rig_dir: Path, tmp_pat
     assert out2["dry_run"] is False and set(out2["deleted_branches"]) == {f"task/{t}" for t in term_ids} and refs() == {f"task/{k}" for k in (*keep_ids, "TSK-STALE")} and all((g_repo / ".worktrees" / k / "diag.txt").read_text(encoding="utf-8") == k for k in keep_ids)
 
 
-def test_worktree_prune_dry_run_output_stigmerig_root_and_legacy_ids(rig_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    import json, shutil, subprocess
+def test_worktree_prune_dry_run_output_stigmerig_root_and_legacy_ids(rig_dir: Path, _git_rig_template: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    import json
     from stigmerig.db import StigmeRigDB
     from stigmerig.wave import WorktreeManager
 
     g_repo, g_rig, plain_cwd, link_cwd, dir_link, sym_f = (tmp_path / n for n in ("g_ws", "g_ws/.stigmerig", "plain_cwd", "link_cwd", "dir_link", "sym.json"))
-    for p in (g_repo, plain_cwd, link_cwd):
+    for p in (plain_cwd, link_cwd):
         p.mkdir(parents=True, exist_ok=True)
-    for gc in (["init", "-b", "main"], ["commit", "--allow-empty", "-m", "init"]):
-        subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@l", "-c", "commit.gpgsign=false", *gc], cwd=g_repo, check=True, capture_output=True)
-    assert cli.main(["--rig-dir", str(g_rig), "init", "--no-icm"]) == 0
+    shutil.copytree(_git_rig_template, g_repo, symlinks=True)
     _link_dir(link_cwd / ".stigmerig", g_rig)
     _link_dir(dir_link, tmp_path / "real_out")
     monkeypatch.delenv("STIGMERIG_ROOT", raising=False)
@@ -235,17 +250,14 @@ def test_unicode_format_bidi_separator_upfront_rejection(rig_dir: Path, tmp_path
         assert _rejects(capsys, ["task", "list"])
 
 
-def test_prune_worktrees_lock_midop_and_external_linked_worktrees(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    import json, shutil, subprocess, threading
+def test_prune_worktrees_lock_midop_and_external_linked_worktrees(_git_rig_template: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    import json, threading
     from stigmerig.db import StigmeRigDB
     from stigmerig.wave import GIT_IN_PROGRESS_MARKERS, WorktreeManager, _git_dir
 
     g_repo, g_rig, ext_dir = tmp_path / "repo", tmp_path / "repo/.stigmerig", tmp_path / "ext"
-    for p in (g_repo, ext_dir):
-        p.mkdir(parents=True)
-    for gc in (["init", "-b", "main"], ["commit", "--allow-empty", "-m", "init"]):
-        subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@l", "-c", "commit.gpgsign=false", *gc], cwd=g_repo, check=True, capture_output=True)
-    assert cli.main(["--rig-dir", str(g_rig), "init", "--no-icm"]) == 0
+    ext_dir.mkdir(parents=True)
+    shutil.copytree(_git_rig_template, g_repo, symlinks=True)
     db, wt_mgr = StigmeRigDB(rig_dir=g_rig), WorktreeManager(repo_root=g_repo)
 
     class _TrackedRLock:

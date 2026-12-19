@@ -11,6 +11,8 @@ import threading
 import pytest
 from stigmerig.db import StigmeRigDB
 
+pytestmark = pytest.mark.serial
+
 
 def _expected_evidence_binding(agent: str, verifier: str, session_id: str, artifacts: list[tuple[str, bytes]]) -> tuple[dict[str, object], str]:
     """Pure builder returning expected completion payload and SHA-256 audit payload_hash."""

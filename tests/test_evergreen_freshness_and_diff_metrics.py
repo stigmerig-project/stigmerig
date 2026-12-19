@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import shutil
 import subprocess
 import sys
 import time
@@ -27,7 +28,27 @@ from stigmerig.traps import (
 from stigmerig.wave import WaveRunner, WorktreeManager
 
 
+_BARE_GIT_TMPL: Path | None = None
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _build_bare_git_tmpl(tmp_path_factory: pytest.TempPathFactory) -> None:
+    global _BARE_GIT_TMPL
+    tmpl = tmp_path_factory.mktemp("evergreen_git_tmpl") / "repo"
+    tmpl.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-b", "main"], cwd=tmpl, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=tmpl, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@local"], cwd=tmpl, check=True, capture_output=True)
+    _BARE_GIT_TMPL = tmpl
+
+
 def _init_git_repo(repo: Path) -> None:
+    if _BARE_GIT_TMPL is not None and not (repo / ".git").exists():
+        if repo.exists():
+            shutil.copytree(_BARE_GIT_TMPL / ".git", repo / ".git", symlinks=True)
+        else:
+            shutil.copytree(_BARE_GIT_TMPL, repo, symlinks=True)
+        return
     subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "config", "user.email", "test@local"], cwd=repo, check=True, capture_output=True)

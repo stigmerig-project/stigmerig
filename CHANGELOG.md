@@ -1,0 +1,83 @@
+# Changelog
+
+All notable public changes to StigmeRig are documented in this file.
+This project uses Semantic Versioning and keeps zero runtime dependencies (`dependencies = []`).
+
+## [0.6.0] - 2026-12-19
+
+### Added
+
+- **Federated Witness Posture & `--min-repos` (`press.py`, `cli_dispatch.py`, `cli.py`):** Attached allowlisted `witness_status` and strict-boolean `anchor_signed` per repo inside `build_federated_snapshot_v1()`, deduplicated `safe_path`/`repo_id` in `_run_federated_press()`, and added validated `--min-repos` (requiring `--snapshot --strict`).
+- **Guided Doctor & Blocked-Gate Fix Hints (`doctor.py`, `gate.py`, `policy.py`, `guide.py`):** Added read-only `doctor --guided` (`<= 4` Cowan repair cards, zero disk writes, `--output` blocked), `format_gate_blocked_cowan()`, `format_policy_blocked_cowan()`, and `Fix:` remediation lines on blocked plain-text outputs.
+- **SSH Git-Tag Witness Signing Guide (`docs/CI_SIGNED_WITNESS_RECIPE.md`):** Added hardened `git config --local gpg.format ssh` alternative with `set -euo pipefail`, `EXIT` cleanup, `allowed_signers`, and post-anchor verification.
+
+### Changed
+
+- **Cold-CLI Fast Path (`db_helpers.py`, `traps_config.py`, `mcp_guard.py`, `policy.py`):** Eliminated `_strptime`, `stigmerig.mcp_guard`, and eager `stigmerig.rules` imports from `policy check --json` (`231.1 ms -> 180.8 ms`, `-21.8%`) and `doctor --compact` (`295.2 ms -> 262.5 ms` quiet run, min `245.6 ms`).
+- **Guide Sync (`guide.py`):** Documented `policy migrate`, `press --snapshot --min-repos`, exit code `2`, and `doctor --guided`.
+
+### Security
+
+- Hardened `verify_audit_witness()` and `anchor_witness_to_git_tag()` with shared `_has_unsafe_witness_git_dir()` checks (symlinks, junctions, gitfiles, `commondir`, `packed-refs`, `config`, tag ref subpaths).
+- Hardened `load_rig_config()` with ancestor reparse-link checks, `O_NOFOLLOW | O_NONBLOCK`, `os.fstat`, `2 MiB` cap, 4-tuple cache key, and `RecursionError` guards; routed `_read_press_repo_id()` through `_read_rig_json_strict()`.
+- Failed closed in `_is_strict_repo_ok()` when `witness_status == "invalid"`, caught `OverflowError` in `_is_finite_budget_num()`, enforced exact `datetime.datetime(...)` validation rejecting `T24:00:00Z`, and hardened Cowan sanitizers against OSC/C1/BiDi controls and spaced `--rig-dir` quoting.
+
+## [0.5.0] - 2026-12-19
+
+### Added
+
+- **Federated Snapshot Envelope (`press.py`, `cli_dispatch.py`):** Added opt-in `--snapshot` (`stigmerig.press.federated.v1`) with canonical sorting, `allow_nan=False` SHA-256 `snapshot_digest`, `cowan_chunks <= 4`, and deterministic exit codes (`0`/`1`/`2`), preserving the 12-key base contract.
+- **AU-10 Witness CI Recipe (`docs/CI_SIGNED_WITNESS_RECIPE.md`):** Added a hardened copy-paste GitHub Actions workflow covering isolated GPG signing, pre-sign anti-truncation checks, split governance bundle export, and strict federated fleet checks.
+- **Dry-Run RBAC Migration (`policy.py`):** Added `stigmerig policy migrate --to team|enterprise` defaulting to read-only previews with starter `observer`, `builder`, and `verifier` roles and zero solo drag.
+
+### Changed
+
+- **Cold-CLI Lazy Dispatch (`traps_config.py`, `db_helpers.py`, `policy.py`, `plan.py`):** Decoupled `traps_config` from `traps_engine` and deferred heavy stdlib/domain imports via PEP 562 `__getattr__`. Cold 5-run medians improved to `185.3 ms` (`refocus --no-git --json`, `-28.6%`), `208.2 ms` (`policy check --json`, `-17.0%`), and `292.8 ms` (`doctor --compact`).
+- **Deterministic Tie-Breaking:** Added `(repo_id, epic_id)` tie-breaker before the `limit` slice in `build_federated_press_digest()`.
+
+### Security
+
+- Closed all three verified LOW AppSec items from the Cycle 46 release audit (`nist_report.py`, `db.py`, `db_helpers.py`).
+- Hardened `_read_rig_json_strict()` (`2 MiB` cap, `O_NOFOLLOW | O_NONBLOCK`, `os.fstat`, `RecursionError`) and routed `apply_rig_profile()`, `load_require_distinct_model_family()`, and `load_allowed_teams()` through it.
+- Hardened `_load_blocker_traps_doc()` so corrupt, oversized, nested, or linked registries never clobber `traps.json`.
+- Extended witness cache keys with mapping-only `anchor["ref"]` validation, 4-tuple stat signatures, and full `.git`/`packed-refs`/tag reparse-link bypasses.
+- Hardened `--snapshot --strict` to exit `1` on partial `skipped_repos` and checked `abspath` ancestors in `_validate_federated_rig_path()`.
+
+## [0.4.0] - 2026-12-19
+
+### Added
+
+- **Progressive Profiles & Policy CLI (`policy.py`):**
+  - Added `init --profile solo|team|enterprise` for additive, idempotent graduation.
+  - Added `policy check [--strict]`, `policy diff`, `policy apply`, `policy explain`, and `policy simulate`.
+- **Doctor Remediation & Compliance UI (`doctor.py`, `ui/compliance.js`):**
+  - Added `doctor --compact`, `--fix-preview`, `--fix [--dry-run]`, `--check-skills`, and `--markdown`.
+  - Added the Compliance panel (`GET /api/policy`, `GET /api/bundle`, `GET /api/nist-report`) with strict-boolean witness badges.
+- **Multi-Team Tenancy & MCP RBAC:**
+  - Added `--team`, `allowed_teams`, and `mcp.roles` (`STIGMERIG_MCP_ROLE`) across `34` typed MCP tools (`26` in-process).
+  - Added `telemetry rbac`, `telemetry budget`, `telemetry otel`, `telemetry bundle`, and cross-model verifier gates.
+- **NIST AI Evidence & Witness Anchoring (`nist_report.py`):**
+  - Added read-only `audit report` (`--require-control`, `--strict`, `--min-entries`) for local artifact subsets.
+  - Added `audit witness` (`--sign`, `--anchor-git-tag`, `--verify`) and `audit verify --witness`.
+  - Added `press --federate` with witness posture rollups and `gate --policy-check --entropy`.
+- **Tests:** Added live E2E smoke test (`tests/test_e2e_solo_to_enterprise_smoke.py`), 300-case deterministic fuzz tests, and loader hardening regressions.
+
+### Changed
+
+- **Cold-CLI Performance:** Replaced `Path.as_uri()` with `urllib.parse.quote` in `open_sqlite_readonly()` and deferred `concurrent.futures` import in `traps_freshness.py`.
+- **Read-Only `refocus` Bypass:** Skipped `stigmerig.db` import during `refocus` (`doctor --compact` `294.1 ms`, `policy check` `273.5 ms`, `refocus --no-git` `259.2 ms` medians).
+- **Complexity Reduction:** Lowered whole-repo maximum cyclomatic complexity from `102` to `<=25` across `wave.py`, `traps_cli.py`, `traps_freshness.py`, `traps_engine.py`, `telemetry.py`, and `db.py` with zero import cycles.
+
+### Security
+
+- Enforced fail-closed `STIGMERIG_MCP_ROLE` checks when `mcp.roles` is configured.
+- Hardened JSON and trap registry loaders with `O_NOFOLLOW | O_NONBLOCK`, `os.fstat` regular-file checks, size caps, and `RecursionError` guards.
+- Checked raw un-resolved rig paths for symlinks/junctions before `Path.resolve()` in `refocus`.
+- Added explicit SQLite handle closing in `refocus` and bounded Windows `PermissionError` retry in `atomic_write_text()`.
+
+## [0.3.4] - 2026-12-18
+
+### Changed
+
+- Updated the bundled `stigmerig` skill router across all `21` command groups.
+- Refreshed public documentation, policy schemas, and sanitized UI screenshots for `Needs You` and `Press`.

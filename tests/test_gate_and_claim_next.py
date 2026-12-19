@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import time
@@ -62,28 +63,53 @@ def _call_cli(argv: List[str], cwd: Path) -> Tuple[int, str, str]:
     return rc, out_buf.getvalue(), err_buf.getvalue()
 
 
+_GATE_GIT_TEMPLATE: Optional[Path] = None
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _build_gate_git_template(tmp_path_factory: pytest.TempPathFactory) -> None:
+    """Build one clean baseline git repo per module for _make_git_rig cloning."""
+    global _GATE_GIT_TEMPLATE
+    tmpl = tmp_path_factory.mktemp("gate_git_tmpl") / "repo"
+    (tmpl / "tests").mkdir(parents=True, exist_ok=True)
+    (tmpl / ".stigmerig").mkdir(parents=True, exist_ok=True)
+    (tmpl / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+    (tmpl / "app.py").write_text("def add(x: int, y: int) -> int:\n    return x + y\n", encoding="utf-8")
+    (tmpl / "tests" / "test_sample.py").write_text("def test_ok() -> None:\n    assert 1 == 1\n    assert 2 == 2\n", encoding="utf-8")
+    _git_cmd(tmpl, "init")
+    _git_cmd(tmpl, "config", "user.name", "Tester")
+    _git_cmd(tmpl, "config", "user.email", "tester@example.com")
+    _git_cmd(tmpl, "add", "AGENTS.md", "app.py", "tests/test_sample.py")
+    _git_cmd(tmpl, "commit", "-m", "init")
+    _GATE_GIT_TEMPLATE = tmpl
+
+
 def _make_git_rig(
     base: Path,
     *,
     rig_cfg: Optional[Dict[str, Any]] = None,
     traps: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[Path, Path]:
-    """Create an initialized git repo with .stigmerig config and one baseline commit."""
+    """Clone the module git repo template with .stigmerig config."""
     repo = base / "repo"
     rig_dir = repo / ".stigmerig"
-    (repo / "tests").mkdir(parents=True, exist_ok=True)
+    if _GATE_GIT_TEMPLATE is not None:
+        shutil.copytree(_GATE_GIT_TEMPLATE, repo, symlinks=True)
+    else:
+        (repo / "tests").mkdir(parents=True, exist_ok=True)
+        rig_dir.mkdir(parents=True, exist_ok=True)
+        (repo / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+        (repo / "app.py").write_text("def add(x: int, y: int) -> int:\n    return x + y\n", encoding="utf-8")
+        (repo / "tests" / "test_sample.py").write_text("def test_ok() -> None:\n    assert 1 == 1\n    assert 2 == 2\n", encoding="utf-8")
+        _git_cmd(repo, "init")
+        _git_cmd(repo, "config", "user.name", "Tester")
+        _git_cmd(repo, "config", "user.email", "tester@example.com")
+        _git_cmd(repo, "add", "AGENTS.md", "app.py", "tests/test_sample.py")
+        _git_cmd(repo, "commit", "-m", "init")
     rig_dir.mkdir(parents=True, exist_ok=True)
     (rig_dir / "rig.json").write_text(json.dumps(rig_cfg or {"version": "0.2.3"}, indent=2), encoding="utf-8")
     if traps is not None:
         (rig_dir / "traps.json").write_text(json.dumps({"version": "1.0.0", "traps": traps}, indent=2), encoding="utf-8")
-    (repo / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
-    (repo / "app.py").write_text("def add(x: int, y: int) -> int:\n    return x + y\n", encoding="utf-8")
-    (repo / "tests" / "test_sample.py").write_text("def test_ok() -> None:\n    assert 1 == 1\n    assert 2 == 2\n", encoding="utf-8")
-    _git_cmd(repo, "init")
-    _git_cmd(repo, "config", "user.name", "Tester")
-    _git_cmd(repo, "config", "user.email", "tester@example.com")
-    _git_cmd(repo, "add", "AGENTS.md", "app.py", "tests/test_sample.py")
-    _git_cmd(repo, "commit", "-m", "init")
     return repo, rig_dir
 
 

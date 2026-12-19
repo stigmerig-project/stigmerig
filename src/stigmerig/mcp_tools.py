@@ -1,4 +1,4 @@
-"""Typed 21-tool MCP catalog and safe CLI argv builder for StigmeRig."""
+"""Typed 34-tool MCP catalog and safe CLI argv builder for StigmeRig."""
 
 from __future__ import annotations
 
@@ -379,13 +379,150 @@ _SPECS: tuple[ToolSpec, ...] = (
         required=("scope",),
         json_flag=True,
     ),
+    _spec(
+        "stigmerig_doctor",
+        "Run read-only 4-chunk health triage with optional skill drift and strict mode.",
+        ("doctor",),
+        {"check_skills": _bool_prop("Include read-only installed skill drift and version check"), "strict": _bool_prop("Fail on warnings as well as critical issues")},
+        {"check_skills": "--check-skills", "strict": "--strict"},
+        bool_fields=("check_skills", "strict"),
+        json_flag=True,
+    ),
+    _spec(
+        "stigmerig_policy_check",
+        "Validate rig.json policy schema and coherence fail-closed (read-only).",
+        ("policy", "check"),
+        {"strict": _bool_prop("Fail on warnings as well as policy violations")},
+        {"strict": "--strict"},
+        bool_fields=("strict",),
+        json_flag=True,
+    ),
+    _spec(
+        "stigmerig_policy_diff",
+        "Preview additive rig.json policy profile upgrades (solo|team|enterprise) fail-closed (read-only).",
+        ("policy", "diff"),
+        {"profile": {"type": "string", "enum": ["solo", "team", "enterprise"], "description": "Target profile to preview (solo, team, or enterprise)"}},
+        {"profile": "--profile"},
+        required=("profile",),
+        json_flag=True,
+    ),
+    _spec(
+        "stigmerig_audit_summary",
+        "Emit compact read-only audit digest without raw payloads.",
+        ("audit", "summary"),
+        {"min_entries": _int_prop("Minimum verified audit entries required (anti-truncation floor)")},
+        {"min_entries": "--min-entries"},
+        json_flag=True,
+    ),
+    _spec(
+        "stigmerig_audit_verify",
+        "Verify WORM audit SHA-256 chain integrity, optional Merkle witness receipt, and entry floor (read-only).",
+        ("audit", "verify"),
+        {
+            "witness": _str_prop("Optional repo-relative witness JSON receipt path to verify alongside audit.db"),
+            "min_entries": _int_prop("Minimum verified audit entries required (anti-truncation floor)"),
+        },
+        {"witness": "--witness", "min_entries": "--min-entries"},
+        path_fields=("witness",),
+        json_flag=True,
+    ),
+    _spec(
+        "stigmerig_nist_report",
+        "Export read-only NIST AI / SP 800-218A / CAISI report with optional control assertions.",
+        ("audit", "report"),
+        {
+            "require_control": _str_or_list_prop("Required control ID(s) that must have status 'met'"),
+            "strict": _bool_prop("Fail closed (exit 1) if any control is not 'met'"),
+            "min_entries": _int_prop("Minimum verified audit entries required (anti-truncation floor)"),
+            "format": _str_prop("Output format (json or markdown)"),
+        },
+        {"require_control": "--require-control", "strict": "--strict", "min_entries": "--min-entries", "format": "--format"},
+        bool_fields=("strict",),
+        repeatable=("require_control",),
+        json_flag=False,
+    ),
+    _spec(
+        "stigmerig_telemetry_budget",
+        "Evaluate recorded token and USD spend against rig.json budgets (read-only).",
+        ("telemetry", "budget"),
+        {"strict": _bool_prop("Fail (exit 1) on budget warning/downgrade while preserving exit 2 on halt")},
+        {"strict": "--strict"},
+        bool_fields=("strict",),
+        json_flag=True,
+    ),
+    _spec(
+        "stigmerig_telemetry_rbac",
+        "Summarize aggregate MCP RBAC allow/deny counters without database writes (read-only).",
+        ("telemetry", "rbac"),
+        {"strict": _bool_prop("Fail (exit 1) when recorded deny count > 0")},
+        {"strict": "--strict"},
+        bool_fields=("strict",),
+        json_flag=True,
+    ),
+    _spec(
+        "stigmerig_telemetry_bundle",
+        "Export redacted governance evidence bundle/manifest or verify saved bundles offline (read-only).",
+        ("telemetry", "bundle"),
+        {
+            "manifest": _bool_prop("Emit compact deterministic integrity manifest instead of full bundle"),
+            "verify_manifest": _str_prop("Repo-relative governance bundle manifest JSON file to verify"),
+            "verify_bundle": _str_prop("Repo-relative saved governance bundle JSON file to verify offline"),
+            "min_entries": _int_prop("Minimum verified audit entries required (requires verify_bundle or verify_manifest)"),
+        },
+        {
+            "manifest": "--manifest",
+            "verify_manifest": "--verify-manifest",
+            "verify_bundle": "--verify-bundle",
+            "min_entries": "--min-entries",
+        },
+        bool_fields=("manifest",),
+        path_fields=("verify_manifest", "verify_bundle"),
+        json_flag=True,
+    ),
+    _spec(
+        "stigmerig_telemetry_otel",
+        "Export read-only OpenTelemetry GenAI and optional governance spans without file writes.",
+        ("telemetry", "otel"),
+        {
+            "include_governance": _bool_prop(
+                "Include read-only stigmerig.mcp_rbac and stigmerig.audit_chain governance spans"
+            ),
+        },
+        {"include_governance": "--include-governance"},
+        bool_fields=("include_governance",),
+        json_flag=False,
+    ),
+    _spec(
+        "stigmerig_telemetry_bands",
+        "Evaluate Western Electric statistical control bands across task metrics without writes (read-only).",
+        ("telemetry", "bands"),
+        {},
+        {},
+        json_flag=True,
+    ),
+    _spec(
+        "stigmerig_telemetry_metrics",
+        "Export task duration, Anti-DMV ratios, wave topology, control bands, budget, and RBAC metrics (read-only).",
+        ("telemetry", "metrics"),
+        {},
+        {},
+        json_flag=True,
+    ),
+    _spec(
+        "stigmerig_telemetry_friction",
+        "Export active post-ship agent friction notes without archiving or disk writes (read-only).",
+        ("telemetry", "friction"),
+        {"limit": _int_prop("Maximum recent active friction entries to return (default 100)")},
+        {"limit": "--limit"},
+        json_flag=True,
+    ),
 )
 
 TOOL_SPECS: dict[str, ToolSpec] = {spec.name: spec for spec in _SPECS}
 
 
 def list_tool_definitions() -> list[dict[str, Any]]:
-    """Return MCP tools/list entries for all 21 typed StigmeRig tools."""
+    """Return MCP tools/list entries for all 34 typed StigmeRig tools."""
     return [
         {"name": spec.name, "description": spec.description, "inputSchema": spec.input_schema}
         for spec in _SPECS
@@ -406,6 +543,15 @@ def _assert_no_flag_prefix(key: str, value: str) -> None:
     """Reject leading-dash values on path and list fields to prevent option injection."""
     if value.strip().startswith("-"):
         raise ValueError(f"Argument '{key}' cannot start with '-'")
+
+
+def _validate_scalar_schema(spec: ToolSpec, key: str, value: Any) -> None:
+    """Enforce declared integer type and enum constraints without altering error-surface defaults."""
+    prop = (spec.input_schema.get("properties") or {}).get(key) or {}
+    if prop.get("type") == "integer" and (isinstance(value, bool) or not isinstance(value, int)):
+        raise ValueError(f"Argument '{key}' must be an integer")
+    if "enum" in prop and value not in prop["enum"]:
+        raise ValueError(f"Argument '{key}' must be one of {prop['enum']!r}")
 
 
 def _append_field_args(argv: list[str], spec: ToolSpec, key: str, value: Any) -> None:
@@ -434,6 +580,7 @@ def _append_field_args(argv: list[str], spec: ToolSpec, key: str, value: Any) ->
         return
     if isinstance(value, bool):
         raise ValueError(f"Argument '{key}' cannot be boolean")
+    _validate_scalar_schema(spec, key, value)
     sval = str(value)
     if key in spec.path_fields:
         _assert_no_flag_prefix(key, sval)

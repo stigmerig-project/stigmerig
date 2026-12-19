@@ -40,6 +40,19 @@ EXPECTED_TOOLS = {
     "stigmerig_press",
     "stigmerig_pushback_check",
     "stigmerig_escalation_check",
+    "stigmerig_doctor",
+    "stigmerig_policy_check",
+    "stigmerig_policy_diff",
+    "stigmerig_audit_summary",
+    "stigmerig_audit_verify",
+    "stigmerig_nist_report",
+    "stigmerig_telemetry_bands",
+    "stigmerig_telemetry_budget",
+    "stigmerig_telemetry_bundle",
+    "stigmerig_telemetry_friction",
+    "stigmerig_telemetry_metrics",
+    "stigmerig_telemetry_otel",
+    "stigmerig_telemetry_rbac",
 }
 
 JSON_TOOLS = {
@@ -54,6 +67,17 @@ JSON_TOOLS = {
     "stigmerig_needs_you",
     "stigmerig_pushback_check",
     "stigmerig_escalation_check",
+    "stigmerig_doctor",
+    "stigmerig_policy_check",
+    "stigmerig_policy_diff",
+    "stigmerig_audit_summary",
+    "stigmerig_audit_verify",
+    "stigmerig_telemetry_bands",
+    "stigmerig_telemetry_budget",
+    "stigmerig_telemetry_bundle",
+    "stigmerig_telemetry_friction",
+    "stigmerig_telemetry_metrics",
+    "stigmerig_telemetry_rbac",
 }
 
 MINIMAL_VALID_ARGS: dict[str, dict] = {
@@ -83,6 +107,19 @@ MINIMAL_VALID_ARGS: dict[str, dict] = {
     "stigmerig_press": {},
     "stigmerig_pushback_check": {"paths": "src/app.py"},
     "stigmerig_escalation_check": {"scope": "src/app.py"},
+    "stigmerig_doctor": {},
+    "stigmerig_policy_check": {},
+    "stigmerig_policy_diff": {"profile": "solo"},
+    "stigmerig_audit_summary": {},
+    "stigmerig_audit_verify": {},
+    "stigmerig_nist_report": {},
+    "stigmerig_telemetry_bands": {},
+    "stigmerig_telemetry_budget": {},
+    "stigmerig_telemetry_bundle": {},
+    "stigmerig_telemetry_friction": {},
+    "stigmerig_telemetry_metrics": {},
+    "stigmerig_telemetry_otel": {},
+    "stigmerig_telemetry_rbac": {},
 }
 
 EXPECTED_SUBCOMMANDS: dict[str, list[str]] = {
@@ -107,6 +144,19 @@ EXPECTED_SUBCOMMANDS: dict[str, list[str]] = {
     "stigmerig_press": ["press"],
     "stigmerig_pushback_check": ["pushback", "check"],
     "stigmerig_escalation_check": ["escalation", "check"],
+    "stigmerig_doctor": ["doctor"],
+    "stigmerig_policy_check": ["policy", "check"],
+    "stigmerig_policy_diff": ["policy", "diff"],
+    "stigmerig_audit_summary": ["audit", "summary"],
+    "stigmerig_audit_verify": ["audit", "verify"],
+    "stigmerig_nist_report": ["audit", "report"],
+    "stigmerig_telemetry_bands": ["telemetry", "bands"],
+    "stigmerig_telemetry_budget": ["telemetry", "budget"],
+    "stigmerig_telemetry_bundle": ["telemetry", "bundle"],
+    "stigmerig_telemetry_friction": ["telemetry", "friction"],
+    "stigmerig_telemetry_metrics": ["telemetry", "metrics"],
+    "stigmerig_telemetry_otel": ["telemetry", "otel"],
+    "stigmerig_telemetry_rbac": ["telemetry", "rbac"],
 }
 
 
@@ -115,9 +165,9 @@ def _has_pair(argv: list[str], flag: str, value: str) -> bool:
 
 
 def test_tool_specs_and_forbidden_flags_contract() -> None:
-    """TOOL_SPECS exposes exact 21 tools and FORBIDDEN_FLAGS blocks privilege bypasses."""
+    """TOOL_SPECS exposes exact 34 tools and FORBIDDEN_FLAGS blocks privilege bypasses."""
     assert set(TOOL_SPECS.keys()) == EXPECTED_TOOLS
-    assert len(TOOL_SPECS) == 21
+    assert len(TOOL_SPECS) == 34
     assert FORBIDDEN_FLAGS == frozenset(
         {
             "--allow-self-approval",
@@ -129,9 +179,9 @@ def test_tool_specs_and_forbidden_flags_contract() -> None:
 
 
 def test_list_tool_definitions_structure_and_safety() -> None:
-    """list_tool_definitions returns 21 valid schemas with rig_dir and no forbidden flags."""
+    """list_tool_definitions returns 34 valid schemas with rig_dir and no forbidden flags."""
     defs = list_tool_definitions()
-    assert len(defs) == 21
+    assert len(defs) == 34
     assert {d["name"] for d in defs} == EXPECTED_TOOLS
 
     forbidden_props = {

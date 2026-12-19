@@ -175,6 +175,66 @@ def _split_epics_and_leaves(
     return epics, by_epic, unassigned
 
 
+def apply_front_page_limit(digest: Mapping[str, Any], limit: Optional[int]) -> Dict[str, Any]:
+    """Cap a Front Page digest to top N active/needs-you epics (Cowan 4-chunk cap)."""
+    if limit is None:
+        return {**dict(digest), "truncated_epics": 0}
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        raise ValueError("limit must be a non-negative integer")
+    journals = list(digest.get("journals") or ())
+    if limit == 0 or len(journals) <= limit:
+        return {**dict(digest), "truncated_epics": 0}
+    ranked = sorted(
+        journals,
+        key=lambda j: (
+            -(int(j["counts"]["waiting_human"]) + int(j["counts"]["review"]) + int(j["counts"]["blocked"])),
+            -int(j["counts"]["total"] - j["counts"]["done"]),
+        ),
+    )
+    kept = ranked[:limit]
+    truncated = len(ranked) - limit
+    headline = dict(digest.get("headline_counts") or {})
+    md_lines = [
+        f"# Front Page ({digest.get('repo_id') or 'local'})",
+        f"- Visible Tasks: {headline.get('visible_tasks', 0)} | Epics: {headline.get('epics', len(journals))} | Needs You: {digest.get('needs_you_count', 0)}",
+        *[j["markdown"] for j in kept],
+        f"_(+{truncated} more epics; omit --limit to view all)_",
+    ]
+    return {**dict(digest), "journals": kept, "truncated_epics": truncated, "markdown": "\n\n".join(md_lines)}
+
+
+def _extract_front_page_posture(telemetry_summary: Mapping[str, Any]) -> tuple[str, Dict[str, Any], Dict[str, Any]]:
+    raw_b = telemetry_summary.get("budget_status")
+    b_state = str(raw_b.get("status") or "unconfigured") if isinstance(raw_b, Mapping) else str(raw_b or "unconfigured")
+    raw_e = telemetry_summary.get("escalation_posture")
+    if isinstance(raw_e, Mapping):
+        esc = {
+            "status": str(raw_e.get("status") or "unknown"),
+            "degraded": bool(raw_e.get("degraded", False)),
+            "policy_lock_configured": bool(raw_e.get("policy_lock_configured", False)),
+            "require_verified_principal": bool(raw_e.get("require_verified_principal", False)),
+            "policy_sha256_prefix": str(raw_e.get("policy_sha256_prefix") or "")[:16],
+        }
+    else:
+        esc = {"status": "unknown", "degraded": True, "policy_lock_configured": False, "require_verified_principal": False, "policy_sha256_prefix": ""}
+    raw_w = telemetry_summary.get("witness_posture")
+    if isinstance(raw_w, Mapping):
+        raw_status = raw_w.get("status")
+        w_status = raw_status if isinstance(raw_status, str) and raw_status in {"signed_git_tag", "unanchored_local", "invalid"} else "unanchored_local"
+        raw_anchor = raw_w.get("anchor")
+        w_anchor = raw_anchor if isinstance(raw_anchor, str) and bool(raw_anchor.strip()) and raw_anchor.isprintable() else None
+        witness = {
+            "status": w_status,
+            "witness_verified": raw_w.get("witness_verified") is True,
+            "anchor_signed": raw_w.get("anchor_signed") is True,
+            "prefix_only": raw_w.get("prefix_only") is True,
+            "anchor": w_anchor,
+        }
+    else:
+        witness = {"status": "unanchored_local", "witness_verified": False, "anchor_signed": False, "prefix_only": False, "anchor": None}
+    return b_state, esc, witness
+
+
 def build_front_page_digest(
     tasks: Sequence[Mapping[str, Any]],
     events_by_task: Mapping[str, Sequence[Mapping[str, Any]]],
@@ -208,9 +268,11 @@ def build_front_page_digest(
         "friction_count": len(visible_friction),
         "audit_chain_ok": telemetry_summary.get("audit_chain_ok"),
     }
+    budget_state, esc_posture, witness_posture = _extract_front_page_posture(telemetry_summary)
     md_lines = [
         f"# Front Page ({repo_id or 'local'})",
         f"- Visible Tasks: {headline['visible_tasks']} | Epics: {headline['epics']} | Needs You: {needs_you_count}",
+        f"- Budget: {budget_state} | Escalation: {esc_posture['status']} | Witness: {witness_posture['status']}",
     ]
     for j in journals:
         md_lines.append(j["markdown"])
@@ -220,7 +282,386 @@ def build_front_page_digest(
         "repo_id": repo_id,
         "headline_counts": headline,
         "needs_you_count": needs_you_count,
+        "budget_status": budget_state,
+        "escalation_posture": esc_posture,
+        "witness_posture": witness_posture,
         "journals": journals,
         "unassigned_posts": unassigned_posts,
         "markdown": "\n\n".join(md_lines),
     }
+
+
+def _rank_epic_entry(entry: Mapping[str, Any]) -> tuple[int, int]:
+    counts = entry.get("counts") or {}
+    urgent = int(counts.get("waiting_human") or 0) + int(counts.get("review") or 0) + int(counts.get("blocked") or 0)
+    remaining = int(counts.get("total") or 0) - int(counts.get("done") or 0)
+    return (-urgent, -remaining)
+
+
+_POLICY_RANK: dict[str, int] = {"PASS": 0, "WARN": 1, "FAIL": 2}
+_BUDGET_RANK: dict[str, int] = {"unconfigured": 0, "ok": 1, "downgrade": 2, "halt": 3, "error": 4}
+_ESCALATION_RANK: dict[str, int] = {"locked": 0, "default": 1, "invalid": 2}
+
+
+def _normalize_repo_governance(digest: Mapping[str, Any]) -> tuple[str, int]:
+    raw_status = str(digest.get("policy_status") or "FAIL").upper()
+    status = raw_status if raw_status in _POLICY_RANK else "FAIL"
+    raw_deny = digest.get("mcp_rbac_deny")
+    deny = int(raw_deny) if isinstance(raw_deny, int) and not isinstance(raw_deny, bool) and raw_deny >= 0 else 0
+    return status, deny
+
+
+def _normalize_repo_budget(digest: Mapping[str, Any]) -> str:
+    raw = digest.get("budget_status")
+    if isinstance(raw, Mapping):
+        raw = raw.get("status")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return "unconfigured"
+    if not isinstance(raw, str):
+        return "error"
+    norm = raw.strip().lower()
+    return norm if norm in _BUDGET_RANK else "error"
+
+
+def _normalize_repo_escalation(digest: Mapping[str, Any]) -> tuple[str, bool, bool]:
+    raw = digest.get("escalation_posture")
+    if raw is None:
+        return "default", False, False
+    if isinstance(raw, Mapping):
+        lock_cfg = bool(raw.get("policy_lock_configured", False))
+        req_vp = bool(raw.get("require_verified_principal", False))
+        raw_st = raw.get("status")
+        norm = raw_st.strip().lower() if isinstance(raw_st, str) else ""
+        if norm == "unknown":
+            return "default", lock_cfg, req_vp
+        if norm in _ESCALATION_RANK and not (bool(raw.get("degraded", False)) and norm != "invalid"):
+            return norm, lock_cfg, req_vp
+        return "invalid", lock_cfg, req_vp
+    if isinstance(raw, str) and raw.strip().lower() in _ESCALATION_RANK:
+        return raw.strip().lower(), False, False
+    return "invalid", False, False
+
+
+def _build_federated_repo_row(d: Mapping[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    hc = d.get("headline_counts") or {}
+    rid = str(d.get("repo_id") or "local")
+    p_status, rbac_deny = _normalize_repo_governance(d)
+    e_status, lock_cfg, req_vp = _normalize_repo_escalation(d)
+    row = {
+        "repo_id": rid,
+        "visible_tasks": int(hc.get("visible_tasks") or 0),
+        "epics": int(hc.get("epics") or 0),
+        "needs_you": int(hc.get("needs_you") or 0),
+        "audit_chain_ok": hc.get("audit_chain_ok"),
+        "policy_status": p_status,
+        "budget_status": _normalize_repo_budget(d),
+        "escalation_status": e_status,
+        "policy_lock_configured": lock_cfg,
+        "require_verified_principal": req_vp,
+        "mcp_rbac_deny": rbac_deny,
+    }
+    epics = [{**dict(j), "repo_id": rid} for j in (d.get("journals") or ())]
+    return row, epics
+
+
+def _collect_federated_repos(
+    repo_digests: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    repos_summary: list[dict[str, Any]] = []
+    all_epics: list[dict[str, Any]] = []
+    total_tasks = total_needs_you = total_rbac_deny = lock_n = vp_n = 0
+    all_chains_ok = bool(repo_digests)
+    worst_policy = "PASS" if repo_digests else "FAIL"
+    worst_budget = "unconfigured"
+    worst_escalation = "locked" if repo_digests else "invalid"
+    for d in repo_digests:
+        row, epics = _build_federated_repo_row(d)
+        all_chains_ok = all_chains_ok and (row["audit_chain_ok"] is True)
+        if _POLICY_RANK[row["policy_status"]] > _POLICY_RANK[worst_policy]:
+            worst_policy = row["policy_status"]
+        if _BUDGET_RANK[row["budget_status"]] > _BUDGET_RANK[worst_budget]:
+            worst_budget = row["budget_status"]
+        if _ESCALATION_RANK[row["escalation_status"]] > _ESCALATION_RANK[worst_escalation]:
+            worst_escalation = row["escalation_status"]
+        total_rbac_deny += row["mcp_rbac_deny"]
+        total_tasks += row["visible_tasks"]
+        total_needs_you += row["needs_you"]
+        lock_n += int(row["policy_lock_configured"])
+        vp_n += int(row["require_verified_principal"])
+        repos_summary.append(row)
+        all_epics.extend(epics)
+    rollup = {
+        "total_tasks": total_tasks,
+        "total_needs_you": total_needs_you,
+        "all_chains_ok": all_chains_ok,
+        "policy_status": worst_policy,
+        "budget_status": worst_budget,
+        "escalation_status": worst_escalation,
+        "policy_lock_configured_count": lock_n,
+        "require_verified_principal_count": vp_n,
+        "mcp_rbac_deny": total_rbac_deny,
+    }
+    return repos_summary, all_epics, rollup
+
+
+def _render_federated_markdown(
+    headline: Mapping[str, Any],
+    kept: Sequence[Mapping[str, Any]],
+    truncated: int,
+    skipped_count: int,
+    rollup: Optional[Mapping[str, Any]] = None,
+) -> str:
+    r = rollup or {}
+    policy_status = str(r.get("policy_status") or "FAIL")
+    budget_status = str(r.get("budget_status") or "unconfigured")
+    esc_status = str(r.get("escalation_status") or "default")
+    lock_n = int(r.get("policy_lock_configured_count") or 0)
+    vp_n = int(r.get("require_verified_principal_count") or 0)
+    total_r = int(headline.get("total_repos") or 0)
+    mcp_rbac_deny = int(r.get("mcp_rbac_deny") or 0)
+    md_lines = [
+        "# Federated Front Page",
+        f"- Repos: {total_r} | Tasks: {headline['total_visible_tasks']} | Needs You: {headline['total_needs_you']} | Audit Chains OK: `{headline['all_audit_chains_ok']}` | Policy: `{policy_status}` | Budget: `{budget_status}` | Escalation: `{esc_status}` (locks={lock_n}/{total_r}, verified_principal={vp_n}/{total_r}) | MCP RBAC Deny: {mcp_rbac_deny}",
+    ]
+    for ep in kept:
+        cnt = ep.get("counts") or {}
+        md_lines.append(f"- **[{ep['repo_id']}] {ep['epic_id']}**: {ep['title']} ({cnt.get('done', 0)}/{cnt.get('total', 0)} done, review={cnt.get('review', 0)})")
+    if truncated > 0:
+        md_lines.append(f"_(+{truncated} more epics across federated repos)_")
+    if skipped_count > 0:
+        md_lines.append(f"- Skipped Repos: {skipped_count}")
+    return "\n".join(md_lines)
+
+
+FEDERATED_SNAPSHOT_SCHEMA: str = "stigmerig.press.federated.v1"
+
+
+def _build_federated_cowan_chunks(
+    headline: Mapping[str, Any],
+    policy_status: str,
+    budget_status: str,
+    escalation_status: str,
+    counts: tuple[int, int, int, int, int],
+) -> list[str]:
+    lock_n, total_r, rbac_deny, kept_n, extra_n = counts
+    return [
+        f"Fleet: {total_r} repos, {headline.get('total_visible_tasks', 0)} tasks, {headline.get('total_needs_you', 0)} needs you",
+        f"Governance: audit_ok={headline.get('all_audit_chains_ok')}, policy={policy_status}, budget={budget_status}",
+        f"Access: escalation={escalation_status} (locks={lock_n}/{total_r}), rbac_deny={rbac_deny}",
+        f"Epics: {kept_n} shown" + (f", {extra_n} truncated/skipped" if extra_n > 0 else ""),
+    ]
+
+
+def _compute_federated_snapshot_digest(payload: Mapping[str, Any]) -> str:
+    import hashlib
+
+    canonical = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def build_federated_press_digest(
+    repo_digests: Sequence[Mapping[str, Any]],
+    *,
+    limit: Optional[int] = 4,
+    skipped_repos: Sequence[Mapping[str, str]] = (),
+) -> Dict[str, Any]:
+    """Aggregate multiple repo Front Page digests into one Cowan-bounded federated digest."""
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 0):
+        raise ValueError("limit must be a non-negative integer")
+    repos_summary, all_epics, rollup = _collect_federated_repos(repo_digests)
+    all_epics.sort(key=lambda e: (_rank_epic_entry(e), str(e.get("repo_id") or ""), str(e.get("epic_id") or "")))
+    capped = limit is not None and limit > 0
+    truncated = max(0, len(all_epics) - limit) if capped else 0
+    kept = all_epics[:limit] if capped else all_epics
+    headline = {
+        "total_repos": len(repos_summary),
+        "total_visible_tasks": rollup["total_tasks"],
+        "total_needs_you": rollup["total_needs_you"],
+        "all_audit_chains_ok": rollup["all_chains_ok"],
+    }
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "tier": "federated_front_page",
+        "headline_counts": headline,
+        "policy_status": rollup["policy_status"],
+        "budget_status": rollup["budget_status"],
+        "escalation_posture": {
+            "status": rollup["escalation_status"],
+            "degraded": rollup["escalation_status"] == "invalid",
+            "policy_lock_configured_count": rollup["policy_lock_configured_count"],
+            "require_verified_principal_count": rollup["require_verified_principal_count"],
+            "repo_count": len(repos_summary),
+        },
+        "mcp_rbac_deny": rollup["mcp_rbac_deny"],
+        "repos": repos_summary,
+        "top_epics": kept,
+        "truncated_epics": truncated,
+        "skipped_repos": [dict(s) for s in skipped_repos],
+        "markdown": _render_federated_markdown(headline, kept, truncated, len(skipped_repos), rollup),
+    }
+
+
+def _canonicalize_snapshot_lists(
+    digest: Mapping[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    import copy
+
+    raw_repos = (copy.deepcopy(dict(r)) for r in (digest.get("repos") or ()) if isinstance(r, Mapping))
+    repos = sorted(raw_repos, key=lambda r: str(r.get("repo_id") or ""))
+    raw_epics = (copy.deepcopy(dict(e)) for e in (digest.get("top_epics") or ()) if isinstance(e, Mapping))
+    epics = sorted(
+        raw_epics,
+        key=lambda e: (_rank_epic_entry(e), str(e.get("repo_id") or ""), str(e.get("epic_id") or "")),
+    )
+    raw_skipped = (copy.deepcopy(dict(s)) for s in (digest.get("skipped_repos") or ()) if isinstance(s, Mapping))
+    skipped = sorted(raw_skipped, key=lambda s: (str(s.get("rig_dir") or ""), str(s.get("reason") or "")))
+    return repos, epics, skipped
+
+
+_ALLOWED_WITNESS_STATUSES: frozenset[str] = frozenset({"signed_git_tag", "unanchored_local", "invalid"})
+
+
+def _attach_snapshot_witness_postures(
+    repos: Sequence[Dict[str, Any]],
+    witness_postures: Optional[Mapping[str, Mapping[str, Any]]],
+) -> None:
+    if witness_postures is None:
+        return
+    for row in repos:
+        wp = witness_postures.get(str(row.get("repo_id") or ""))
+        if not isinstance(wp, Mapping):
+            continue
+        raw_status = wp.get("status")
+        status = raw_status if isinstance(raw_status, str) and raw_status in _ALLOWED_WITNESS_STATUSES else "invalid"
+        row["witness_status"] = status
+        row["anchor_signed"] = status == "signed_git_tag" and (wp.get("anchor_signed") is True)
+
+
+def build_federated_snapshot_v1(
+    digest: Mapping[str, Any],
+    *,
+    witness_postures: Optional[Mapping[str, Mapping[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Wrap a federated Press digest in a canonical, tamper-evident v1 snapshot envelope."""
+    import copy
+
+    repos, epics, skipped = _canonicalize_snapshot_lists(digest)
+    _attach_snapshot_witness_postures(repos, witness_postures)
+    headline = copy.deepcopy(dict(digest.get("headline_counts") or {}))
+    raw_esc = digest.get("escalation_posture")
+    esc = copy.deepcopy(dict(raw_esc)) if isinstance(raw_esc, Mapping) else {}
+    policy_status = str(digest.get("policy_status") or "FAIL")
+    budget_status = str(digest.get("budget_status") or "unconfigured")
+    truncated = int(digest.get("truncated_epics") or 0)
+    core = {
+        "snapshot_schema": FEDERATED_SNAPSHOT_SCHEMA,
+        "headline_counts": headline,
+        "policy_status": policy_status,
+        "budget_status": budget_status,
+        "escalation_posture": esc,
+        "mcp_rbac_deny": int(digest.get("mcp_rbac_deny") or 0),
+        "repos": repos,
+        "top_epics": epics,
+        "truncated_epics": truncated,
+        "skipped_repos": skipped,
+    }
+    counts = (
+        int(esc.get("policy_lock_configured_count") or 0),
+        len(repos),
+        int(core["mcp_rbac_deny"]),
+        len(epics),
+        truncated + len(skipped),
+    )
+    return {
+        "schema_version": digest.get("schema_version", SCHEMA_VERSION),
+        "tier": digest.get("tier", "federated_front_page"),
+        **core,
+        "snapshot_digest": _compute_federated_snapshot_digest(core),
+        "cowan_chunks": _build_federated_cowan_chunks(headline, policy_status, budget_status, str(esc.get("status") or "invalid"), counts),
+        "markdown": str(digest.get("markdown") or ""),
+    }
+
+
+def _is_strict_budget_ok(entry: Mapping[str, Any]) -> bool:
+    raw = entry.get("budget_status")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return True
+    if not isinstance(raw, str):
+        return False
+    return raw.strip().lower() in ("unconfigured", "ok", "downgrade")
+
+
+def _is_strict_escalation_ok(entry: Mapping[str, Any], *, key: str = "escalation_posture") -> bool:
+    raw = entry.get(key)
+    if raw is None:
+        return True
+    if key == "escalation_posture":
+        if not isinstance(raw, Mapping):
+            return False
+        raw = raw.get("status")
+        if raw is None:
+            return False
+    if not isinstance(raw, str):
+        return False
+    return raw.strip().lower() in ("locked", "default")
+
+
+def _is_strict_repo_ok(repo: Any) -> bool:
+    if not isinstance(repo, Mapping):
+        return False
+    if repo.get("witness_status") == "invalid":
+        return False
+    r_status = str(repo.get("policy_status") or "").upper()
+    return (
+        r_status in ("PASS", "WARN")
+        and repo.get("audit_chain_ok") is True
+        and _is_strict_budget_ok(repo)
+        and _is_strict_escalation_ok(repo, key="escalation_status")
+    )
+
+
+def _validate_min_repos(min_repos: Optional[int]) -> None:
+    if min_repos is not None and (isinstance(min_repos, bool) or not isinstance(min_repos, int) or min_repos < 1):
+        raise ValueError("min_repos must be a positive integer")
+
+
+def evaluate_federated_snapshot_exit_code(
+    snapshot: Any,
+    *,
+    strict: bool = False,
+    min_repos: Optional[int] = None,
+) -> int:
+    """Return 0 when relaxed/healthy, 1 on strict governance/skipped/min-repos failure, 2 on empty or invalid snapshot."""
+    _validate_min_repos(min_repos)
+    if not strict:
+        return 0
+    if not isinstance(snapshot, Mapping):
+        return 2
+    repos = snapshot.get("repos")
+    headline = snapshot.get("headline_counts")
+    if not isinstance(headline, Mapping) or not isinstance(repos, Sequence) or isinstance(repos, (str, bytes)) or not repos:
+        return 2
+    if min_repos is not None and len(repos) < min_repos:
+        return 1
+    skipped = snapshot.get("skipped_repos")
+    if isinstance(skipped, Sequence) and not isinstance(skipped, (str, bytes)) and len(skipped) > 0:
+        return 1
+    return evaluate_federated_press_strict(snapshot, strict=True)
+
+
+def evaluate_federated_press_strict(digest: Mapping[str, Any], *, strict: bool = False) -> int:
+    """Return 0 when relaxed or healthy; exit 1 under strict mode on FAIL policy, halt/error budget, invalid escalation, or degraded audit."""
+    if not strict:
+        return 0
+    if not isinstance(digest, Mapping):
+        return 1
+    headline = digest.get("headline_counts")
+    repos = digest.get("repos")
+    if not isinstance(headline, Mapping) or not isinstance(repos, Sequence) or isinstance(repos, (str, bytes)) or not repos:
+        return 1
+    p_status = str(digest.get("policy_status") or "").upper()
+    if p_status not in ("PASS", "WARN") or headline.get("all_audit_chains_ok") is not True or not _is_strict_budget_ok(digest) or not _is_strict_escalation_ok(digest):
+        return 1
+    return 0 if all(_is_strict_repo_ok(repo) for repo in repos) else 1

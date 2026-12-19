@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import shutil
+import sqlite3
 import subprocess
 import threading
 from typing import Any, Callable
@@ -23,9 +25,9 @@ def _git(cwd: Path, *args: str) -> str:
     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
 
-@pytest.fixture
-def rig_repo(tmp_path: Path) -> tuple[Path, StigmeRigDB, WorktreeManager, WaveRunner]:
-    repo = tmp_path / "repo"
+@pytest.fixture(scope="module")
+def rig_repo_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    repo = tmp_path_factory.mktemp("wave_git_tpl") / "repo"
     repo.mkdir()
     for cmd in (("init", "-b", "main"), ("config", "user.name", "Test"), ("config", "user.email", "t@local"), ("config", "commit.gpgsign", "false")):
         _git(repo, *cmd)
@@ -34,6 +36,17 @@ def rig_repo(tmp_path: Path) -> tuple[Path, StigmeRigDB, WorktreeManager, WaveRu
     _git(repo, "commit", "-m", "init")
     db = StigmeRigDB(rig_dir=repo / ".stigmerig")
     db.init_rig(scaffold_icm=False)
+    for db_path in (db.queue_db_path, db.audit_db_path):
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+    return repo
+
+
+@pytest.fixture
+def rig_repo(tmp_path: Path, rig_repo_template: Path) -> tuple[Path, StigmeRigDB, WorktreeManager, WaveRunner]:
+    repo = tmp_path / "repo"
+    shutil.copytree(rig_repo_template, repo)
+    db = StigmeRigDB(rig_dir=repo / ".stigmerig")
     wt_mgr = WorktreeManager(repo_root=repo)
     return repo, db, wt_mgr, WaveRunner(db=db, worktree_mgr=wt_mgr)
 

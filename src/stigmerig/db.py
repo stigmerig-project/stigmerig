@@ -112,6 +112,26 @@ from stigmerig.db_helpers import (
     load_rig_config,
     load_effective_escalation_policy,
     resolve_verified_principal,
+    validate_usage_metrics,
+    validate_team_slug,
+    load_allowed_teams,
+    load_require_distinct_model_family,
+    compute_audit_merkle_root,
+    _has_rig_reparse_link,
+    _MAX_TELEMETRY_FILE_BYTES,
+    _read_regular_nonlink_text,
+    _AUDIT_READ_CACHE,
+    _read_audit_snapshot_from_conn,
+    read_audit_snapshot_readonly,
+    _verify_tier_b_audit_row as _dh_verify_tier_b_audit_row,
+    _verify_audit_row_link as _dh_verify_audit_row_link,
+    _verify_audit_snapshot_rows as _dh_verify_audit_snapshot_rows,
+    _build_audit_detailed_from_snapshot as _dh_build_audit_detailed_from_snapshot,
+    _sanitize_audit_label as _dh_sanitize_audit_label,
+    _safe_iso_ts as _dh_safe_iso_ts,
+    _aggregate_audit_rows as _dh_aggregate_audit_rows,
+    verify_audit_snapshot_readonly,
+    invalidate_audit_read_cache,
 )
 
 
@@ -129,15 +149,9 @@ def _is_link_or_junction(path: Path) -> bool:
     return stat.S_ISLNK(st.st_mode) or (getattr(st, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS)
 
 def _atomic_write_text(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
-            fh.write(content)
-        os.replace(tmp_name, path)
-    except BaseException:
-        Path(tmp_name).unlink(missing_ok=True)
-        raise
+    from stigmerig.db_helpers import atomic_write_text
+
+    atomic_write_text(path, content)
 
 
 def measure_agents_l0_budget(
@@ -631,6 +645,8 @@ class StigmeRigDB:
         cols = [c[1] for c in conn.execute("PRAGMA table_info(tasks)").fetchall()]
         if "archetype" not in cols:
             conn.execute("ALTER TABLE tasks ADD COLUMN archetype TEXT DEFAULT 'diff_synthesizer';")
+        if "team" not in cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN team TEXT NOT NULL DEFAULT 'default';")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS task_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -646,10 +662,31 @@ class StigmeRigDB:
             "ON tasks(status, priority, created_at, id);"
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_parent_status ON tasks(parent_id, status);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_team_status ON tasks(team, status);")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_task_events_task_id ON task_events(task_id, id);")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_task_events_type_task_id ON task_events(event_type, task_id, id DESC);")
         StigmeRigDB._ensure_escalation_precedents_table(conn)
+        StigmeRigDB._ensure_task_usage_table(conn)
         conn.commit()
+
+    @staticmethod
+    def _ensure_task_usage_table(conn: sqlite3.Connection) -> None:
+        """Create additive provider-agnostic task_usage table and index."""
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS task_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                model TEXT,
+                tokens_in INTEGER NOT NULL DEFAULT 0,
+                tokens_out INTEGER NOT NULL DEFAULT 0,
+                cost_usd REAL,
+                duration_ms INTEGER,
+                agent TEXT,
+                created_at TEXT NOT NULL
+            );"""
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_task_usage_task_id ON task_usage(task_id);")
 
     @staticmethod
     def _ensure_escalation_precedents_table(conn: sqlite3.Connection) -> None:
@@ -677,10 +714,78 @@ class StigmeRigDB:
             "ON escalation_precedents(scope_glob, decision_class, created_at DESC);"
         )
 
-    def init_rig(self, scaffold_icm: bool = True, sync_icm: bool = False) -> Optional[str]:
+    def _init_audit_schema_and_triggers(self, conn: sqlite3.Connection) -> None:
+        """Create append-only audit_log table, validate schema v2, and install integrity triggers."""
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                action TEXT NOT NULL,
+                agent TEXT NOT NULL,
+                verification_status TEXT NOT NULL,
+                payload_hash TEXT NOT NULL,
+                previous_hash TEXT NOT NULL,
+                entry_hash TEXT NOT NULL
+            );
+        """)
+        audit_cols = {row[1] for row in conn.execute("PRAGMA table_info(audit_log)").fetchall()}
+        if "entry_hash" not in audit_cols:
+            raise RuntimeError(
+                f"Legacy audit_log schema detected in {self.audit_db_path} "
+                "(missing 'entry_hash'). Pass --rig-dir to use an isolated v2 "
+                "state directory or archive the legacy audit.db."
+            )
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS prevent_audit_delete
+            BEFORE DELETE ON audit_log
+            BEGIN
+                SELECT RAISE(ABORT, 'audit_log entries are append-only and cannot be deleted');
+            END;
+        """)
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS prevent_audit_update
+            BEFORE UPDATE ON audit_log
+            BEGIN
+                SELECT RAISE(ABORT, 'audit_log entries are append-only and cannot be updated');
+            END;
+        """)
+        conn.execute(f"""
+            CREATE TRIGGER IF NOT EXISTS verify_hash_chain
+            BEFORE INSERT ON audit_log
+            BEGIN
+                SELECT RAISE(ABORT, 'Hash chain broken: previous_hash does not match the latest entry_hash')
+                WHERE NEW.previous_hash IS NOT COALESCE(
+                    (SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1),
+                    '{GENESIS_HASH}'
+                );
+            END;
+        """)
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS enforce_contiguous_audit_id
+            AFTER INSERT ON audit_log
+            BEGIN
+                SELECT RAISE(ABORT, 'Audit ID break: id must be contiguous 1..N')
+                WHERE NEW.id < 1 OR NEW.id IS NOT (SELECT COUNT(*) FROM audit_log);
+            END;
+        """)
+        conn.commit()
+
+    def init_rig(
+        self,
+        scaffold_icm: bool = True,
+        sync_icm: bool = False,
+        profile: Optional[str] = None,
+    ) -> Optional[str]:
         """Initialize directory layout, SQLite databases with WAL pragmas, and ICM scaffolding."""
         if sync_icm and not scaffold_icm:
             raise ValueError("Cannot combine sync_icm=True with scaffold_icm=False")
+        if profile:
+            from stigmerig.db_helpers import build_profile_rig_patch
+
+            build_profile_rig_patch(profile)
+        if (scaffold_icm or profile) and _is_link_or_junction(self.rig_dir / "rig.json"):
+            raise ValueError(f"Refusing symlink or junction for rig.json: {self.rig_dir / 'rig.json'}")
         self._validate_icm_paths(include_icm_files=scaffold_icm)
         if scaffold_icm and sync_icm:
             agents_file = self.rig_dir.parent / "AGENTS.md"
@@ -694,80 +799,45 @@ class StigmeRigDB:
             self._init_queue_schema_and_indexes(conn)
 
         with self.get_audit_conn() as conn:
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS audit_log (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    timestamp TEXT NOT NULL,
-                    task_id TEXT NOT NULL,
-                    action TEXT NOT NULL,
-                    agent TEXT NOT NULL,
-                    verification_status TEXT NOT NULL,
-                    payload_hash TEXT NOT NULL,
-                    previous_hash TEXT NOT NULL,
-                    entry_hash TEXT NOT NULL
-                );
-            """)
-            audit_cols = {
-                row[1] for row in conn.execute("PRAGMA table_info(audit_log)").fetchall()
-            }
-            if "entry_hash" not in audit_cols:
-                raise RuntimeError(
-                    f"Legacy audit_log schema detected in {self.audit_db_path} "
-                    "(missing 'entry_hash'). Pass --rig-dir to use an isolated v2 "
-                    "state directory or archive the legacy audit.db."
-                )
-            conn.execute("""
-                CREATE TRIGGER IF NOT EXISTS prevent_audit_delete
-                BEFORE DELETE ON audit_log
-                BEGIN
-                    SELECT RAISE(ABORT, 'audit_log entries are append-only and cannot be deleted');
-                END;
-            """)
-            conn.execute("""
-                CREATE TRIGGER IF NOT EXISTS prevent_audit_update
-                BEFORE UPDATE ON audit_log
-                BEGIN
-                    SELECT RAISE(ABORT, 'audit_log entries are append-only and cannot be updated');
-                END;
-            """)
-            conn.execute(f"""
-                CREATE TRIGGER IF NOT EXISTS verify_hash_chain
-                BEFORE INSERT ON audit_log
-                BEGIN
-                    SELECT RAISE(ABORT, 'Hash chain broken: previous_hash does not match the latest entry_hash')
-                    WHERE NEW.previous_hash IS NOT COALESCE(
-                        (SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1),
-                        '{GENESIS_HASH}'
-                    );
-                END;
-            """)
-            conn.execute("""
-                CREATE TRIGGER IF NOT EXISTS enforce_contiguous_audit_id
-                AFTER INSERT ON audit_log
-                BEGIN
-                    SELECT RAISE(ABORT, 'Audit ID break: id must be contiguous 1..N')
-                    WHERE NEW.id < 1 OR NEW.id IS NOT (SELECT COUNT(*) FROM audit_log);
-                END;
-            """)
-            conn.commit()
+            self._init_audit_schema_and_triggers(conn)
 
         if not self.board_path.exists():
             self.sync_board()
 
         hint: Optional[str] = None
         if scaffold_icm:
-            hint = self.scaffold_icm(sync_icm=sync_icm)
+            hint = self.scaffold_icm(sync_icm=sync_icm, profile=profile)
+        elif profile:
+            self._write_initial_or_merged_profile(profile, include_base=False)
 
         return hint
 
-    def scaffold_icm(self, sync_icm: bool = False) -> Optional[str]:
+    def _write_initial_or_merged_profile(self, profile: str, *, include_base: bool = True) -> None:
+        """Write rig.json once with base template + profile when absent, or merge idempotently."""
+        from stigmerig.db_helpers import apply_rig_profile, merge_rig_profile_dict
+
+        if self._has_rig_instance_link():
+            raise ValueError(f"Refusing symlink or junction rig directory: {self.rig_dir}")
+        rig_json = self.rig_dir / "rig.json"
+        if _is_link_or_junction(rig_json):
+            raise ValueError(f"Refusing symlink or junction for rig.json: {rig_json}")
+        if not rig_json.exists():
+            base = json.loads(DEFAULT_RIG_JSON_TEMPLATE) if include_base else {}
+            merged = merge_rig_profile_dict(base, profile)
+            _atomic_write_text(rig_json, json.dumps(merged, indent=2) + "\n")
+        else:
+            apply_rig_profile(self.rig_dir, profile)
+
+    def scaffold_icm(self, sync_icm: bool = False, profile: Optional[str] = None) -> Optional[str]:
         """Scaffold or synchronize ICM files (AGENTS.md, CONTEXT.md, rig.json)."""
         self._validate_icm_paths(include_icm_files=True)
         parent_dir = self.rig_dir.parent
         rig_json = self.rig_dir / "rig.json"
         if _is_link_or_junction(rig_json):
             raise ValueError(f"Refusing symlink or junction for rig.json: {rig_json}")
-        if not rig_json.exists():
+        if profile:
+            self._write_initial_or_merged_profile(profile)
+        elif not rig_json.exists():
             _atomic_write_text(rig_json, DEFAULT_RIG_JSON_TEMPLATE)
 
         agents_file = parent_dir / "AGENTS.md"
@@ -877,6 +947,8 @@ class StigmeRigDB:
             conn.execute("PRAGMA journal_mode = WAL;")
             conn.execute("PRAGMA synchronous = NORMAL;")
             conn.execute("PRAGMA busy_timeout = 5000;")
+            conn.execute("PRAGMA cache_size = -64000;")
+            conn.execute("PRAGMA temp_store = MEMORY;")
             conn.row_factory = sqlite3.Row
             yield conn
         finally:
@@ -890,6 +962,8 @@ class StigmeRigDB:
             conn.execute("PRAGMA journal_mode = WAL;")
             conn.execute("PRAGMA synchronous = NORMAL;")
             conn.execute("PRAGMA busy_timeout = 5000;")
+            conn.execute("PRAGMA cache_size = -64000;")
+            conn.execute("PRAGMA temp_store = MEMORY;")
             conn.row_factory = sqlite3.Row
             yield conn
         finally:
@@ -913,6 +987,10 @@ class StigmeRigDB:
             row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='audit_log'").fetchone()
             if not row or "VIRTUAL TABLE" in (row["sql"] or "").upper():
                 raise sqlite3.OperationalError("audit_log must be a non-virtual base table")
+
+    def _commit_and_invalidate_audit(self, conn: sqlite3.Connection) -> None:
+        conn.execute("COMMIT;")
+        invalidate_audit_read_cache(self.rig_dir)
 
     def _run_coupled_queue_audit_tx(
         self,
@@ -1004,7 +1082,7 @@ class StigmeRigDB:
                     previous_hash = entry_hash
                     hashes.append(entry_hash)
 
-                conn.execute("COMMIT;")
+                self._commit_and_invalidate_audit(conn)
                 return True, hashes
             except BaseException:
                 if conn.in_transaction:
@@ -1052,6 +1130,46 @@ class StigmeRigDB:
 
         return candidate
 
+    def _ensure_tasks_team_column(self, conn: sqlite3.Connection) -> None:
+        cols = [c[1] for c in conn.execute("PRAGMA table_info(tasks)").fetchall()]
+        if "team" not in cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN team TEXT NOT NULL DEFAULT 'default';")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_team_status ON tasks(team, status);")
+
+    def _load_claim_cfg_for_team(self, task: Mapping[str, Any]) -> Dict[str, Any]:
+        self._enforce_allowed_team(str(task.get("team") or "default"))
+        return self._load_rig_config()
+
+    def _enforce_allowed_team(self, team: str) -> None:
+        allowed = load_allowed_teams(self.rig_dir)
+        if allowed is not None and team not in allowed:
+            raise PermissionError(f"Team {team!r} is not in rig.json allowed_teams {list(allowed)}")
+
+    @staticmethod
+    def _validate_create_meta(task_id: str, parent_id: Any, author: Any, tags: Any) -> None:
+        """Validate optional parent_id, author, and tags metadata for create_task."""
+        if parent_id is not None and (not isinstance(parent_id, str) or not TASK_ID_PATTERN.fullmatch(parent_id) or parent_id == task_id):
+            raise ValueError(f"Invalid parent_id {parent_id!r}: must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$ and not reference itself")
+        if author is not None and (not isinstance(author, str) or not author.strip() or not author.isprintable()):
+            raise ValueError("Invalid author: must be a non-empty printable string")
+        if tags is not None and (not isinstance(tags, str) or not tags.isprintable() or any(not seg.strip() for seg in tags.split(","))):
+            raise ValueError("Invalid tags: must be comma-separated non-empty printable segments")
+
+    def _validate_create_inputs(self, task_id: str, title: str, fields: Mapping[str, Any]) -> str:
+        """Validate create_task scalar fields and tenant allowlist."""
+        self._validate_task_id(task_id)
+        norm_team = validate_team_slug(fields.get("team", "default"))
+        self._enforce_allowed_team(norm_team)
+        archetype, priority = fields.get("archetype", "diff_synthesizer"), fields.get("priority", 100)
+        if not isinstance(title, str) or not title.strip() or not title.replace("\t", " ").replace("\n", " ").replace("\r", " ").isprintable():
+            raise ValueError("Invalid title: must be a non-empty string without control characters")
+        if not isinstance(archetype, str) or not archetype.strip() or not archetype.isprintable():
+            raise ValueError("Invalid archetype: must be a non-empty printable string")
+        if isinstance(priority, bool) or not isinstance(priority, int) or not (-(1 << 63) <= priority < (1 << 63)):
+            raise ValueError("Invalid priority: must be a 64-bit signed integer")
+        self._validate_create_meta(task_id, fields.get("parent_id"), fields.get("author"), fields.get("tags"))
+        return norm_team
+
     def create_task(
         self,
         task_id: str,
@@ -1059,23 +1177,14 @@ class StigmeRigDB:
         parent_id: Optional[str] = None,
         tags: Optional[str] = None,
         author: Optional[str] = None,
-        archetype: str = "diff_synthesizer",
-        priority: int = 100,
+        **opts: Any,
     ) -> Dict[str, Any]:
-        """Create a new task record in SQLite and write its markdown scaffold."""
-        self._validate_task_id(task_id)
-        if not isinstance(title, str) or not title.strip() or not title.replace("\t", " ").replace("\n", " ").replace("\r", " ").isprintable():
-            raise ValueError("Invalid title: must be a non-empty string without control characters")
-        if not isinstance(archetype, str) or not archetype.strip() or not archetype.isprintable():
-            raise ValueError("Invalid archetype: must be a non-empty printable string")
-        if isinstance(priority, bool) or not isinstance(priority, int) or not (-(1 << 63) <= priority < (1 << 63)):
-            raise ValueError("Invalid priority: must be a 64-bit signed integer")
-        if parent_id is not None and (not isinstance(parent_id, str) or not TASK_ID_PATTERN.fullmatch(parent_id) or parent_id == task_id):
-            raise ValueError(f"Invalid parent_id {parent_id!r}: must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$ and not reference itself")
-        if author is not None and (not isinstance(author, str) or not author.strip() or not author.isprintable()):
-            raise ValueError("Invalid author: must be a non-empty printable string")
-        if tags is not None and (not isinstance(tags, str) or not tags.isprintable() or any(not seg.strip() for seg in tags.split(","))):
-            raise ValueError("Invalid tags: must be comma-separated non-empty printable segments")
+        """Create a new task record in SQLite and write its markdown scaffold (opts: archetype, priority, team)."""
+        archetype = opts.get("archetype", "diff_synthesizer")
+        priority = opts.get("priority", 100)
+        norm_team = self._validate_create_inputs(
+            task_id, title, {"parent_id": parent_id, "tags": tags, "author": author, "archetype": archetype, "priority": priority, "team": opts.get("team", "default")}
+        )
         self._ensure_queue_ready()
         self._ensure_audit_ready()
         now = utc_now_iso()
@@ -1087,16 +1196,17 @@ class StigmeRigDB:
         context_path = str(resolved_file.relative_to(self.rig_dir.parent.resolve()))
 
         def _queue_fn(conn: sqlite3.Connection, tx_now: str) -> List[Tuple[str, str, str, str, str]]:
+            self._ensure_tasks_team_column(conn)
             try:
                 conn.execute(
                     """
                     INSERT INTO tasks (
                         id, title, status, priority, created_at, updated_at,
                         claimed_by, lease_until, version, context_path,
-                        parent_id, tags, author, archetype
-                    ) VALUES (?, ?, 'todo', ?, ?, ?, NULL, NULL, 0, ?, ?, ?, ?, ?)
+                        parent_id, tags, author, archetype, team
+                    ) VALUES (?, ?, 'todo', ?, ?, ?, NULL, NULL, 0, ?, ?, ?, ?, ?, ?)
                     """,
-                    (task_id, title, priority, tx_now, tx_now, context_path, parent_id, tags, author, archetype),
+                    (task_id, title, priority, tx_now, tx_now, context_path, parent_id, tags, author, archetype, norm_team),
                 )
             except sqlite3.IntegrityError as exc:
                 if "tasks.id" in str(exc) or getattr(exc, "sqlite_errorname", "") == "SQLITE_CONSTRAINT_PRIMARYKEY":
@@ -1156,9 +1266,11 @@ Add task details and acceptance criteria here.
         status: Optional[str] = None,
         parent_id: Optional[str] = None,
         active_only: bool = False,
+        team: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """List tasks matching optional filters."""
         self._ensure_queue_ready()
+        norm_team = validate_team_slug(team) if team is not None else None
         query = "SELECT * FROM tasks WHERE 1=1"
         params: List[Any] = []
         if status:
@@ -1169,12 +1281,66 @@ Add task details and acceptance criteria here.
         if parent_id:
             query += " AND parent_id = ?"
             params.append(parent_id)
-        query += " ORDER BY priority ASC, created_at ASC, id ASC"
-
         with self.get_queue_conn() as conn:
+            if norm_team is not None:
+                cols = {c[1] for c in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+                if "team" in cols:
+                    query += " AND team = ?"
+                    params.append(norm_team)
+                elif norm_team != "default":
+                    return []
+            query += " ORDER BY priority ASC, created_at ASC, id ASC"
             cur = conn.cursor()
             cur.execute(query, params)
             return [dict(row) for row in cur.fetchall()]
+
+    def _validate_claim_inputs(
+        self,
+        task_id: str,
+        agent: str,
+        ttl_seconds: Any,
+        ignore_backpressure: Any,
+    ) -> Tuple[datetime.datetime, datetime.datetime]:
+        self._validate_task_id(task_id)
+        if not isinstance(ignore_backpressure, bool):
+            raise ValueError("ignore_backpressure must be a bool")
+        if not isinstance(agent, str) or not agent.strip() or not agent.replace("\r", " ").replace("\n", " ").isprintable():
+            raise ValueError("agent must be a non-empty string")
+        try:
+            bad_ttl = isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, (int, float)) or not math.isfinite(ttl_seconds) or ttl_seconds <= 0
+            if bad_ttl:
+                raise ValueError(f"ttl_seconds must be a finite number > 0, got {ttl_seconds!r}")
+            now_dt = datetime.datetime.now(datetime.timezone.utc)
+            return now_dt, now_dt + datetime.timedelta(seconds=ttl_seconds)
+        except OverflowError as exc:
+            raise ValueError(f"ttl_seconds out of range: {ttl_seconds!r}") from exc
+
+    def _build_claim_update_spec(
+        self,
+        task_id: str,
+        task: Mapping[str, Any],
+        agent: str,
+        times: Tuple[str, str],
+        ignore_backpressure: bool,
+    ) -> Optional[Tuple[str, Tuple[Any, ...]]]:
+        now_str, lease_until_str = times
+        status = task.get("status")
+        if status not in ("todo", "working"):
+            return None
+        rig_cfg = self._load_claim_cfg_for_team(task)
+        max_pending = rig_cfg["max_pending_review"]
+        archetype = (task.get("archetype") or "diff_synthesizer").strip().lower()
+        apply_bp = status == "todo" and max_pending is not None and archetype not in VERIFY_ONLY_ARCHETYPES and not ignore_backpressure
+        claimant, lease = task.get("claimed_by"), task.get("lease_until")
+        can_claim = (claimant == agent) or (lease is None or lease < now_str) or (status == "todo" and claimant is None)
+        if not can_claim:
+            return None
+        params: List[Any] = [agent, lease_until_str, now_str, task.get("id", task_id), task.get("version", 0), agent, now_str]
+        bp_clause = ""
+        if apply_bp:
+            bp_clause = "AND (status = 'working' OR (SELECT COUNT(*) FROM tasks WHERE status = 'review') < ?)"
+            params.append(max_pending)
+        return bp_clause, tuple(params)
 
     def claim_task(
         self,
@@ -1183,112 +1349,134 @@ Add task details and acceptance criteria here.
         ttl_seconds: int = 1800,
         ignore_backpressure: bool = False,
     ) -> bool:
-        """Atomic Compare-And-Swap task lease claiming.
-
-        A claim succeeds if:
-        1. Task status is 'todo' or 'working'.
-        2. Task is either unclaimed, expired, or already claimed by the same agent.
-        3. The version in the DB matches the in-memory read version.
-        4. Review-queue backpressure permits the claim (when configured).
-        """
-        self._validate_task_id(task_id)
-        if not isinstance(ignore_backpressure, bool):
-            raise ValueError("ignore_backpressure must be a bool")
-        if not isinstance(agent, str) or not agent.strip() or not agent.replace("\r", " ").replace("\n", " ").isprintable():
-            raise ValueError("agent must be a non-empty string")
-        try:
-            if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, (int, float)) or not math.isfinite(ttl_seconds) or ttl_seconds <= 0:
-                raise ValueError(f"ttl_seconds must be a finite number > 0, got {ttl_seconds!r}")
-            now_dt = datetime.datetime.now(datetime.timezone.utc)
-            lease_until_dt = now_dt + datetime.timedelta(seconds=ttl_seconds)
-        except OverflowError as exc:
-            raise ValueError(f"ttl_seconds out of range: {ttl_seconds!r}") from exc
+        """Atomic Compare-And-Swap task lease claiming."""
+        now_dt, lease_until_dt = self._validate_claim_inputs(task_id, agent, ttl_seconds, ignore_backpressure)
         self._ensure_queue_ready()
         self._ensure_audit_ready()
         task = self.get_task(task_id)
         if not task:
             return False
-
-        status = task.get("status")
-        if status not in ("todo", "working"):
-            return False
-
-        rig_cfg = self._load_rig_config()
-        max_pending_review = rig_cfg["max_pending_review"]
-        archetype = (task.get("archetype") or "diff_synthesizer").strip().lower()
-        apply_backpressure = (
-            status == "todo"
-            and max_pending_review is not None
-            and archetype not in VERIFY_ONLY_ARCHETYPES
-            and not ignore_backpressure
-        )
-
         now_str = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
         lease_until_str = lease_until_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-        current_claimant = task.get("claimed_by")
-        current_lease = task.get("lease_until")
-        version = task.get("version", 0)
-
-        if status == "working":
-            can_claim = (current_claimant == agent) or (current_lease is None or current_lease < now_str)
-        else:  # status == "todo"
-            can_claim = (
-                current_claimant is None
-                or current_claimant == agent
-                or (current_lease is None or current_lease < now_str)
-            )
-
-        if not can_claim:
+        spec = self._build_claim_update_spec(task_id, task, agent, (now_str, lease_until_str), ignore_backpressure)
+        if spec is None:
             return False
-
-        backpressure_clause = ""
-        update_params: List[Any] = [agent, lease_until_str, now_str, task_id, version, agent, now_str]
-        if apply_backpressure:
-            backpressure_clause = "AND (status = 'working' OR (SELECT COUNT(*) FROM tasks WHERE status = 'review') < ?)"
-            update_params.append(max_pending_review)
+        bp_clause, update_params = spec
 
         def _queue_fn(conn: sqlite3.Connection, tx_now: str) -> Optional[List[Tuple[str, str, str, str, str]]]:
             cur = conn.cursor()
             cur.execute(
-                f"""
-                UPDATE tasks
-                SET claimed_by = ?,
-                    lease_until = ?,
-                    status = 'working',
-                    version = version + 1,
-                    updated_at = ?
-                WHERE id = ?
-                  AND version = ?
-                  AND status IN ('todo', 'working')
-                  AND (
-                      claimed_by = ?
-                      OR lease_until IS NULL
-                      OR lease_until < ?
-                      OR (status = 'todo' AND claimed_by IS NULL)
-                  )
-                  {backpressure_clause}
-                """,
-                tuple(update_params),
+                f"UPDATE tasks SET claimed_by = ?, lease_until = ?, status = 'working', version = version + 1, updated_at = ? "
+                f"WHERE id = ? AND version = ? AND status IN ('todo', 'working') "
+                f"AND (claimed_by = ? OR lease_until IS NULL OR lease_until < ? OR (status = 'todo' AND claimed_by IS NULL)) {bp_clause}",
+                update_params,
             )
             if cur.rowcount != 1:
                 return None
             payload_json = json.dumps({"lease_until": lease_until_str})
             self._record_task_and_stage_event(conn, task_id, agent, tx_now, ("claimed", payload_json, ("Claim", lease_until_str)))
-            return [
-                (
-                    task_id,
-                    "task_claimed",
-                    agent.replace("\r", " ").replace("\n", " "),
-                    "in_progress",
-                    payload_json,
-                )
-            ]
+            return [(task_id, "task_claimed", agent.replace("\r", " ").replace("\n", " "), "in_progress", payload_json)]
 
         success, _ = self._run_coupled_queue_audit_tx(_queue_fn, now=now_str)
         if success:
             self.sync_board()
         return success
+
+    @staticmethod
+    def _assert_no_link_ancestors(cand: Path, abs_cand: Path, strict_ws_ancs: set[Path], raw_path: Any) -> None:
+        link_parents = (*cand.parents, *abs_cand.parents)
+        if _is_link_or_junction(cand) or _is_link_or_junction(abs_cand) or any(_is_link_or_junction(a) for a in link_parents if a not in strict_ws_ancs):
+            raise ValueError(f"Evidence path must not be or traverse a symlink or junction: {raw_path}")
+
+    @staticmethod
+    def _resolve_candidate_ancestors(cand: Path, ws_ancs: set[Path]) -> List[Path]:
+        anc_res: List[Path] = []
+        for a in cand.parents:
+            if a in ws_ancs:
+                continue
+            r = a.resolve()
+            if ".." not in a.parts and r in ws_ancs:
+                continue
+            anc_res.append(r)
+        return anc_res
+
+    @classmethod
+    def _resolve_evidence_candidate(
+        cls,
+        raw_path: Any,
+        allowed_root: Path,
+        strict_ws_ancs: set[Path],
+        ws_ancs: set[Path],
+    ) -> Tuple[Path, Path, List[Path]]:
+        if not isinstance(raw_path, (str, Path)):
+            raise ValueError(f"Invalid evidence path: {raw_path!r}")
+        raw_str = str(raw_path)
+        if not raw_str.strip() or not raw_str.isprintable():
+            raise ValueError(f"Invalid evidence path: {raw_path!r}")
+        p = Path(raw_str)
+        cand = p if p.is_absolute() else (allowed_root / p)
+        cls._assert_no_link_ancestors(cand, Path(os.path.abspath(str(cand))), strict_ws_ancs, raw_path)
+        try:
+            resolved = cand.resolve()
+            anc_res = cls._resolve_candidate_ancestors(cand, ws_ancs)
+        except OSError as exc:
+            raise ValueError(f"Invalid evidence path: {raw_path!r}") from exc
+        if resolved == allowed_root or not resolved.is_relative_to(allowed_root) or any(not r.is_relative_to(allowed_root) for r in anc_res):
+            raise ValueError(f"Evidence path escapes allowed root: {raw_path}")
+        if _is_link_or_junction(resolved) or any(_is_link_or_junction(a) for a in resolved.parents if a not in ws_ancs):
+            raise ValueError(f"Evidence path must not be or traverse a symlink or junction: {raw_path}")
+        return p, resolved, anc_res
+
+    @staticmethod
+    def _check_evidence_deny_policy(
+        raw_path: Any,
+        p: Path,
+        resolved: Path,
+        anc_res: Sequence[Path],
+        roots: Tuple[Path, Path],
+    ) -> Path:
+        allowed_root, rig_resolved = roots
+        rel = resolved.relative_to(allowed_root)
+        sub_ancs = [r for r in anc_res if r != allowed_root and r.is_relative_to(allowed_root)]
+        check_parts = (
+            *(pt for c in (resolved, *sub_ancs) for pt in c.relative_to(allowed_root).parts),
+            *(() if p.is_absolute() else p.parts),
+        )
+        norm_parts = [part.rstrip(". ").lower() for part in check_parts]
+        name_lower = resolved.name.rstrip(". ").lower()
+        denied_dir = any(d in norm_parts for d in (".stigmerig", ".git", ".worktrees"))
+        denied_env = any(part == ".env" or part.startswith(".env.") for part in norm_parts) or name_lower == ".env" or name_lower.startswith(".env.")
+        denied_db = name_lower.startswith("queue.db") or name_lower.startswith("audit.db")
+        if resolved.is_relative_to(rig_resolved) or any(r.is_relative_to(rig_resolved) for r in sub_ancs) or denied_dir or denied_env or denied_db:
+            raise ValueError(f"Evidence path matches denied pattern: {raw_path}")
+        return rel
+
+    @staticmethod
+    def _stat_and_hash_evidence_file(
+        raw_path: Any,
+        resolved: Path,
+        rel: Path,
+        seen: Tuple[set[str], set[Tuple[int, int]]],
+        case_fold: bool,
+    ) -> Dict[str, Any]:
+        seen_paths, seen_files = seen
+        if not resolved.exists() or not resolved.is_file():
+            raise FileNotFoundError(f"Evidence file not found: {raw_path}")
+        st = resolved.stat()
+        if st.st_size <= 0:
+            raise ValueError(f"Evidence file must be non-empty: {raw_path}")
+        path_key = os.path.normcase(str(resolved)).casefold() if case_fold else os.path.normcase(str(resolved))
+        file_id = (st.st_dev, st.st_ino) if (st.st_dev and st.st_ino) else None
+        if path_key in seen_paths or (file_id is not None and file_id in seen_files):
+            raise ValueError(f"Duplicate evidence path: {raw_path}")
+        seen_paths.add(path_key)
+        if file_id is not None:
+            seen_files.add(file_id)
+        digest = hashlib.sha256()
+        with resolved.open("rb") as fh:
+            while chunk := fh.read(65536):
+                digest.update(chunk)
+        return {"path": rel.as_posix(), "sha256": digest.hexdigest(), "bytes": st.st_size}
 
     def _validate_and_hash_evidence(
         self,
@@ -1304,104 +1492,12 @@ Add task details and acceptance criteria here.
         strict_ws_ancs = set(allowed_root.parents)
         ws_ancs = {allowed_root, *strict_ws_ancs}
         case_fold = os.path.normcase("A") == "a"
-        seen_paths: set[str] = set()
-        seen_files: set[Tuple[int, int]] = set()
+        seen: Tuple[set[str], set[Tuple[int, int]]] = (set(), set())
         records: List[Dict[str, Any]] = []
         for raw_path in evidence_paths:
-            if not isinstance(raw_path, (str, Path)):
-                raise ValueError(f"Invalid evidence path: {raw_path!r}")
-            raw_str = str(raw_path)
-            if not raw_str.strip() or not raw_str.isprintable():
-                raise ValueError(f"Invalid evidence path: {raw_path!r}")
-            p = Path(raw_str)
-            cand = p if p.is_absolute() else (allowed_root / p)
-            abs_cand = Path(os.path.abspath(str(cand)))
-            if (
-                _is_link_or_junction(cand)
-                or _is_link_or_junction(abs_cand)
-                or any(
-                    _is_link_or_junction(a)
-                    for a in (*cand.parents, *abs_cand.parents)
-                    if a not in strict_ws_ancs
-                )
-            ):
-                raise ValueError(f"Evidence path must not be or traverse a symlink or junction: {raw_path}")
-            try:
-                resolved = cand.resolve()
-                anc_res: List[Path] = []
-                for a in cand.parents:
-                    if a in ws_ancs:
-                        continue
-                    r = a.resolve()
-                    if ".." not in a.parts and r in ws_ancs:
-                        continue
-                    anc_res.append(r)
-            except OSError as exc:
-                raise ValueError(f"Invalid evidence path: {raw_path!r}") from exc
-
-            if (
-                resolved == allowed_root
-                or not resolved.is_relative_to(allowed_root)
-                or any(not r.is_relative_to(allowed_root) for r in anc_res)
-            ):
-                raise ValueError(f"Evidence path escapes allowed root: {raw_path}")
-
-            if _is_link_or_junction(resolved) or any(
-                _is_link_or_junction(a) for a in resolved.parents if a not in ws_ancs
-            ):
-                raise ValueError(f"Evidence path must not be or traverse a symlink or junction: {raw_path}")
-
-            rel = resolved.relative_to(allowed_root)
-            sub_ancs = [r for r in anc_res if r != allowed_root and r.is_relative_to(allowed_root)]
-            check_parts = (
-                *(pt for c in (resolved, *sub_ancs) for pt in c.relative_to(allowed_root).parts),
-                *(() if p.is_absolute() else p.parts),
-            )
-            norm_parts = [part.rstrip(". ").lower() for part in check_parts]
-            name_lower = resolved.name.rstrip(". ").lower()
-
-            if (
-                resolved.is_relative_to(rig_resolved)
-                or any(r.is_relative_to(rig_resolved) for r in sub_ancs)
-                or ".stigmerig" in norm_parts
-                or ".git" in norm_parts
-                or ".worktrees" in norm_parts
-                or any(part == ".env" or part.startswith(".env.") for part in norm_parts)
-                or name_lower == ".env"
-                or name_lower.startswith(".env.")
-                or name_lower.startswith("queue.db")
-                or name_lower.startswith("audit.db")
-            ):
-                raise ValueError(f"Evidence path matches denied pattern: {raw_path}")
-
-            if not resolved.exists() or not resolved.is_file():
-                raise FileNotFoundError(f"Evidence file not found: {raw_path}")
-
-            st = resolved.stat()
-            size = st.st_size
-            if size <= 0:
-                raise ValueError(f"Evidence file must be non-empty: {raw_path}")
-            path_key = os.path.normcase(str(resolved)).casefold() if case_fold else os.path.normcase(str(resolved))
-            file_id = (st.st_dev, st.st_ino) if (st.st_dev and st.st_ino) else None
-            if path_key in seen_paths or (file_id is not None and file_id in seen_files):
-                raise ValueError(f"Duplicate evidence path: {raw_path}")
-            seen_paths.add(path_key)
-            if file_id is not None:
-                seen_files.add(file_id)
-
-            digest = hashlib.sha256()
-            with resolved.open("rb") as fh:
-                while True:
-                    chunk = fh.read(65536)
-                    if not chunk:
-                        break
-                    digest.update(chunk)
-
-            records.append({
-                "path": rel.as_posix(),
-                "sha256": digest.hexdigest(),
-                "bytes": size,
-            })
+            p, resolved, anc_res = self._resolve_evidence_candidate(raw_path, allowed_root, strict_ws_ancs, ws_ancs)
+            rel = self._check_evidence_deny_policy(raw_path, p, resolved, anc_res, (allowed_root, rig_resolved))
+            records.append(self._stat_and_hash_evidence_file(raw_path, resolved, rel, seen, case_fold))
         return records
 
     @staticmethod
@@ -1682,6 +1778,126 @@ Add task details and acceptance criteria here.
         if receipt.gate_receipt is not None:
             event_payload["gate_receipt"] = dict(receipt.gate_receipt)
 
+    @staticmethod
+    def _validate_verifier_and_session(verifier: Optional[str], session_id: Optional[str]) -> Optional[str]:
+        clean_verifier: Optional[str] = None
+        if verifier is not None:
+            if not isinstance(verifier, str):
+                raise ValueError("verifier must be a string")
+            clean_verifier = verifier.strip() or None
+            if clean_verifier is not None and not clean_verifier.isprintable():
+                raise ValueError("verifier must be printable")
+        if session_id is not None and (not isinstance(session_id, str) or not session_id.strip() or not session_id.isprintable()):
+            raise ValueError("session_id must be a non-empty printable string")
+        return clean_verifier
+
+    def _validate_complete_inputs(
+        self,
+        task_id: str,
+        agent: str,
+        verifier: Optional[str],
+        opts: Mapping[str, Any],
+    ) -> Dict[str, Any]:
+        self._validate_task_id(task_id)
+        if not isinstance(opts["allow_self_approval"], bool):
+            raise ValueError("allow_self_approval must be a bool")
+        if not isinstance(agent, str) or not agent.strip() or not agent.replace("\r", " ").replace("\n", " ").isprintable():
+            raise ValueError("agent must be a non-empty printable string")
+        clean_verifier = self._validate_verifier_and_session(verifier, opts["session_id"])
+        norm_fu = self._validate_follow_ups(opts["follow_ups"], opts["follow_up_ids_out"])
+        if norm_fu and (_is_link_or_junction(self.tasks_dir) or (self.tasks_dir.exists() and not self.tasks_dir.is_dir())):
+            raise ValueError(f"Invalid tasks directory (symlink or junction) for follow-ups: {self.tasks_dir}")
+        return {
+            "verifier": clean_verifier,
+            "resolved_model": resolve_model_id(opts["model_id"]),
+            "norm_touched": self._validate_touched_paths(opts["touched_paths"]),
+            "norm_diff_metrics": _validate_diff_metrics(opts["diff_metrics"]),
+            "norm_follow_ups": norm_fu,
+        }
+
+    def _check_complete_preconditions(
+        self,
+        task_id: str,
+        agent: str,
+        norm_follow_ups: Sequence[Any],
+        now: str,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[Tuple[bool, str]]]:
+        task = self.get_task(task_id)
+        if not task:
+            return None, (False, f"Task {task_id} not found")
+        if task["status"] == "done":
+            if norm_follow_ups:
+                return None, (False, f"Cannot attach follow-up tasks to '{task_id}': task is already completed")
+            return None, (True, f"Task {task_id} already completed")
+        self._enforce_allowed_team(str(task.get("team") or "default"))
+        with self.get_queue_conn() as conn:
+            open_children = [
+                dict(r) for r in conn.execute(
+                    "SELECT id, status FROM tasks WHERE parent_id = ? AND status NOT IN ('done', 'cancelled', 'canceled', 'archived')",
+                    (task_id,),
+                ).fetchall()
+            ]
+        if open_children:
+            return None, (False, f"Cannot complete {task_id}: open child tasks remain ({', '.join(r['id'] for r in open_children)})")
+        if task["status"] != "working":
+            return None, (False, f"Cannot complete task '{task_id}': status is '{task['status']}' (must be 'working')")
+        if task.get("claimed_by") != agent:
+            return None, (False, f"Cannot complete task '{task_id}': claimed by '{task.get('claimed_by')}', not '{agent}'")
+        if task.get("lease_until") is not None and task.get("lease_until") < now:
+            return None, (False, f"Cannot complete task '{task_id}': lease expired at {task.get('lease_until')}")
+        return task, None
+
+    def _enforce_complete_gates(
+        self,
+        task: Mapping[str, Any],
+        agent: str,
+        verifier: Optional[str],
+        parsed: Mapping[str, Any],
+        opts: Mapping[str, Any],
+    ) -> List[Dict[str, Any]]:
+        task_id = str(task["id"])
+        norm_touched = parsed["norm_touched"]
+        allow_self = bool(opts["allow_self_approval"])
+        self._enforce_test_lock_if_active(task, norm_touched, agent, archetype_override=opts["archetype"])
+        self._enforce_code_health_if_active(task, norm_touched, agent, check_code_health=bool(opts["check_code_health"]))
+        friction = self._matches_intentional_friction(task, norm_touched)
+        if friction and allow_self:
+            raise PermissionError(f"Self-approval forbidden by intentional friction gate on task '{task_id}'.")
+        if not allow_self:
+            if verifier is None:
+                raise PermissionError("Independent --verifier is required unless --allow-self-approval is set.")
+            if _is_self_approval(agent, verifier) or _is_self_approval(task.get("claimed_by"), verifier):
+                raise PermissionError(f"Self-approval forbidden: verifier '{verifier}' matches agent '{agent}' or claimant '{task.get('claimed_by')}'.")
+        ev_paths = opts["evidence_paths"]
+        records = self._validate_and_hash_evidence(ev_paths) if ev_paths is not None else []
+        if friction and not records:
+            raise ValueError(f"Intentional friction gate requires non-empty SHA-256 evidence on task '{task_id}'.")
+        return records
+
+    def _build_complete_payload(
+        self,
+        task: Mapping[str, Any],
+        agent: str,
+        parsed: Mapping[str, Any],
+        evidence_records: List[Dict[str, Any]],
+        opts: Mapping[str, Any],
+    ) -> Dict[str, Any]:
+        resolved_model = parsed["resolved_model"] or self.resolve_task_model(task.get("archetype"))
+        payload: Dict[str, Any] = {
+            "verifier": parsed["verifier"],
+            "implementer": task.get("claimed_by") or agent,
+            "seat": derive_seat(agent),
+            "session_id": opts["session_id"],
+        }
+        if resolved_model is not None:
+            payload["model_id"] = resolved_model
+        if parsed["norm_diff_metrics"] is not None:
+            payload["diff_metrics"] = parsed["norm_diff_metrics"]
+        if evidence_records:
+            payload["evidence"] = evidence_records
+        self._record_closure_receipt(task, "done", opts["receipt"], payload, parsed["norm_touched"])
+        return payload
+
     def complete_task(
         self,
         task_id: str,
@@ -1700,99 +1916,23 @@ Add task details and acceptance criteria here.
         receipt: Optional[ClosureReceipt] = None,
     ) -> Tuple[bool, str]:
         """Mark task as done enforcing anti-self-approval and intentional friction when required."""
-        self._validate_task_id(task_id)
-        if not isinstance(allow_self_approval, bool):
-            raise ValueError("allow_self_approval must be a bool")
-        if not isinstance(agent, str) or not agent.strip() or not agent.replace("\r", " ").replace("\n", " ").isprintable():
-            raise ValueError("agent must be a non-empty printable string")
-        if verifier is not None:
-            if not isinstance(verifier, str):
-                raise ValueError("verifier must be a string")
-            verifier = verifier.strip() or None
-            if verifier is not None and not verifier.isprintable():
-                raise ValueError("verifier must be printable")
-        if session_id is not None and (not isinstance(session_id, str) or not session_id.strip() or not session_id.isprintable()):
-            raise ValueError("session_id must be a non-empty printable string")
-        resolved_model = resolve_model_id(model_id)
-        norm_touched = self._validate_touched_paths(touched_paths)
-        norm_diff_metrics = _validate_diff_metrics(diff_metrics)
-        norm_follow_ups = self._validate_follow_ups(follow_ups, follow_up_ids_out)
-        if norm_follow_ups and (_is_link_or_junction(self.tasks_dir) or (self.tasks_dir.exists() and not self.tasks_dir.is_dir())):
-            raise ValueError(f"Invalid tasks directory (symlink or junction) for follow-ups: {self.tasks_dir}")
+        opts: Dict[str, Any] = {
+            "allow_self_approval": allow_self_approval, "session_id": session_id,
+            "evidence_paths": evidence_paths, "touched_paths": touched_paths,
+            "model_id": model_id, "follow_ups": follow_ups, "follow_up_ids_out": follow_up_ids_out,
+            "diff_metrics": diff_metrics, "archetype": archetype,
+            "check_code_health": check_code_health, "receipt": receipt,
+        }
+        parsed = self._validate_complete_inputs(task_id, agent, verifier, opts)
         self._ensure_queue_ready()
         self._ensure_audit_ready()
-        task = self.get_task(task_id)
-        if not task:
-            return False, f"Task {task_id} not found"
-
-        if task["status"] == "done":
-            if norm_follow_ups:
-                return False, f"Cannot attach follow-up tasks to '{task_id}': task is already completed"
-            return True, f"Task {task_id} already completed"
-
-        # D3-04: Open child guard
-        with self.get_queue_conn() as conn:
-            cur = conn.cursor()
-            cur.execute(
-                "SELECT id, status FROM tasks WHERE parent_id = ? AND status NOT IN ('done', 'cancelled', 'canceled', 'archived')",
-                (task_id,),
-            )
-            open_children = [dict(r) for r in cur.fetchall()]
-        if open_children:
-            child_ids = ", ".join(r["id"] for r in open_children)
-            return False, f"Cannot complete {task_id}: open child tasks remain ({child_ids})"
-
         now = utc_now_iso()
-
-        # F-02: Active lease ownership check
-        if task["status"] != "working":
-            return False, f"Cannot complete task '{task_id}': status is '{task['status']}' (must be 'working')"
-        if task.get("claimed_by") != agent:
-            return False, f"Cannot complete task '{task_id}': claimed by '{task.get('claimed_by')}', not '{agent}'"
-        if task.get("lease_until") is not None and task.get("lease_until") < now:
-            return False, f"Cannot complete task '{task_id}': lease expired at {task.get('lease_until')}"
-
-        self._enforce_test_lock_if_active(task, norm_touched, agent, archetype_override=archetype)
-        self._enforce_code_health_if_active(task, norm_touched, agent, check_code_health=check_code_health)
-
-        implementer = task.get("claimed_by") or agent
-        friction_triggered = self._matches_intentional_friction(task, norm_touched)
-
-        if friction_triggered and allow_self_approval:
-            raise PermissionError(
-                f"Self-approval forbidden by intentional friction gate on task '{task_id}'."
-            )
-
-        # Anti-self-approval rule
-        if not allow_self_approval:
-            if verifier is None:
-                raise PermissionError("Independent --verifier is required unless --allow-self-approval is set.")
-            if _is_self_approval(agent, verifier) or _is_self_approval(task.get("claimed_by"), verifier):
-                raise PermissionError(
-                    f"Self-approval forbidden: verifier '{verifier}' matches agent '{agent}' or claimant '{task.get('claimed_by')}'."
-                )
-
-        evidence_records: List[Dict[str, Any]] = []
-        if evidence_paths is not None:
-            evidence_records = self._validate_and_hash_evidence(evidence_paths)
-        if friction_triggered and not evidence_records:
-            raise ValueError(
-                f"Intentional friction gate requires non-empty SHA-256 evidence on task '{task_id}'."
-            )
-
-        seat = derive_seat(agent)
-        if resolved_model is None:
-            resolved_model = self.resolve_task_model(task.get("archetype"))
-        event_payload: Dict[str, Any] = {"verifier": verifier, "implementer": implementer, "seat": seat, "session_id": session_id}
-        if resolved_model is not None:
-            event_payload["model_id"] = resolved_model
-        if norm_diff_metrics is not None:
-            event_payload["diff_metrics"] = norm_diff_metrics
-        if evidence_records:
-            event_payload["evidence"] = evidence_records
-        self._record_closure_receipt(task, "done", receipt, event_payload, norm_touched)
+        task, early = self._check_complete_preconditions(task_id, agent, parsed["norm_follow_ups"], now)
+        if early is not None or task is None:
+            return early or (False, f"Task {task_id} not found")
+        evidence_records = self._enforce_complete_gates(task, agent, parsed["verifier"], parsed, opts)
+        event_payload = self._build_complete_payload(task, agent, parsed, evidence_records, opts)
         version = task.get("version", 0)
-
         return self._commit_completion_and_follow_ups(
             task=task,
             cas_sql=(
@@ -1805,10 +1945,10 @@ Add task details and acceptance criteria here.
             cas_fail_msg=f"Concurrent modification detected or lease lost on task '{task_id}' (expected version {version})",
             event_agent=agent,
             audit_agent=agent.replace("\r", " ").replace("\n", " "),
-            verification_status="verified" if verifier else "unverified",
+            verification_status="verified" if parsed["verifier"] else "unverified",
             event_payload=event_payload,
-            fu_author=(verifier or agent).strip(),
-            norm_follow_ups=norm_follow_ups,
+            fu_author=(parsed["verifier"] or agent).strip(),
+            norm_follow_ups=parsed["norm_follow_ups"],
             follow_up_ids_out=follow_up_ids_out,
             now=now,
             success_msg="Task completed successfully",
@@ -1917,10 +2057,37 @@ Add task details and acceptance criteria here.
             if isinstance(parsed.get("health_waiver_request"), dict):
                 state["waiver"] = dict(parsed["health_waiver_request"])
 
+    def _verify_approval_independence(self, history: Mapping[str, Any], verifier: str, resolved_model: Optional[str]) -> bool:
+        for imp in sorted(history["implementers"]):
+            if _is_self_approval(imp, verifier):
+                raise PermissionError(f"Self-approval forbidden: verifier '{verifier}' matches pre-review implementer '{imp}'.")
+        eff_model = resolved_model if resolved_model is not None else self.resolve_task_model(derive_seat(verifier))
+        return self._check_distinct_family_gate(history["author_models"], eff_model)
+
+    def _check_distinct_family_gate(self, author_models: Any, verifier_model: Optional[str]) -> bool:
+        """Enforce opt-in require_distinct_model_family policy from rig.json."""
+        self._last_distinct_family_error = ""
+        if self._has_rig_instance_link():
+            raise ValueError(f"Refusing symlink or junction rig directory: {self.rig_dir}")
+        if not load_require_distinct_model_family(self.rig_dir):
+            return True
+        from stigmerig.rules import check_distinct_model_family
+
+        if not author_models:
+            ok, msg = check_distinct_model_family(None, verifier_model)
+            self._last_distinct_family_error = msg
+            return ok
+        for a_model in sorted(author_models):
+            ok, msg = check_distinct_model_family(a_model, verifier_model)
+            if not ok:
+                self._last_distinct_family_error = msg
+                return False
+        return True
+
     def _extract_review_history_state(self, task_id: str, initial_claimant: Optional[str]) -> Dict[str, Any]:
         """Extract implementers, latest review evidence, diff metrics, touched paths, and waiver request."""
         implementers: set[str] = {str(initial_claimant)} if initial_claimant else set()
-        state: Dict[str, Any] = {"implementers": implementers, "evidence": [], "diff_metrics": None, "touched": [], "implementer": initial_claimant, "waiver": None}
+        state: Dict[str, Any] = {"implementers": implementers, "author_models": set(), "evidence": [], "diff_metrics": None, "touched": [], "implementer": initial_claimant, "waiver": None}
         seen = {"diff": False, "touched": False, "waiver": False}
         with self.get_queue_conn() as conn:
             rows = conn.execute("SELECT event_type, agent, payload FROM task_events WHERE task_id = ? ORDER BY id DESC", (task_id,)).fetchall()
@@ -1942,6 +2109,8 @@ Add task details and acceptance criteria here.
                 implementers.add(str(parsed["implementer"]))
                 if state["implementer"] is None:
                     state["implementer"] = str(parsed["implementer"])
+            if parsed.get("model_id"):
+                state["author_models"].add(str(parsed["model_id"]))
             if ev_type == "review_submitted":
                 self._merge_review_submitted_fields(state, parsed, seen)
         return state
@@ -1968,6 +2137,37 @@ Add task details and acceptance criteria here.
         self._validate_printable_field(session_id, "session_id", allow_ws=False)
         return v_cmd, d_stat
 
+    @staticmethod
+    def _build_review_event_payload(
+        summary: str,
+        task: Mapping[str, Any],
+        agent: str,
+        meta: Mapping[str, Any],
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "summary": summary.strip(),
+            "implementer": task.get("claimed_by") or agent,
+            "seat": derive_seat(agent),
+            "session_id": meta["session_id"],
+        }
+        for key in ("model_id", "verification_cmd", "diffstat", "diff_metrics", "touched_paths", "evidence", "health_waiver_request"):
+            val = meta.get(key)
+            if val is not None and (key not in ("touched_paths", "evidence") or val):
+                payload[key] = list(val) if key == "touched_paths" else val
+        return payload
+
+    def _validate_submit_task_state(self, task: Optional[Mapping[str, Any]], task_id: str, agent: str, now: str) -> Optional[Tuple[bool, str]]:
+        if not task:
+            return False, f"Task {task_id} not found"
+        self._enforce_allowed_team(str(task.get("team") or "default"))
+        if task["status"] != "working":
+            return False, f"Cannot submit task '{task_id}' for review: status is '{task['status']}' (must be 'working')"
+        if task.get("claimed_by") != agent:
+            return False, f"Cannot submit task '{task_id}' for review: claimed by '{task.get('claimed_by')}', not '{agent}'"
+        if task.get("lease_until") is not None and task.get("lease_until") < now:
+            return False, f"Cannot submit task '{task_id}' for review: lease expired at {task.get('lease_until')}"
+        return None
+
     def submit_for_review(
         self,
         task_id: str,
@@ -1984,8 +2184,7 @@ Add task details and acceptance criteria here.
         **kwargs: Any,
     ) -> Tuple[bool, str]:
         """Transition a working task to review with verification receipt and SHA-256 evidence."""
-        raw_waiver = kwargs.pop("health_waiver", None)
-        raw_receipt = kwargs.pop("receipt", None)
+        raw_waiver, raw_receipt = kwargs.pop("health_waiver", None), kwargs.pop("receipt", None)
         if kwargs:
             raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(kwargs))}")
         self._validate_task_id(task_id)
@@ -1993,60 +2192,31 @@ Add task details and acceptance criteria here.
         resolved_model = resolve_model_id(model_id)
         norm_diff_metrics = _validate_diff_metrics(diff_metrics)
         norm_touched = self._validate_touched_paths(touched_paths)
-
         self._ensure_queue_ready()
         self._ensure_audit_ready()
-        task = self.get_task(task_id)
-        if not task:
-            return False, f"Task {task_id} not found"
-
-        now = utc_now_iso()
-        if task["status"] != "working":
-            return False, f"Cannot submit task '{task_id}' for review: status is '{task['status']}' (must be 'working')"
-        if task.get("claimed_by") != agent:
-            return False, f"Cannot submit task '{task_id}' for review: claimed by '{task.get('claimed_by')}', not '{agent}'"
-        if task.get("lease_until") is not None and task.get("lease_until") < now:
-            return False, f"Cannot submit task '{task_id}' for review: lease expired at {task.get('lease_until')}"
-
+        task, now = self.get_task(task_id), utc_now_iso()
+        err = self._validate_submit_task_state(task, task_id, agent, now)
+        if err is not None or task is None:
+            return err or (False, f"Task {task_id} not found")
         validated_waiver = self._normalize_waiver_input(task, raw_waiver)
         self._enforce_test_lock_if_active(task, norm_touched, agent)
-        self._enforce_code_health_if_active(
-            task, norm_touched, agent, check_code_health=check_code_health, health_waiver=validated_waiver
-        )
-
-        evidence_records: List[Dict[str, Any]] = []
-        if evidence_paths is not None:
-            evidence_records = self._validate_and_hash_evidence(evidence_paths)
-
+        self._enforce_code_health_if_active(task, norm_touched, agent, check_code_health=check_code_health, health_waiver=validated_waiver)
+        evidence_records = self._validate_and_hash_evidence(evidence_paths) if evidence_paths is not None else []
         if resolved_model is None:
             resolved_model = self.resolve_task_model(task.get("archetype"))
-        event_payload: Dict[str, Any] = {"summary": summary.strip(), "implementer": task.get("claimed_by") or agent, "seat": derive_seat(agent), "session_id": session_id}
-        if resolved_model is not None:
-            event_payload["model_id"] = resolved_model
-        if verification_cmd is not None:
-            event_payload["verification_cmd"] = verification_cmd
-        if diffstat is not None:
-            event_payload["diffstat"] = diffstat
-        if norm_diff_metrics is not None:
-            event_payload["diff_metrics"] = norm_diff_metrics
-        if norm_touched:
-            event_payload["touched_paths"] = list(norm_touched)
-        if evidence_records:
-            event_payload["evidence"] = evidence_records
-        if validated_waiver is not None:
-            event_payload["health_waiver_request"] = validated_waiver
+        event_payload = self._build_review_event_payload(summary, task, agent, {
+            "session_id": session_id, "model_id": resolved_model, "verification_cmd": verification_cmd,
+            "diffstat": diffstat, "diff_metrics": norm_diff_metrics, "touched_paths": norm_touched,
+            "evidence": evidence_records, "health_waiver_request": validated_waiver,
+        })
         self._record_closure_receipt(task, "review", raw_receipt, event_payload, norm_touched)
-
         version = task.get("version", 0)
-        cas_lost = False
-
-        def _queue_fn(conn: sqlite3.Connection, tx_now: str) -> Optional[List[Tuple[str, str, str, str, str]]]:
-            return self._apply_review_submission_tx(conn, task, (agent, summary.strip(), version, tx_now), event_payload)
-
-        ok, _ = self._run_coupled_queue_audit_tx(_queue_fn, now=now)
-        if not ok or cas_lost:
+        ok, _ = self._run_coupled_queue_audit_tx(
+            lambda conn, tx_now: self._apply_review_submission_tx(conn, task, (agent, summary.strip(), version, tx_now), event_payload),
+            now=now,
+        )
+        if not ok:
             return False, f"Concurrent modification detected or lease lost on task '{task_id}' (expected version {version})"
-
         self.sync_board()
         return True, "Task submitted for review"
 
@@ -2073,6 +2243,112 @@ Add task details and acceptance criteria here.
         self._record_task_and_stage_event(conn, task_id, agent, tx_now, ("review_submitted", payload_json, ("Review", summary_text[:80])))
         return [(task_id, "task_review_submitted", agent.replace("\r", " ").replace("\n", " "), "pending_review", payload_json)]
 
+    def _validate_approve_inputs(
+        self,
+        task_id: str,
+        verifier: str,
+        session_id: Optional[str],
+        opts: Mapping[str, Any],
+    ) -> Dict[str, Any]:
+        self._validate_task_id(task_id)
+        if not isinstance(verifier, str) or not verifier.strip() or not verifier.replace("\r", " ").replace("\n", " ").isprintable():
+            raise ValueError("verifier must be a non-empty printable string")
+        clean_verifier = verifier.strip()
+        if session_id is not None and (not isinstance(session_id, str) or not session_id.strip() or not session_id.isprintable()):
+            raise ValueError("session_id must be a non-empty printable string")
+        norm_fu = self._validate_follow_ups(opts["follow_ups"], opts["follow_up_ids_out"])
+        if norm_fu and (_is_link_or_junction(self.tasks_dir) or (self.tasks_dir.exists() and not self.tasks_dir.is_dir())):
+            raise ValueError(f"Invalid tasks directory (symlink or junction) for follow-ups: {self.tasks_dir}")
+        return {
+            "verifier": clean_verifier,
+            "resolved_model": resolve_model_id(opts["model_id"]),
+            "norm_touched": self._validate_touched_paths(opts["touched_paths"]),
+            "norm_follow_ups": norm_fu,
+        }
+
+    def _check_approve_preconditions(
+        self,
+        task_id: str,
+        norm_follow_ups: Sequence[Any],
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[Tuple[bool, str]]]:
+        task = self.get_task(task_id)
+        if not task:
+            return None, (False, f"Task {task_id} not found")
+        if task["status"] == "done":
+            if norm_follow_ups:
+                return None, (False, f"Cannot attach follow-up tasks to '{task_id}': task is already completed")
+            return None, (True, f"Task {task_id} already completed")
+        self._enforce_allowed_team(str(task.get("team") or "default"))
+        with self.get_queue_conn() as conn:
+            open_children = [
+                dict(r) for r in conn.execute(
+                    "SELECT id, status FROM tasks WHERE parent_id = ? AND status NOT IN ('done', 'cancelled', 'canceled', 'archived')",
+                    (task_id,),
+                ).fetchall()
+            ]
+        if open_children:
+            return None, (False, f"Cannot complete {task_id}: open child tasks remain ({', '.join(r['id'] for r in open_children)})")
+        if task["status"] != "review":
+            return None, (False, f"Cannot approve task '{task_id}': status is '{task['status']}' (must be 'review')")
+        return task, None
+
+    def _apply_approve_waiver_and_gates(
+        self,
+        task: Mapping[str, Any],
+        history: Mapping[str, Any],
+        parsed: Dict[str, Any],
+        opts: Mapping[str, Any],
+    ) -> Tuple[Any, Tuple[str, ...], List[Dict[str, Any]]]:
+        task_id, verifier = str(task["id"]), parsed["verifier"]
+        approve_waiver = bool(opts["approve_health_waiver"])
+        pending_waiver = history["waiver"]
+        norm_fu = list(parsed["norm_follow_ups"])
+        if pending_waiver is not None:
+            if not approve_waiver:
+                raise PermissionError(f"Task '{task_id}' carries health waiver '{pending_waiver.get('target')}'; pass --approve-health-waiver to approve.")
+            self._enforce_epic_waiver_limit(task)
+            payback = str(pending_waiver.get("payback_title") or "").strip()
+            if payback and payback not in norm_fu:
+                norm_fu = self._validate_follow_ups([payback, *norm_fu], opts["follow_up_ids_out"])
+        elif approve_waiver:
+            raise ValueError(f"Cannot pass --approve-health-waiver: task '{task_id}' has no health_waiver_request")
+        parsed["norm_follow_ups"] = norm_fu
+        combined_touched = tuple(dict.fromkeys([*history["touched"], *parsed["norm_touched"]]))
+        self._enforce_test_lock_if_active(task, combined_touched, verifier)
+        self._enforce_code_health_if_active(task, combined_touched, verifier, check_code_health=bool(opts["check_code_health"]), health_waiver=pending_waiver)
+        ev_paths = opts["evidence_paths"]
+        evidence_records = self._validate_and_hash_evidence(ev_paths) if ev_paths is not None else history["evidence"]
+        if self._matches_intentional_friction(task, combined_touched) and not evidence_records:
+            raise ValueError(f"Intentional friction gate requires non-empty SHA-256 evidence on task '{task_id}'.")
+        return pending_waiver, combined_touched, evidence_records
+
+    def _build_approve_payload(
+        self,
+        task: Mapping[str, Any],
+        history: Mapping[str, Any],
+        parsed: Mapping[str, Any],
+        waiver_state: Tuple[Any, Tuple[str, ...], List[Dict[str, Any]]],
+        opts: Mapping[str, Any],
+    ) -> Dict[str, Any]:
+        pending_waiver, combined_touched, evidence_records = waiver_state
+        verifier = parsed["verifier"]
+        verifier_seat = derive_seat(verifier)
+        resolved_model = parsed["resolved_model"] if parsed["resolved_model"] is not None else self.resolve_task_model(verifier_seat)
+        payload: Dict[str, Any] = {
+            "verifier": verifier, "implementer": history["implementer"] or verifier,
+            "seat": verifier_seat, "session_id": opts["session_id"],
+        }
+        if resolved_model is not None:
+            payload["model_id"] = resolved_model
+        if history["diff_metrics"] is not None:
+            payload["diff_metrics"] = history["diff_metrics"]
+        if evidence_records:
+            payload["evidence"] = evidence_records
+        if pending_waiver is not None:
+            payload["health_waiver_approved"] = pending_waiver
+        self._record_closure_receipt(task, "done", opts["raw_receipt"], payload, combined_touched)
+        return payload
+
     def approve_review(
         self,
         task_id: str,
@@ -2091,89 +2367,24 @@ Add task details and acceptance criteria here.
         raw_receipt = kwargs.pop("receipt", None)
         if kwargs:
             raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(kwargs))}")
-        self._validate_task_id(task_id)
-        if not isinstance(verifier, str) or not verifier.strip() or not verifier.replace("\r", " ").replace("\n", " ").isprintable():
-            raise ValueError("verifier must be a non-empty printable string")
-        verifier = verifier.strip()
-        if session_id is not None and (not isinstance(session_id, str) or not session_id.strip() or not session_id.isprintable()):
-            raise ValueError("session_id must be a non-empty printable string")
-        resolved_model = resolve_model_id(model_id)
-        norm_touched = self._validate_touched_paths(touched_paths)
-        norm_follow_ups = self._validate_follow_ups(follow_ups, follow_up_ids_out)
-        if norm_follow_ups and (_is_link_or_junction(self.tasks_dir) or (self.tasks_dir.exists() and not self.tasks_dir.is_dir())):
-            raise ValueError(f"Invalid tasks directory (symlink or junction) for follow-ups: {self.tasks_dir}")
-
+        opts: Dict[str, Any] = {
+            "evidence_paths": evidence_paths, "touched_paths": touched_paths, "model_id": model_id,
+            "follow_ups": follow_ups, "follow_up_ids_out": follow_up_ids_out,
+            "check_code_health": check_code_health, "approve_health_waiver": approve_health_waiver,
+            "raw_receipt": raw_receipt, "session_id": session_id,
+        }
+        parsed = self._validate_approve_inputs(task_id, verifier, session_id, opts)
         self._ensure_queue_ready()
         self._ensure_audit_ready()
-        task = self.get_task(task_id)
-        if not task:
-            return False, f"Task {task_id} not found"
-
-        if task["status"] == "done":
-            if norm_follow_ups:
-                return False, f"Cannot attach follow-up tasks to '{task_id}': task is already completed"
-            return True, f"Task {task_id} already completed"
-
-        with self.get_queue_conn() as conn:
-            open_children = [
-                dict(r) for r in conn.execute(
-                    "SELECT id, status FROM tasks WHERE parent_id = ? AND status NOT IN ('done', 'cancelled', 'canceled', 'archived')",
-                    (task_id,),
-                ).fetchall()
-            ]
-        if open_children:
-            return False, f"Cannot complete {task_id}: open child tasks remain ({', '.join(r['id'] for r in open_children)})"
-        if task["status"] != "review":
-            return False, f"Cannot approve task '{task_id}': status is '{task['status']}' (must be 'review')"
-
+        task, early = self._check_approve_preconditions(task_id, parsed["norm_follow_ups"])
+        if early is not None or task is None:
+            return early or (False, f"Task {task_id} not found")
         history = self._extract_review_history_state(task_id, task.get("claimed_by"))
-        for imp in sorted(history["implementers"]):
-            if _is_self_approval(imp, verifier):
-                raise PermissionError(
-                    f"Self-approval forbidden: verifier '{verifier}' matches pre-review implementer '{imp}'."
-                )
-
-        pending_waiver = history["waiver"]
-        if pending_waiver is not None:
-            if not approve_health_waiver:
-                raise PermissionError(
-                    f"Task '{task_id}' carries health waiver '{pending_waiver.get('target')}'; pass --approve-health-waiver to approve."
-                )
-            self._enforce_epic_waiver_limit(task)
-            payback_title = str(pending_waiver.get("payback_title") or "").strip()
-            if payback_title and payback_title not in norm_follow_ups:
-                norm_follow_ups = self._validate_follow_ups([payback_title, *norm_follow_ups], follow_up_ids_out)
-        elif approve_health_waiver:
-            raise ValueError(f"Cannot pass --approve-health-waiver: task '{task_id}' has no health_waiver_request")
-
-        combined_touched = tuple(dict.fromkeys([*history["touched"], *norm_touched]))
-        self._enforce_test_lock_if_active(task, combined_touched, verifier)
-        self._enforce_code_health_if_active(
-            task, combined_touched, verifier, check_code_health=check_code_health, health_waiver=pending_waiver
-        )
-
-        evidence_records = (
-            self._validate_and_hash_evidence(evidence_paths) if evidence_paths is not None else history["evidence"]
-        )
-        if self._matches_intentional_friction(task, combined_touched) and not evidence_records:
-            raise ValueError(f"Intentional friction gate requires non-empty SHA-256 evidence on task '{task_id}'.")
-
-        now = utc_now_iso()
-        version = task.get("version", 0)
-        verifier_seat = derive_seat(verifier)
-        if resolved_model is None:
-            resolved_model = self.resolve_task_model(verifier_seat)
-        event_payload: Dict[str, Any] = {"verifier": verifier, "implementer": history["implementer"] or verifier, "seat": verifier_seat, "session_id": session_id}
-        if resolved_model is not None:
-            event_payload["model_id"] = resolved_model
-        if history["diff_metrics"] is not None:
-            event_payload["diff_metrics"] = history["diff_metrics"]
-        if evidence_records:
-            event_payload["evidence"] = evidence_records
-        if pending_waiver is not None:
-            event_payload["health_waiver_approved"] = pending_waiver
-        self._record_closure_receipt(task, "done", raw_receipt, event_payload, combined_touched)
-
+        if not self._verify_approval_independence(history, parsed["verifier"], parsed["resolved_model"]):
+            return False, self._last_distinct_family_error
+        waiver_state = self._apply_approve_waiver_and_gates(task, history, parsed, opts)
+        event_payload = self._build_approve_payload(task, history, parsed, waiver_state, opts)
+        now, version = utc_now_iso(), task.get("version", 0)
         return self._commit_completion_and_follow_ups(
             task=task,
             cas_sql=(
@@ -2183,12 +2394,12 @@ Add task details and acceptance criteria here.
             ),
             cas_params=(now, task_id, version),
             cas_fail_msg=f"Concurrent modification detected on task '{task_id}' (expected version {version})",
-            event_agent=verifier,
-            audit_agent=verifier.replace("\r", " ").replace("\n", " "),
+            event_agent=parsed["verifier"],
+            audit_agent=parsed["verifier"].replace("\r", " ").replace("\n", " "),
             verification_status="verified",
             event_payload=event_payload,
-            fu_author=verifier.strip(),
-            norm_follow_ups=norm_follow_ups,
+            fu_author=parsed["verifier"].strip(),
+            norm_follow_ups=parsed["norm_follow_ups"],
             follow_up_ids_out=follow_up_ids_out,
             now=now,
             success_msg="Task review approved and completed",
@@ -2282,12 +2493,9 @@ Add task details and acceptance criteria here.
         task = self.get_task(task_id)
         if not task:
             raise KeyError(f"Task '{task_id}' not found.")
+        self._enforce_allowed_team(str(task.get("team") or "default"))
         now, expected_version = utc_now_iso(), task.get("version", 0)
-        if task["status"] in ("done", "cancelled", "canceled", "archived"):
-            raise PermissionError(f"Cannot fail task '{task_id}' in terminal status '{task['status']}'.")
-        claimed_by, lease_until = task.get("claimed_by"), task.get("lease_until")
-        if task["status"] == "working" and claimed_by is not None and str(claimed_by).strip() != "" and claimed_by != agent and (lease_until is None or not str(lease_until).strip() or lease_until >= now):
-            raise PermissionError(f"Task '{task_id}' is actively leased by '{claimed_by}'; '{agent}' cannot fail it.")
+        self._assert_transition_allowed(task, task_id, agent, now)
 
         def _queue_fn(conn: sqlite3.Connection, tx_now: str) -> List[Tuple[str, str, str, str, str]]:
             self._build_fail_task_sql(conn, task, tx_now, agent, expected_version)
@@ -2387,9 +2595,14 @@ Add task details and acceptance criteria here.
 
     def _resolve_blocker_traps_path(self) -> Path:
         """Resolve configured traps.registry_path via rig_dir.parent, falling back to rig_dir/traps.json."""
+        if self._has_rig_instance_link():
+            raise ValueError(f"Refusing symlink or junction rig directory: {self.rig_dir}")
         reg_rel = self._load_rig_config().get("traps", {}).get("registry_path")
         if not reg_rel:
-            return self.rig_dir / "traps.json"
+            fallback = self.rig_dir / "traps.json"
+            if _is_link_or_junction(fallback):
+                raise ValueError(f"Refusing symlink or junction for traps.json: {fallback}")
+            return fallback
         ws_root = self.rig_dir.parent.resolve()
         cand = Path(reg_rel)
         if not cand.is_absolute():
@@ -2401,75 +2614,106 @@ Add task details and acceptance criteria here.
             raise ValueError(f"traps.registry_path escapes workspace root: {reg_rel}")
         return resolved
 
+    @staticmethod
+    def _load_blocker_traps_doc(traps_path: Path) -> Optional[Dict[str, Any]]:
+        """Load blocker traps JSON safely; return None on error so writers never clobber existing data."""
+        doc: Dict[str, Any] = {"version": "1.0.0", "traps": []}
+        if _is_link_or_junction(traps_path) or _has_rig_reparse_link(traps_path.parent):
+            return None
+        try:
+            st = os.lstat(traps_path)
+        except FileNotFoundError:
+            return doc
+        except OSError:
+            return None
+        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            return None
+        raw_text = _read_regular_nonlink_text(traps_path, max_bytes=_MAX_TELEMETRY_FILE_BYTES)
+        if raw_text is None:
+            return None
+        try:
+            loaded = json.loads(raw_text)
+        except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+            return None
+        if isinstance(loaded, dict) and isinstance(loaded.get("traps"), list):
+            loaded.setdefault("version", "1.0.0")
+            return loaded
+        return None
+
+    @staticmethod
+    def _match_existing_blocker_trap(
+        traps: Sequence[Dict[str, Any]],
+        trigger_pattern: str,
+        norm_title: str,
+    ) -> Optional[Dict[str, Any]]:
+        for entry in traps:
+            if not isinstance(entry, dict) or str(entry.get("status") or "").strip().lower() == "dismissed":
+                continue
+            existing_pattern = str(entry.get("trigger_pattern") or "").strip().lower()
+            existing_title = str(entry.get("title") or entry.get("reason") or "").strip().lower()
+            if (
+                (trigger_pattern and existing_pattern == trigger_pattern)
+                or existing_title == norm_title
+                or (trigger_pattern and _normalize_blocker_signature(existing_title) == trigger_pattern)
+            ):
+                return entry
+        return None
+
+    @staticmethod
+    def _update_or_create_blocker_trap(
+        traps: List[Dict[str, Any]],
+        matched: Optional[Dict[str, Any]],
+        meta: Tuple[str, str, str, str],
+    ) -> Dict[str, Any]:
+        clean_reason, trigger_pattern, now, trace_entry = meta
+        if matched is not None:
+            raw_occ, raw_traces = matched.get("occurrences"), matched.get("source_traces")
+            valid_occ = (
+                not isinstance(raw_occ, bool)
+                and (isinstance(raw_occ, int) or (isinstance(raw_occ, float) and math.isfinite(raw_occ)))
+                and raw_occ >= 0
+            )
+            occurrences = (int(raw_occ) if valid_occ else 0) + 1
+            matched["occurrences"] = occurrences
+            matched["last_seen_at"] = now
+            traces = [str(x) for x in raw_traces] if isinstance(raw_traces, list) else []
+            traces.append(trace_entry)
+            matched["source_traces"] = traces[-10:]
+            matched["promotion_candidate"] = occurrences >= 3
+            return matched
+        max_num = 0
+        for entry in traps:
+            if isinstance(entry, dict):
+                m = re.match(r"^TRAP-(\d+)$", str(entry.get("id") or entry.get("trap_id") or ""))
+                if m:
+                    max_num = max(max_num, int(m.group(1)))
+        created = {
+            "id": f"TRAP-{max(max_num, len(traps)) + 1:03d}",
+            "title": clean_reason[:120],
+            "reason": clean_reason,
+            "trigger_pattern": trigger_pattern,
+            "status": "candidate",
+            "occurrences": 1,
+            "promotion_candidate": False,
+            "first_seen_at": now,
+            "last_seen_at": now,
+            "source_traces": [trace_entry],
+        }
+        traps.append(created)
+        return created
+
     def _record_blocker_trap_unlocked(self, task_id: str, agent: str, reason: str) -> Optional[Dict[str, Any]]:
         clean_reason = (reason or "").strip() or "unspecified blocker"
         trigger_pattern = _normalize_blocker_signature(clean_reason)
         traps_path = self._resolve_blocker_traps_path()
-        now = utc_now_iso()
-        trace_entry = f"Task {task_id} ({agent})"
-
+        meta = (clean_reason, trigger_pattern, utc_now_iso(), f"Task {task_id} ({agent})")
         with trap_file_lock(traps_path):
-            doc: Dict[str, Any] = {"version": "1.0.0", "traps": []}
-            if traps_path.exists():
-                try:
-                    loaded = json.loads(traps_path.read_text(encoding="utf-8"))
-                    if isinstance(loaded, dict) and isinstance(loaded.get("traps"), list):
-                        doc = loaded
-                        doc.setdefault("version", "1.0.0")
-                except (OSError, ValueError):
-                    doc = {"version": "1.0.0", "traps": []}
-
+            doc = self._load_blocker_traps_doc(traps_path)
+            if doc is None:
+                return None
             traps: List[Dict[str, Any]] = doc["traps"]
-            matched: Optional[Dict[str, Any]] = None
-            norm_title = clean_reason.lower()
-
-            for entry in traps:
-                if not isinstance(entry, dict):
-                    continue
-                if str(entry.get("status") or "").strip().lower() == "dismissed":
-                    continue
-                existing_pattern = str(entry.get("trigger_pattern") or "").strip().lower()
-                existing_title = str(entry.get("title") or entry.get("reason") or "").strip().lower()
-                if (
-                    (trigger_pattern and existing_pattern == trigger_pattern)
-                    or existing_title == norm_title
-                    or (trigger_pattern and _normalize_blocker_signature(existing_title) == trigger_pattern)
-                ):
-                    matched = entry
-                    break
-
-            if matched is not None:
-                raw_occ, raw_traces = matched.get("occurrences"), matched.get("source_traces")
-                occurrences = (int(raw_occ) if not isinstance(raw_occ, bool) and (isinstance(raw_occ, int) or (isinstance(raw_occ, float) and math.isfinite(raw_occ))) and raw_occ >= 0 else 0) + 1
-                matched["occurrences"] = occurrences
-                matched["last_seen_at"] = now
-                traces = [str(x) for x in raw_traces] if isinstance(raw_traces, list) else []
-                traces.append(trace_entry)
-                matched["source_traces"] = traces[-10:]
-                matched["promotion_candidate"] = occurrences >= 3
-                result = matched
-            else:
-                max_num = 0
-                for entry in traps:
-                    if isinstance(entry, dict):
-                        m = re.match(r"^TRAP-(\d+)$", str(entry.get("id") or entry.get("trap_id") or ""))
-                        if m:
-                            max_num = max(max_num, int(m.group(1)))
-                trap_id = f"TRAP-{max(max_num, len(traps)) + 1:03d}"
-                result = {
-                    "id": trap_id,
-                    "title": clean_reason[:120],
-                    "reason": clean_reason,
-                    "trigger_pattern": trigger_pattern,
-                    "status": "candidate",
-                    "occurrences": 1,
-                    "promotion_candidate": False,
-                    "first_seen_at": now,
-                    "last_seen_at": now,
-                    "source_traces": [trace_entry],
-                }
-                traps.append(result)
-
+            matched = self._match_existing_blocker_trap(traps, trigger_pattern, clean_reason.lower())
+            result = self._update_or_create_blocker_trap(traps, matched, meta)
             _atomic_write_text(traps_path, json.dumps(doc, indent=2) + "\n")
             return result
 
@@ -2531,6 +2775,7 @@ Add task details and acceptance criteria here.
                 ),
             )
             conn.execute("COMMIT;")
+            invalidate_audit_read_cache(self.rig_dir)
             return entry_hash
         except Exception:
             try:
@@ -2541,103 +2786,149 @@ Add task details and acceptance criteria here.
         finally:
             conn.close()
 
+    def _has_rig_instance_link(self) -> bool:
+        return any(
+            cand is not None and (_is_link_or_junction(cand) or _has_rig_reparse_link(cand))
+            for cand in (getattr(self, "_raw_rig_dir", None), getattr(self, "_input_rig_dir", None), self.rig_dir)
+        )
+
     def _read_audit_snapshot(self) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
         """Read audit_log rows and sqlite_sequence inside one consistent WAL read snapshot."""
-        tier_b_cols = ("timestamp", "task_id", "action", "agent", "verification_status", "payload_hash", "previous_hash")
+        if self._has_rig_instance_link():
+            raise PermissionError("Refusing symlink or junction rig directory")
+        if type(self).get_audit_conn is _BASE_GET_AUDIT_CONN and "get_audit_conn" not in self.__dict__:
+            return read_audit_snapshot_readonly(self.rig_dir)
         with self.get_audit_conn() as conn:
-            conn.execute("BEGIN;")
-            try:
-                cur = conn.cursor()
-                master = cur.execute("SELECT type, sql FROM sqlite_master WHERE name='audit_log'").fetchone()
-                if not master or master["type"] != "table" or "VIRTUAL TABLE" in (master["sql"] or "").upper():
-                    return ("audit_log table does not exist" if not master else "audit_log must be a base table"), None
-                cols = {r["name"] for r in cur.execute("PRAGMA table_info(audit_log)").fetchall()}
-                hash_col = "entry_hash" if "entry_hash" in cols else "hash"
-                is_tier_b = bool({c.lower() for c in cols} & TIER_B_AUDIT_MARKERS)
-                required = {"id", hash_col, *(tier_b_cols if is_tier_b else ("previous_hash",))}
-                if (is_tier_b and hash_col != "entry_hash") or not required.issubset(cols):
-                    return "audit_log schema invalid", None
-                rows = [dict(r) for r in cur.execute("SELECT * FROM audit_log ORDER BY id ASC").fetchall()]
-                has_seq = cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'").fetchone()
-                seq_vals = [r["seq"] for r in cur.execute("SELECT seq FROM sqlite_sequence WHERE name='audit_log'").fetchall()] if has_seq else []
-                return None, {"master_sql": master["sql"] or "", "hash_col": hash_col, "is_tier_b": is_tier_b, "rows": rows, "seq_vals": seq_vals}
-            finally:
-                if conn.in_transaction:
-                    conn.rollback()
+            return _read_audit_snapshot_from_conn(conn)
+
+    @staticmethod
+    def _verify_tier_b_audit_row(row: Mapping[str, Any], current_hash: Any) -> Optional[str]:
+        return _dh_verify_tier_b_audit_row(row, current_hash)
+
+    @staticmethod
+    def _verify_audit_row_link(idx: int, row: Mapping[str, Any], prev_hash: Optional[str], ctx: Tuple[str, bool, Tuple[Any, ...]]) -> Optional[str]:
+        return _dh_verify_audit_row_link(idx, row, prev_hash, ctx)
+
+    @classmethod
+    def _verify_audit_snapshot_rows(cls, snap: Mapping[str, Any]) -> Tuple[bool, str]:
+        return _dh_verify_audit_snapshot_rows(snap)
+
+    def _is_verify_audit_chain_patched(self) -> bool:
+        return type(self).verify_audit_chain is not _BASE_VERIFY_AUDIT_CHAIN or "verify_audit_chain" in self.__dict__
+
+    def _is_audit_read_unpatched(self) -> bool:
+        return (
+            not self._is_verify_audit_chain_patched()
+            and type(self).get_audit_conn is _BASE_GET_AUDIT_CONN
+            and "get_audit_conn" not in self.__dict__
+            and type(self)._read_audit_snapshot is _BASE_READ_AUDIT_SNAPSHOT
+            and "_read_audit_snapshot" not in self.__dict__
+        )
+
+    def _build_audit_detailed_from_snapshot(
+        self,
+        snap: Optional[Mapping[str, Any]],
+        min_entries: Optional[int],
+        chain_ok: bool,
+        msg: str,
+    ) -> Dict[str, Any]:
+        return _dh_build_audit_detailed_from_snapshot(snap, min_entries, chain_ok, msg)
+
+    def _read_and_verify_audit_once(self) -> Tuple[Optional[Dict[str, Any]], bool, str]:
+        if self._has_rig_instance_link() or _is_link_or_junction(self.audit_db_path):
+            return None, False, "audit.db or rig dir is a symlink/junction"
+        if self._is_audit_read_unpatched() and _AUDIT_READ_CACHE.get() is not None:
+            return verify_audit_snapshot_readonly(self.rig_dir, use_cache=True)
+        if not self.audit_db_path.is_file():
+            return None, False, "audit.db does not exist"
+        try:
+            err, snap = self._read_audit_snapshot()
+        except PermissionError:
+            return None, False, "audit.db or rig dir is a symlink/junction"
+        except (sqlite3.DatabaseError, OSError) as exc:
+            return None, False, f"audit.db database error: {type(exc).__name__}"
+        if err is not None or snap is None:
+            return None, False, err or "audit_log schema invalid"
+        chain_ok, msg = self._verify_audit_snapshot_rows(snap)
+        return snap, chain_ok, msg
 
     def verify_audit_chain(self) -> Tuple[bool, str]:
         """Validate hash chain link integrity across all entries in audit_log supporting Tier A and Tier B."""
-        if not self.audit_db_path.is_file():
-            return False, "audit.db does not exist"
-        tier_b_cols = ("timestamp", "task_id", "action", "agent", "verification_status", "payload_hash", "previous_hash")
+        _snap, chain_ok, msg = self._read_and_verify_audit_once()
+        return chain_ok, msg
+
+    def verify_audit_chain_detailed(self, min_entries: Optional[int] = None) -> Dict[str, Any]:
+        """Verify audit chain integrity and optional anti-truncation entry floor in a single snapshot read."""
+        if min_entries is not None and (isinstance(min_entries, bool) or not isinstance(min_entries, int) or min_entries < 0):
+            raise ValueError("min_entries must be a non-negative integer")
+        if self._is_verify_audit_chain_patched():
+            chain_ok, msg = self.verify_audit_chain()
+            snap: Optional[Dict[str, Any]] = None
+            if chain_ok and not _is_link_or_junction(self.audit_db_path) and self.audit_db_path.is_file():
+                try:
+                    err, loaded = self._read_audit_snapshot()
+                    snap = loaded if err is None else None
+                except (PermissionError, sqlite3.DatabaseError, OSError):
+                    snap = None
+            return self._build_audit_detailed_from_snapshot(snap, min_entries, chain_ok, msg)
+        snap, chain_ok, msg = self._read_and_verify_audit_once()
+        return self._build_audit_detailed_from_snapshot(snap, min_entries, chain_ok, msg)
+
+    @staticmethod
+    def _sanitize_audit_label(raw: Any) -> str:
+        return _dh_sanitize_audit_label(raw)
+
+    @staticmethod
+    def _safe_iso_ts(raw: Any) -> Optional[str]:
+        return _dh_safe_iso_ts(raw)
+
+    def _aggregate_audit_rows(self, rows: Sequence[Any], top_n: int) -> Tuple[Optional[str], Optional[str], Dict[str, int], List[Dict[str, Any]]]:
+        return _dh_aggregate_audit_rows(rows, top_n)
+
+    def summarize_audit_log(self, top_n: int = 10) -> Dict[str, Any]:
+        """Return compact read-only audit digest in a single snapshot read without echoing payloads."""
         try:
-            err, snap = self._read_audit_snapshot()
-        except sqlite3.DatabaseError as exc:
-            return False, f"audit.db database error: {exc}"
-        if err is not None or snap is None:
-            return False, err or "audit_log schema invalid"
-
-        master_sql, hash_col, is_tier_b = snap["master_sql"], snap["hash_col"], snap["is_tier_b"]
-        rows, seq_vals = snap["rows"], snap["seq_vals"]
-
-        if len(seq_vals) > 1 or ("AUTOINCREMENT" in master_sql.upper() and rows and not seq_vals):
-            return False, "Audit sequence metadata corrupted"
-        if seq_vals and (isinstance(seq_vals[0], bool) or not isinstance(seq_vals[0], int) or seq_vals[0] < 1 or seq_vals[0] != len(rows)):
-            return False, f"Invalid or tampered audit sequence: seq={seq_vals[0]!r}, rows={len(rows)}"
-        if not rows:
-            return True, "Audit log is empty"
-
-        allowed_genesis = (GENESIS_HASH,) if is_tier_b else (GENESIS_HASH, None, "")
-        prev_hash: Optional[str] = None
-        for i, row in enumerate(rows):
-            if isinstance(row.get("id"), bool) or not isinstance(row.get("id"), int) or row.get("id") != i + 1:
-                return False, f"Non-contiguous audit ID: expected {i + 1}, got {row.get('id')!r}"
-            current_hash = row.get(hash_col)
-            previous_hash = row.get("previous_hash")
-
-            if is_tier_b and not all(isinstance(row.get(c), str) for c in tier_b_cols):
-                return False, f"Invalid Tier B header column type at ID {row['id']}"
-
-            if i == 0:
-                if previous_hash not in allowed_genesis:
-                    return (
-                        False,
-                        f"Hash break at genesis ID {row['id']}: expected genesis, got {previous_hash}",
-                    )
+            first_ts: Optional[str] = None
+            last_ts: Optional[str] = None
+            by_status: Dict[str, int] = {}
+            top_actions: List[Dict[str, Any]] = []
+            if self._is_verify_audit_chain_patched():
+                detail = self.verify_audit_chain_detailed()
+                if self.audit_db_path.is_file():
+                    err, snap = self._read_audit_snapshot()
+                    if err is None and snap is not None:
+                        first_ts, last_ts, by_status, top_actions = self._aggregate_audit_rows(snap["rows"], top_n)
             else:
-                if not isinstance(previous_hash, str) or not SHA256_HEX_PATTERN.fullmatch(previous_hash):
-                    return False, f"Invalid previous_hash format at ID {row['id']}"
-                if previous_hash != prev_hash:
-                    return (
-                        False,
-                        f"Hash break at ID {row['id']}: expected previous {prev_hash}, got {previous_hash}",
-                    )
-
-            if is_tier_b:
-                if not _is_canonical_utc_iso(row["timestamp"]):
-                    return False, f"Invalid Tier B timestamp at ID {row['id']}"
-                header_err = _validate_audit_header_fields(row["task_id"], row["action"], row["agent"], row["verification_status"])
-                if header_err is not None:
-                    return False, f"Invalid Tier B header at ID {row['id']}: {header_err}"
-                raw_header = (
-                    f"{row['timestamp']}:{row['task_id']}:{row['action']}:"
-                    f"{row['agent']}:{row['verification_status']}:{row['payload_hash']}:{row['previous_hash']}"
-                )
-                calculated_hash = hashlib.sha256(raw_header.encode("utf-8")).hexdigest()
-                if calculated_hash != current_hash:
-                    return (
-                        False,
-                        f"Hash mismatch at ID {row['id']}: calculated {calculated_hash}, stored {current_hash}",
-                    )
-                if not isinstance(row.get("payload_hash"), str) or not SHA256_HEX_PATTERN.fullmatch(row["payload_hash"]):
-                    return False, f"Invalid payload_hash format at ID {row['id']}"
-
-            if not isinstance(current_hash, str) or not SHA256_HEX_PATTERN.fullmatch(current_hash):
-                return False, f"Invalid hash format at ID {row['id']}"
-
-            prev_hash = current_hash
-
-        return True, f"Verified {len(rows)} audit entries with intact hash chain"
+                snap, chain_ok, msg = self._read_and_verify_audit_once()
+                if not chain_ok and msg.startswith("audit.db database error:"):
+                    raise sqlite3.DatabaseError(msg)
+                detail = self._build_audit_detailed_from_snapshot(snap, None, chain_ok, msg)
+                if snap is not None:
+                    first_ts, last_ts, by_status, top_actions = self._aggregate_audit_rows(snap["rows"], top_n)
+            root = str(detail["merkle_root"])
+            return {
+                "ok": bool(detail["ok"]),
+                "entries": int(detail["entries"]),
+                "merkle_root": root,
+                "merkle_root_prefix": root[:16],
+                "first_ts": first_ts,
+                "last_ts": last_ts,
+                "by_status": by_status,
+                "top_actions": top_actions,
+                "message": str(detail["message"]),
+            }
+        except (sqlite3.DatabaseError, OSError) as exc:
+            return {
+                "ok": False,
+                "entries": 0,
+                "merkle_root": GENESIS_HASH,
+                "merkle_root_prefix": GENESIS_HASH[:16],
+                "first_ts": None,
+                "last_ts": None,
+                "by_status": {},
+                "top_actions": [],
+                "message": f"Audit summary unavailable: {type(exc).__name__}",
+            }
 
     def sync_board(self) -> Path:
         """Render markdown board partitioned by status into Task_Board.md."""
@@ -2754,12 +3045,14 @@ Add task details and acceptance criteria here.
         """Read the latest active friction entries from friction.jsonl, skipping malformed lines."""
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             raise ValueError("limit must be a positive integer")
-        if _is_link_or_junction(self.friction_path):
-            raise ValueError(f"Refusing symlink or junction for friction log: {self.friction_path}")
-        if not self.friction_path.is_file():
+        for cand in (getattr(self, "_raw_rig_dir", None), getattr(self, "_input_rig_dir", None), self.rig_dir, self.friction_path):
+            if cand is not None and _is_link_or_junction(cand):
+                raise ValueError(f"Refusing symlink or junction for friction log: {cand}")
+        text = _read_regular_nonlink_text(self.friction_path, self.rig_dir, errors="replace")
+        if text is None:
             return []
         entries: List[Dict[str, Any]] = []
-        for raw_line in self.friction_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        for raw_line in text.splitlines():
             line = raw_line.strip()
             if not line:
                 continue
@@ -3003,6 +3296,7 @@ Add task details and acceptance criteria here.
         *,
         scope_glob: Optional[str] = None,
         decision_class: Optional[str] = None,
+        include_wildcard_classes: bool = False,
         limit: int = 100,
     ) -> List[Dict[str, Any]]:
         """List recorded escalation precedents ordered newest-first without mutating state."""
@@ -3019,7 +3313,10 @@ Add task details and acceptance criteria here.
                 clauses.append("scope_glob = ?")
                 params.append(scope_glob)
             if decision_class:
-                clauses.append("decision_class = ?")
+                if include_wildcard_classes:
+                    clauses.append("decision_class IN (?, '*', 'general')")
+                else:
+                    clauses.append("decision_class = ?")
                 params.append(decision_class)
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             params.append(max(1, int(limit)))
@@ -3132,7 +3429,15 @@ Add task details and acceptance criteria here.
         eff = load_effective_escalation_policy(self.rig_dir, policy_chain=kwargs.get("policy_chain"))
         raw_fan_in = kwargs.get("current_fan_in")
         fan_in = int(raw_fan_in) if raw_fan_in is not None else self._escalation_live_fan_in(scope_path)
-        precedents = self.list_escalation_precedents(decision_class=decision_class, limit=250)
+        precedents = list(
+            reversed(
+                self.list_escalation_precedents(
+                    decision_class=decision_class,
+                    include_wildcard_classes=True,
+                    limit=250,
+                )
+            )
+        )
         query = EscalationQuery(
             scope_path=scope_path,
             task_tags=tuple(task_tags),
@@ -3206,7 +3511,16 @@ Add task details and acceptance criteria here.
             current_fan_in=kwargs.get("current_fan_in"),
             policy_chain=kwargs.get("policy_chain"),
         )
-        matching = self.list_escalation_precedents(scope_glob=scope_glob, decision_class=decision_class, limit=250)
+        from stigmerig.rules import match_scope_glob
+
+        all_prec = self.list_escalation_precedents(
+            decision_class=decision_class,
+            include_wildcard_classes=True,
+            limit=250,
+        )
+        matching = [
+            row for row in all_prec if match_scope_glob(scope_glob, str(row.get("scope_glob") or ""))
+        ]
         return {**res, "dry_run": True, "matching_precedents": len(matching)}
 
     def export_escalation_precedents(
@@ -3225,3 +3539,76 @@ Add task details and acceptance criteria here.
         if as_jsonl:
             return "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + ("\n" if rows else "")
         return rows
+
+    def record_task_usage(self, task_id: str, stage: str, usage: Mapping[str, Any]) -> Dict[str, Any]:
+        """Validate and persist provider-agnostic token, cost, and duration usage for a task."""
+        self._validate_task_id(task_id)
+        clean_stage = str(stage or "").strip().lower()
+        if clean_stage not in ("claim", "review", "approve", "done", "fail"):
+            raise ValueError(f"Invalid usage stage {stage!r}")
+        validated = validate_usage_metrics(usage)
+        now = utc_now_iso()
+        with self._lock:
+            self._ensure_queue_ready()
+            with self.get_queue_conn() as conn:
+                self._ensure_task_usage_table(conn)
+                cur = conn.execute(
+                    """INSERT INTO task_usage (
+                        task_id, stage, model, tokens_in, tokens_out,
+                        cost_usd, duration_ms, agent, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        task_id,
+                        clean_stage,
+                        validated["model"],
+                        validated["tokens_in"],
+                        validated["tokens_out"],
+                        validated["cost_usd"],
+                        validated["duration_ms"],
+                        validated["agent"],
+                        now,
+                    ),
+                )
+                row_id = int(cur.lastrowid or 0)
+                conn.commit()
+        return {"id": row_id, "task_id": task_id, "stage": clean_stage, "created_at": now, **validated}
+
+    def get_task_usage_summary(self, task_id: Optional[str] = None) -> Dict[str, Any]:
+        """Return read-only per-task, per-epic, and total token/cost usage rollups."""
+        empty = {"records": 0, "tokens_in": 0, "tokens_out": 0, "total_tokens": 0, "cost_usd": 0.0, "duration_ms": 0}
+        if not self.queue_db_path.is_file():
+            return {"totals": empty, "by_task": {}, "by_epic": {}}
+        with self.get_queue_conn() as conn:
+            has_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_usage'").fetchone()
+            if not has_tbl:
+                return {"totals": empty, "by_task": {}, "by_epic": {}}
+            sql = "SELECT u.task_id, u.tokens_in, u.tokens_out, u.cost_usd, u.duration_ms, t.parent_id FROM task_usage u LEFT JOIN tasks t ON t.id = u.task_id"
+            params: Tuple[Any, ...] = ()
+            if task_id is not None:
+                self._validate_task_id(task_id)
+                sql += " WHERE u.task_id = ?"
+                params = (task_id,)
+            rows = conn.execute(sql, params).fetchall()
+        totals = dict(empty)
+        by_task: Dict[str, Dict[str, Any]] = {}
+        by_epic: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            tin, tout = int(r["tokens_in"] or 0), int(r["tokens_out"] or 0)
+            cost, dur = float(r["cost_usd"] or 0.0), int(r["duration_ms"] or 0)
+            for bucket in (
+                totals,
+                by_task.setdefault(str(r["task_id"]), dict(empty)),
+                by_epic.setdefault(str(r["parent_id"] or r["task_id"]), dict(empty)),
+            ):
+                bucket["records"] += 1
+                bucket["tokens_in"] += tin
+                bucket["tokens_out"] += tout
+                bucket["total_tokens"] += tin + tout
+                bucket["cost_usd"] = round(bucket["cost_usd"] + cost, 6)
+                bucket["duration_ms"] += dur
+        return {"totals": totals, "by_task": by_task, "by_epic": by_epic}
+
+
+_BASE_VERIFY_AUDIT_CHAIN = StigmeRigDB.verify_audit_chain
+_BASE_GET_AUDIT_CONN = StigmeRigDB.get_audit_conn
+_BASE_READ_AUDIT_SNAPSHOT = StigmeRigDB._read_audit_snapshot

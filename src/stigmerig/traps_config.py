@@ -9,11 +9,9 @@ from pathlib import Path
 import re
 from typing import Any, Dict, List, Tuple, Optional
 
-from stigmerig.traps_engine import _resolve_validated_registry_path
-
 
 _RIG_CONFIG_CACHE_MAX = 64
-_RIG_CONFIG_CACHE: Dict[Path, Tuple[Tuple[int, int], Dict[str, Any]]] = {}
+_RIG_CONFIG_CACHE: Dict[Path, Tuple[Tuple[int, int, int, int], Dict[str, Any]]] = {}
 
 
 BAND_METRICS: Tuple[str, ...] = ("exec_seconds", "review_seconds", "diff_lines", "net_loc_delta")
@@ -365,23 +363,73 @@ def _default_rig_config() -> Dict[str, Any]:
     }
 
 
+_MAX_RIG_JSON_BYTES: int = 2 * 1024 * 1024
+
+
+def _is_rig_link_local(path: Path) -> bool:
+    import stat
+
+    if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    link_tags = (
+        getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
+        getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+    )
+    return stat.S_ISLNK(st.st_mode) or (getattr(st, "st_reparse_tag", 0) in link_tags)
+
+
+def _read_rig_json_nonlink(rig_json: Path) -> str:
+    import stat
+
+    if _is_rig_link_local(rig_json):
+        raise ValueError(f"Refusing symlink or junction for rig.json: {rig_json}")
+    st_l = os.lstat(rig_json)
+    if not stat.S_ISREG(st_l.st_mode) or stat.S_ISLNK(st_l.st_mode):
+        raise ValueError(f"rig.json is not a regular file: {rig_json}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(str(rig_json), flags)
+    try:
+        st_f = os.fstat(fd)
+        if not stat.S_ISREG(st_f.st_mode) or stat.S_ISLNK(st_f.st_mode) or st_f.st_size > _MAX_RIG_JSON_BYTES:
+            raise ValueError(f"Invalid or oversized rig.json: {rig_json}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw_bytes = fh.read(_MAX_RIG_JSON_BYTES + 1)
+        if len(raw_bytes) > _MAX_RIG_JSON_BYTES:
+            raise ValueError(f"Oversized rig.json: {rig_json}")
+        return raw_bytes.decode("utf-8")
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def load_rig_config(rig_dir: Optional[Path | str] = None) -> Dict[str, Any]:
     """Load and validate rig.json from rig_dir without creating any directory or database."""
     resolved_dir = resolve_rig_dir(rig_dir)
     defaults = _default_rig_config()
     rig_json = resolved_dir / "rig.json"
-    if not rig_json.is_file():
-        return defaults
-
-    cache_key = rig_json.resolve()
+    abs_dir = Path(os.path.abspath(str(resolved_dir)))
+    if _is_rig_link_local(rig_json) or any(_is_rig_link_local(p) for p in (resolved_dir, *resolved_dir.parents, abs_dir, *abs_dir.parents)):
+        raise ValueError(f"Refusing symlink or junction for rig.json: {rig_json}")
     try:
-        st = rig_json.stat()
-        stat_sig = (st.st_mtime_ns, st.st_size)
+        st = os.lstat(rig_json)
+    except FileNotFoundError:
+        return defaults
+    except OSError as exc:
+        raise ValueError(f"Invalid rig.json at {rig_json}: {exc}") from exc
+
+    try:
+        stat_sig = (st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_size)
+        cache_key = rig_json.resolve()
         cached = _RIG_CONFIG_CACHE.get(cache_key)
         if cached is not None and cached[0] == stat_sig:
             return copy.deepcopy(cached[1])
-        raw = json.loads(rig_json.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        raw = json.loads(_read_rig_json_nonlink(rig_json))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError, RecursionError) as exc:
         raise ValueError(f"Invalid rig.json at {rig_json}: {exc}") from exc
 
     if not isinstance(raw, dict):
@@ -395,12 +443,37 @@ def load_rig_config(rig_dir: Optional[Path | str] = None) -> Dict[str, Any]:
     return defaults
 
 
+def _parse_mcp_str_list(raw: Any, label: str) -> List[str]:
+    """Validate an optional JSON list of non-empty strings inside rig.json (zero dataclasses import)."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or any(not isinstance(item, str) for item in raw):
+        raise ValueError(f"rig.json '{label}' must be a list of strings")
+    return [item.strip() for item in raw if item.strip()]
+
+
+def _parse_mcp_role_allowlists(raw: Any) -> Dict[str, frozenset[str]]:
+    """Validate optional mcp.roles mapping of role name to allowed tool names."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("rig.json 'mcp.roles' must be an object mapping role -> list[str]")
+    parsed: Dict[str, frozenset[str]] = {}
+    for role_name, tools in raw.items():
+        if not isinstance(role_name, str) or not role_name.strip():
+            raise ValueError("rig.json 'mcp.roles' keys must be non-empty strings")
+        parsed[role_name.strip()] = frozenset(_parse_mcp_str_list(tools, f"mcp.roles.{role_name}"))
+    return parsed
+
+
 def _load_traps_rig_defaults(rig_dir: Optional[Path]) -> Dict[str, Any]:
     """Load traps.registry_path and scan defaults from rig.json without circular imports."""
     cfg = load_rig_config(rig_dir)
     raw_reg = cfg.get("traps", {}).get("registry_path")
     resolved_reg: Optional[Path] = None
     if raw_reg is not None:
+        from stigmerig.traps_engine import _resolve_validated_registry_path
+
         cand = Path(raw_reg)
         if not cand.is_absolute():
             base_dir = Path(rig_dir).parent if rig_dir is not None else Path.cwd()

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -12,21 +13,25 @@ from stigmerig.telemetry import TelemetryExporter
 from stigmerig.wave import WaveRunner, WorktreeManager
 
 
-@pytest.fixture
-def git_repo(tmp_path: Path) -> Path:
-    """Fixture initializing an empty git repository with an initial commit."""
-    repo_dir = tmp_path / "test_repo"
+@pytest.fixture(scope="module")
+def _git_repo_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Build one clean initialized git repository template per module."""
+    repo_dir = tmp_path_factory.mktemp("wave_git_tmpl") / "test_repo"
     repo_dir.mkdir()
-
     subprocess.run(["git", "init", "-b", "main"], cwd=str(repo_dir), check=True, capture_output=True)
     subprocess.run(["git", "config", "user.name", "TestAgent"], cwd=str(repo_dir), check=True)
     subprocess.run(["git", "config", "user.email", "agent@test.local"], cwd=str(repo_dir), check=True)
-
-    readme = repo_dir / "README.md"
-    readme.write_text("# Test Repo\n", encoding="utf-8")
+    (repo_dir / "README.md").write_text("# Test Repo\n", encoding="utf-8")
     subprocess.run(["git", "add", "README.md"], cwd=str(repo_dir), check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "Initial commit"], cwd=str(repo_dir), check=True, capture_output=True)
+    return repo_dir
 
+
+@pytest.fixture
+def git_repo(tmp_path: Path, _git_repo_template: Path) -> Path:
+    """Clone the module git repository template into an isolated per-test directory."""
+    repo_dir = tmp_path / "test_repo"
+    shutil.copytree(_git_repo_template, repo_dir, symlinks=True)
     return repo_dir
 
 

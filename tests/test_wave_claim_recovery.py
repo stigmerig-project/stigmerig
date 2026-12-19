@@ -12,17 +12,24 @@ from stigmerig.db import StigmeRigDB
 from stigmerig.wave import WaveRunner, WorktreeManager
 
 
-@pytest.fixture
-def rig_repo(tmp_path: Path):
-    repo = tmp_path / "repo"
-    repo.mkdir()
+@pytest.fixture(scope="module")
+def _rig_repo_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    tmpl = tmp_path_factory.mktemp("wave_claim_tmpl") / "repo"
+    tmpl.mkdir()
     for cmd in (["git", "init", "-b", "main"], ["git", "config", "user.name", "Test"], ["git", "config", "user.email", "test@local"]):
-        subprocess.run(cmd, cwd=repo, check=True, capture_output=True)
-    (repo / "base.txt").write_text("init\n", encoding="utf-8")
-    subprocess.run(["git", "add", "base.txt"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "commit", "--no-gpg-sign", "-m", "init"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(cmd, cwd=tmpl, check=True, capture_output=True)
+    (tmpl / "base.txt").write_text("init\n", encoding="utf-8")
+    subprocess.run(["git", "add", "base.txt"], cwd=tmpl, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "--no-gpg-sign", "-m", "init"], cwd=tmpl, check=True, capture_output=True)
+    StigmeRigDB(rig_dir=tmpl / ".stigmerig").init_rig(scaffold_icm=False)
+    return tmpl
+
+
+@pytest.fixture
+def rig_repo(tmp_path: Path, _rig_repo_template: Path):
+    repo = tmp_path / "repo"
+    shutil.copytree(_rig_repo_template, repo, symlinks=True)
     db = StigmeRigDB(rig_dir=repo / ".stigmerig")
-    db.init_rig(scaffold_icm=False)
     wt_mgr = WorktreeManager(repo_root=repo)
     return repo, db, wt_mgr, WaveRunner(db=db, worktree_mgr=wt_mgr)
 

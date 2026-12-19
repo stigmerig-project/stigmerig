@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -57,6 +59,49 @@ DEFAULT_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 _MAX_FILE_BYTES: int = 2 * 1024 * 1024
+
+_ENTROPY_ASSIGN_RE: re.Pattern[str] = re.compile(
+    r"""(?i)\b(?:api[_-]?key|token|secret|password|passwd|private[_-]?key|auth[_-]?token|auth)\b\s*[:=]\s*['"]([^'"]{24,})['"]"""
+)
+_HEX64_RE: re.Pattern[str] = re.compile(r"^[0-9a-fA-F]{64}$")
+_PLACEHOLDER_PREFIXES: tuple[str, ...] = ("test_", "example", "dummy", "changeme", "xxxx")
+
+
+def shannon_entropy(text: str) -> float:
+    """Compute Shannon entropy in bits per character for a candidate secret value."""
+    if not text:
+        return 0.0
+    counts = Counter(text)
+    total = float(len(text))
+    return -sum((c / total) * math.log2(c / total) for c in counts.values())
+
+
+def _is_skipped_entropy_candidate(val: str) -> bool:
+    low = val.strip().lower()
+    return bool(_HEX64_RE.fullmatch(low)) or low.startswith(_PLACEHOLDER_PREFIXES)
+
+
+def find_entropy_findings(rel_path: str, text: str, threshold: float = 4.5) -> list[dict[str, Any]]:
+    """Return high-entropy secret-like assignment findings (skipping comments, SHA-256, placeholders)."""
+    findings: list[dict[str, Any]] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        stripped = line.lstrip()
+        if stripped.startswith(("#", "//", "/*", "*")):
+            continue
+        for match in _ENTROPY_ASSIGN_RE.finditer(line):
+            candidate = match.group(1)
+            if _is_skipped_entropy_candidate(candidate):
+                continue
+            ent = round(shannon_entropy(candidate), 3)
+            if ent >= threshold:
+                findings.append({
+                    "path": rel_path,
+                    "line": lineno,
+                    "description": f"High-entropy credential candidate (H={ent})",
+                    "entropy": ent,
+                    "source": "entropy",
+                })
+    return findings
 
 
 def _rel_posix(filepath: Path, root: Path) -> str:
@@ -318,8 +363,16 @@ def run_secret_scan(root: str | Path, **options: Any) -> dict[str, Any]:
         files, warnings = _walk_scannable_files(root_path, pruned, sentinels, ignores)
 
     findings: list[dict[str, Any]] = []
+    use_entropy = bool(options.get("entropy", False))
     for fpath in files:
         findings.extend(scan_file_for_secrets(fpath, patterns=patterns, root=root_path))
+        if use_entropy:
+            try:
+                if fpath.stat().st_size <= _MAX_FILE_BYTES:
+                    content = fpath.read_text(encoding="utf-8", errors="ignore")
+                    findings.extend(find_entropy_findings(_rel_posix(fpath, root_path), content))
+            except OSError:
+                continue
     if git_history > 0:
         findings.extend(
             scan_git_history_for_secrets(
@@ -343,7 +396,7 @@ def scan_secrets_in_paths(
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Scan workspace or repository paths for secret and credential leaks."""
-    _ALLOWED = {"ignore_files", "extra_patterns"}
+    _ALLOWED = {"ignore_files", "extra_patterns", "entropy"}
     unexpected = set(kwargs) - _ALLOWED
     if unexpected:
         raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(unexpected))}")
@@ -356,6 +409,7 @@ def scan_secrets_in_paths(
         sentinel_files=sentinel_files,
         ignore_files=kwargs.get("ignore_files", ()),
         extra_patterns=kwargs.get("extra_patterns", ()),
+        entropy=bool(kwargs.get("entropy", False)),
     )
 
 
@@ -368,6 +422,7 @@ def add_secrets_parser(subparsers: Any) -> argparse.ArgumentParser:
     p_scan.add_argument("--staged", action="store_true", help="Scan only git staged files")
     p_scan.add_argument("--paths", nargs="+", default=None, help="Explicit file or directory paths")
     p_scan.add_argument("--git-history", type=int, default=0, help="Scan last N commits in git history")
+    p_scan.add_argument("--entropy", action="store_true", default=False, help="Enable opt-in Shannon-entropy DLP scanning")
     p_scan.add_argument("--json", action="store_true", help="Emit structured JSON output")
     return p_sec
 
@@ -421,6 +476,7 @@ def run_secrets_command(args: argparse.Namespace) -> int:
         sentinel_files=defaults["sentinel_files"],
         ignore_files=defaults["ignore_files"],
         extra_patterns=defaults["extra_patterns"],
+        entropy=bool(getattr(args, "entropy", False)),
     )
     if getattr(args, "json", False):
         print(json.dumps(res, indent=2))

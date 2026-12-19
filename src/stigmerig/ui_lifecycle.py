@@ -323,14 +323,18 @@ def ensure_ui_running(
         pid = _spawn_detached_server(resolved_rig, chosen_port, state_path)
         state_payload["pid"] = pid
         _write_state_file_atomic(resolved_rig, state_payload)
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
-            if health := _probe_health_socket(chosen_port, timeout=0.2):
+            if health := _probe_health_socket(chosen_port, timeout=0.25):
                 state_payload["pid"] = int(health.get("pid") or pid)
                 state_payload["version"] = str(health.get("version") or "")
                 _write_state_file_atomic(resolved_rig, state_payload)
                 return {"ok": True, "already_running": False, "port": chosen_port, "url": f"http://127.0.0.1:{chosen_port}", **health}
             time.sleep(0.05)
+        try:
+            _terminate_pid(pid)
+        except OSError:
+            pass
         return {"ok": False, "error": f"StigmeRig UI failed to start on port {chosen_port}; check {resolved_rig / 'ui.log'}"}
     finally:
         _release_ui_lock(resolved_rig, lock_fd)

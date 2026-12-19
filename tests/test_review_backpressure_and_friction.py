@@ -8,6 +8,7 @@ import gc
 import io
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -31,6 +32,53 @@ from stigmerig.wave import (
 
 
 class TestReviewBackpressureAndFriction(unittest.TestCase):
+    _git_app_tmp: tempfile.TemporaryDirectory[str] | None = None
+    _git_app_tmpl: Path | None = None
+    _git_auth_tmpl: Path | None = None
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._git_app_tmp = tempfile.TemporaryDirectory()
+        tmpl = Path(cls._git_app_tmp.name) / "app_tmpl"
+        tmpl.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-b", "main"], cwd=str(tmpl), check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test Runner"], cwd=str(tmpl), check=True)
+        subprocess.run(["git", "config", "user.email", "runner@local.test"], cwd=str(tmpl), check=True)
+        subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=str(tmpl), check=True)
+        (tmpl / "src").mkdir(exist_ok=True)
+        (tmpl / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+        (tmpl / "tests").mkdir(exist_ok=True)
+        (tmpl / "tests" / "test_app.py").write_text("def test_ok():\n    assert 1 == 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "src/app.py", "tests/test_app.py"], cwd=str(tmpl), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init repo"], cwd=str(tmpl), check=True, capture_output=True)
+        db = StigmeRigDB(rig_dir=tmpl / ".stigmerig", workspace_root=tmpl)
+        db.init_rig(scaffold_icm=False)
+        cls._git_app_tmpl = tmpl
+
+        auth_tmpl = Path(cls._git_app_tmp.name) / "auth_tmpl"
+        auth_tmpl.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-b", "main"], cwd=str(auth_tmpl), check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test Runner"], cwd=str(auth_tmpl), check=True)
+        subprocess.run(["git", "config", "user.email", "runner@local.test"], cwd=str(auth_tmpl), check=True)
+        subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=str(auth_tmpl), check=True)
+        (auth_tmpl / "tests").mkdir(exist_ok=True)
+        (auth_tmpl / "tests" / "test_auth.py").write_text(
+            "def test_ok():\n    assert 1 == 1\n    assert 2 == 2\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "tests/test_auth.py"], cwd=str(auth_tmpl), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init tests"], cwd=str(auth_tmpl), check=True, capture_output=True)
+        StigmeRigDB(rig_dir=auth_tmpl / ".stigmerig", workspace_root=auth_tmpl).init_rig(scaffold_icm=False)
+        cls._git_auth_tmpl = auth_tmpl
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls._git_app_tmp is not None:
+            cls._git_app_tmp.cleanup()
+            cls._git_app_tmp = None
+            cls._git_app_tmpl = None
+            cls._git_auth_tmpl = None
+
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
@@ -472,21 +520,9 @@ class TestReviewBackpressureAndFriction(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             repo = Path(tmpdir) / "repo"
-            repo.mkdir()
-            subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
-            subprocess.run(["git", "config", "user.name", "Test Runner"], cwd=str(repo), check=True)
-            subprocess.run(["git", "config", "user.email", "runner@local.test"], cwd=str(repo), check=True)
-            subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=str(repo), check=True)
-            (repo / "tests").mkdir()
-            (repo / "tests" / "test_auth.py").write_text(
-                "def test_ok():\n    assert 1 == 1\n    assert 2 == 2\n",
-                encoding="utf-8",
-            )
-            subprocess.run(["git", "add", "tests/test_auth.py"], cwd=str(repo), check=True, capture_output=True)
-            subprocess.run(["git", "commit", "-m", "init tests"], cwd=str(repo), check=True, capture_output=True)
-
+            assert self._git_auth_tmpl is not None
+            shutil.copytree(self._git_auth_tmpl, repo, symlinks=True)
             db = StigmeRigDB(rig_dir=repo / ".stigmerig", workspace_root=repo)
-            db.init_rig(scaffold_icm=False)
             (repo / ".stigmerig" / "rig.json").write_text(
                 json.dumps({
                     "version": "0.1.0",
@@ -630,21 +666,9 @@ class TestReviewBackpressureAndFriction(unittest.TestCase):
     def test_wave_runner_logs_vacuous_test_warn_for_unit_tester(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             repo = Path(tmpdir) / "repo"
-            repo.mkdir()
-            subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
-            subprocess.run(["git", "config", "user.name", "Test Runner"], cwd=str(repo), check=True)
-            subprocess.run(["git", "config", "user.email", "runner@local.test"], cwd=str(repo), check=True)
-            subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=str(repo), check=True)
-            (repo / "tests").mkdir()
-            (repo / "tests" / "test_auth.py").write_text(
-                "def test_ok():\n    assert 1 == 1\n    assert 2 == 2\n",
-                encoding="utf-8",
-            )
-            subprocess.run(["git", "add", "tests/test_auth.py"], cwd=str(repo), check=True, capture_output=True)
-            subprocess.run(["git", "commit", "-m", "init tests"], cwd=str(repo), check=True, capture_output=True)
-
+            assert self._git_auth_tmpl is not None
+            shutil.copytree(self._git_auth_tmpl, repo, symlinks=True)
             db = StigmeRigDB(rig_dir=repo / ".stigmerig", workspace_root=repo)
-            db.init_rig(scaffold_icm=False)
             (repo / ".stigmerig" / "rig.json").write_text(
                 json.dumps({
                     "version": "0.1.0",
@@ -705,21 +729,9 @@ class TestReviewBackpressureAndFriction(unittest.TestCase):
     def test_non_high_friction_builder_logs_scope_hygiene_warn(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             repo = Path(tmpdir) / "repo"
-            repo.mkdir()
-            subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
-            subprocess.run(["git", "config", "user.name", "Test Runner"], cwd=str(repo), check=True)
-            subprocess.run(["git", "config", "user.email", "runner@local.test"], cwd=str(repo), check=True)
-            subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=str(repo), check=True)
-            (repo / "tests").mkdir()
-            (repo / "tests" / "test_auth.py").write_text(
-                "def test_ok():\n    assert 1 == 1\n    assert 2 == 2\n",
-                encoding="utf-8",
-            )
-            subprocess.run(["git", "add", "tests/test_auth.py"], cwd=str(repo), check=True, capture_output=True)
-            subprocess.run(["git", "commit", "-m", "init tests"], cwd=str(repo), check=True, capture_output=True)
-
+            assert self._git_auth_tmpl is not None
+            shutil.copytree(self._git_auth_tmpl, repo, symlinks=True)
             db = StigmeRigDB(rig_dir=repo / ".stigmerig", workspace_root=repo)
-            db.init_rig(scaffold_icm=False)
             (repo / ".stigmerig" / "rig.json").write_text(
                 json.dumps({
                     "version": "0.1.0",
@@ -791,21 +803,9 @@ class TestReviewBackpressureAndFriction(unittest.TestCase):
     def test_wave_lock_tests_blocks_builder_pre_commit(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             repo = Path(tmpdir) / "repo"
-            repo.mkdir()
-            subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
-            subprocess.run(["git", "config", "user.name", "Test Runner"], cwd=str(repo), check=True)
-            subprocess.run(["git", "config", "user.email", "runner@local.test"], cwd=str(repo), check=True)
-            subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=str(repo), check=True)
-            (repo / "tests").mkdir()
-            (repo / "tests" / "test_auth.py").write_text(
-                "def test_ok():\n    assert 1 == 1\n",
-                encoding="utf-8",
-            )
-            subprocess.run(["git", "add", "tests/test_auth.py"], cwd=str(repo), check=True, capture_output=True)
-            subprocess.run(["git", "commit", "-m", "init tests"], cwd=str(repo), check=True, capture_output=True)
-
+            assert self._git_auth_tmpl is not None
+            shutil.copytree(self._git_auth_tmpl, repo, symlinks=True)
             db = StigmeRigDB(rig_dir=repo / ".stigmerig", workspace_root=repo)
-            db.init_rig(scaffold_icm=False)
             wt_mgr = WorktreeManager(repo_root=repo)
             runner = WaveRunner(db=db, worktree_mgr=wt_mgr)
             evidence = repo / "proof.log"
@@ -948,21 +948,9 @@ class TestReviewBackpressureAndFriction(unittest.TestCase):
     def test_wave_unit_tester_bypasses_lock_tests_and_keeps_vacuous_warn(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             repo = Path(tmpdir) / "repo"
-            repo.mkdir()
-            subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
-            subprocess.run(["git", "config", "user.name", "Test Runner"], cwd=str(repo), check=True)
-            subprocess.run(["git", "config", "user.email", "runner@local.test"], cwd=str(repo), check=True)
-            subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=str(repo), check=True)
-            (repo / "tests").mkdir()
-            (repo / "tests" / "test_auth.py").write_text(
-                "def test_ok():\n    assert 1 == 1\n",
-                encoding="utf-8",
-            )
-            subprocess.run(["git", "add", "tests/test_auth.py"], cwd=str(repo), check=True, capture_output=True)
-            subprocess.run(["git", "commit", "-m", "init tests"], cwd=str(repo), check=True, capture_output=True)
-
+            assert self._git_auth_tmpl is not None
+            shutil.copytree(self._git_auth_tmpl, repo, symlinks=True)
             db = StigmeRigDB(rig_dir=repo / ".stigmerig", workspace_root=repo)
-            db.init_rig(scaffold_icm=False)
             (repo / ".stigmerig" / "rig.json").write_text(
                 json.dumps({
                     "version": "0.1.0",
@@ -1044,23 +1032,12 @@ class TestReviewBackpressureAndFriction(unittest.TestCase):
                 subprocess.run(["git", "worktree", "prune"], cwd=str(repo), capture_output=True)
                 gc.collect()
 
-    @staticmethod
-    def _init_git_repo_with_rig(repo: Path) -> tuple[StigmeRigDB, Path]:
-        repo.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
-        subprocess.run(["git", "config", "user.name", "Test Runner"], cwd=str(repo), check=True)
-        subprocess.run(["git", "config", "user.email", "runner@local.test"], cwd=str(repo), check=True)
-        subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=str(repo), check=True)
-        (repo / "src").mkdir(exist_ok=True)
-        (repo / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
-        (repo / "tests").mkdir(exist_ok=True)
-        (repo / "tests" / "test_app.py").write_text("def test_ok():\n    assert 1 == 1\n", encoding="utf-8")
-        subprocess.run(["git", "add", "src/app.py", "tests/test_app.py"], cwd=str(repo), check=True, capture_output=True)
-        subprocess.run(["git", "commit", "-m", "init repo"], cwd=str(repo), check=True, capture_output=True)
+    @classmethod
+    def _init_git_repo_with_rig(cls, repo: Path) -> tuple[StigmeRigDB, Path]:
+        assert cls._git_app_tmpl is not None
+        shutil.copytree(cls._git_app_tmpl, repo, symlinks=True)
         rig_dir = repo / ".stigmerig"
-        db = StigmeRigDB(rig_dir=rig_dir, workspace_root=repo)
-        db.init_rig(scaffold_icm=False)
-        return db, rig_dir
+        return StigmeRigDB(rig_dir=rig_dir, workspace_root=repo), rig_dir
 
     @staticmethod
     def _run_cli(argv: list[str]) -> tuple[int, str, str]:

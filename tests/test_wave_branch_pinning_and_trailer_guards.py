@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 from pathlib import Path
-import json, subprocess, threading, pytest
+import json, shutil, subprocess, threading, pytest
 import stigmerig.wave as wave_mod
 from stigmerig.db import StigmeRigDB
 from stigmerig.wave import WaveRunner, WorktreeManager, _validate_wave_specs, get_active_branch
@@ -12,14 +12,24 @@ def _git(cwd: Path, *args: str) -> str:
     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
 
-@pytest.fixture
-def rig_repo(tmp_path: Path) -> tuple[Path, StigmeRigDB, WorktreeManager, WaveRunner]:
-    repo = tmp_path / "repo"; repo.mkdir()
-    for cmd in (("init", "-b", "main"), ("config", "user.name", "T"), ("config", "user.email", "t@l"), ("config", "commit.gpgsign", "false")): _git(repo, *cmd)
+@pytest.fixture(scope="module")
+def _rig_repo_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    repo = tmp_path_factory.mktemp("wave_pin_tmpl") / "repo"
+    repo.mkdir()
+    for cmd in (("init", "-b", "main"), ("config", "user.name", "T"), ("config", "user.email", "t@l"), ("config", "commit.gpgsign", "false")):
+        _git(repo, *cmd)
     (repo / "base.txt").write_text("v1\n", encoding="utf-8")
-    for cmd in (("add", "base.txt"), ("commit", "-m", "init")): _git(repo, *cmd)
+    for cmd in (("add", "base.txt"), ("commit", "-m", "init")):
+        _git(repo, *cmd)
+    StigmeRigDB(rig_dir=repo / ".stigmerig").init_rig(scaffold_icm=False)
+    return repo
+
+
+@pytest.fixture
+def rig_repo(tmp_path: Path, _rig_repo_template: Path) -> tuple[Path, StigmeRigDB, WorktreeManager, WaveRunner]:
+    repo = tmp_path / "repo"
+    shutil.copytree(_rig_repo_template, repo, symlinks=True)
     db, wt_mgr = StigmeRigDB(rig_dir=repo / ".stigmerig"), WorktreeManager(repo_root=repo, swarm_name="Swarm\r\nOne\x00")
-    db.init_rig(scaffold_icm=False)
     return repo, db, wt_mgr, WaveRunner(db=db, worktree_mgr=wt_mgr)
 
 

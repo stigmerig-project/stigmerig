@@ -33,15 +33,15 @@ def test_load_rig_config_cache_hit_invalidation_and_mutation_isolation(
     )
 
     read_calls = 0
-    orig_read_text = Path.read_text
+    orig_read_nonlink = traps_config._read_rig_json_nonlink
 
-    def _counting_read_text(self: Path, *args: object, **kwargs: object) -> str:
+    def _counting_read(path: Path) -> str:
         nonlocal read_calls
-        if self.resolve() == rig_json.resolve():
+        if path.resolve() == rig_json.resolve():
             read_calls += 1
-        return orig_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
+        return orig_read_nonlink(path)
 
-    monkeypatch.setattr(Path, "read_text", _counting_read_text)
+    monkeypatch.setattr(traps_config, "_read_rig_json_nonlink", _counting_read)
 
     first = load_rig_config(rig_dir)
     first["scan"]["exclude_dirs"] = ("mutated",)

@@ -30,8 +30,8 @@ StigmeRig runs locally on the Python 3.10+ standard library so multiple AI codin
 Install StigmeRig from GitHub with `pip` or `uv`:
 
 ```bash
-pip install "git+https://github.com/stigmerig-project/stigmerig.git@v0.3.4"
-uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v0.3.4"
+pip install "git+https://github.com/stigmerig-project/stigmerig.git@v0.6.0"
+uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v0.6.0"
 stigmerig --help
 ```
 
@@ -95,11 +95,37 @@ StigmeRig enforces operational security and concurrency invariants across all wo
 - **Coupled Queue-Audit Transactions**: Single-connection `ATTACH DATABASE` writes roll back `queue.db` and `audit.db` together on runtime exceptions. SQLite WAL mode keeps multi-file commits atomic per file during `SIGKILL` crashes or power loss.
 - **Cooperative Trust Boundary**: CLI flags such as `--agent` and `--verifier` enforce workflow separation across cooperative local agents.
 
+## v0.6.0 Release Notes
+
+Post-`v0.5.0` work is now released as `v0.6.0` with zero external runtime dependencies (`dependencies = []`). See [CHANGELOG.md](CHANGELOG.md), [docs/SOLO_TO_ENTERPRISE.md](docs/SOLO_TO_ENTERPRISE.md), and [docs/CI_SIGNED_WITNESS_RECIPE.md](docs/CI_SIGNED_WITNESS_RECIPE.md):
+
+- **Federated Witness Posture & `--min-repos`**: `press --federate --snapshot` attaches allowlisted `witness_status` and strict-boolean `anchor_signed` per repo, deduplicates `safe_path`/`repo_id`, and supports `--min-repos` (with `--snapshot --strict`).
+- **Guided Doctor & Blocked-Gate Fix Hints**: Read-only `stigmerig doctor --guided` emits `<= 4` Cowan repair cards (`--output` blocked, zero disk writes). Blocked `gate` and `policy check` plain-text outputs include single-line `Fix:` remediation lines.
+- **Cold-CLI Fast Path**: Removed eager `_strptime`, `mcp_guard`, and `rules` imports from `policy check --json` (`180.8 ms` median) and `doctor --compact` (`262.5 ms` quiet median, `245.6 ms` min).
+- **SSH Witness Signing & Loader Hardening**: Added SSH git-tag signing to [docs/CI_SIGNED_WITNESS_RECIPE.md](docs/CI_SIGNED_WITNESS_RECIPE.md) and hardened `load_rig_config()`, witness `.git` checks, and Cowan control-character sanitization.
+
+### v0.5.0 Highlights
+
+Post-`v0.4.0` work was released as `v0.5.0` with zero external runtime dependencies (`dependencies = []`). See [CHANGELOG.md](CHANGELOG.md), [docs/SOLO_TO_ENTERPRISE.md](docs/SOLO_TO_ENTERPRISE.md), and [docs/CI_SIGNED_WITNESS_RECIPE.md](docs/CI_SIGNED_WITNESS_RECIPE.md):
+
+- **Federated Snapshot Envelope**: Opt-in `press --federate --snapshot` (`stigmerig.press.federated.v1`) with canonical SHA-256 `snapshot_digest`, `cowan_chunks <= 4`, and exit codes `0`/`1`/`2`.
+- **AU-10 Witness CI Recipe & Dry-Run RBAC Migration**: Added [docs/CI_SIGNED_WITNESS_RECIPE.md](docs/CI_SIGNED_WITNESS_RECIPE.md) and read-only-by-default `stigmerig policy migrate --to team|enterprise`.
+- **Lazy CLI Dispatch & AppSec Hardening**: Decoupled `traps_config.py` with PEP 562 `__getattr__` (`refocus --no-git --json` `185.3 ms` median) and hardened `_read_rig_json_strict()` and non-clobbering `_load_blocker_traps_doc()`.
+
+### v0.4.0 Highlights
+
+Post-`v0.3.4` work was released as `v0.4.0` with zero external runtime dependencies (`dependencies = []`). See [CHANGELOG.md](CHANGELOG.md) and [docs/SOLO_TO_ENTERPRISE.md](docs/SOLO_TO_ENTERPRISE.md):
+
+- **Progressive Profiles & Policy CLI**: `stigmerig init --profile solo|team|enterprise` merges additive policy tiers idempotently. `stigmerig policy check [--strict] | diff | apply --profile <tier> [--dry-run] [--backup] [--json]` validates `rig.json` fail-closed (exit `0/1/2`), previews upgrades without secrets, and rolls back on failure. `stigmerig doctor [--compact] [--fix-preview] [--check-skills] [--markdown] [--json] [--strict]` runs 4-chunk checks in under `300 ms` and exports redacted Markdown reports.
+- **Tenancy, MCP RBAC & Cross-Model Gate**: Adds `--team` and `allowed_teams` scoping with per-tool `mcp.roles` (`STIGMERIG_MCP_ROLE`) across `34` typed MCP tools. Supports opt-in `mcp.audit_rbac` counters (`telemetry rbac [--strict] --json`, `stigmerig_telemetry_rbac`, `stigmerig_telemetry_bundle`, `stigmerig_telemetry_bands`, `stigmerig_telemetry_metrics`, `stigmerig_telemetry_friction`, and `stigmerig_policy_diff`) and `require_distinct_model_family` verification.
+- **Telemetry, Budgets & DLP**: Tracks `--tokens-in/--tokens-out/--cost-usd` usage and `telemetry budget [--strict] --json` circuit breakers. Exports `telemetry otel` GenAI and governance spans (`mcp_rbac`, `audit_chain`; MCP: `stigmerig_telemetry_otel`). Adds `gate --progress --entropy` with `gate_scan_cache.json` and `secrets scan --entropy`.
+- **NIST Evidence, Witness & Federation**: Adds read-only `audit report [--require-control <id>] [--strict] [--min-entries <n>]` (local subset only), `audit witness --anchor-git-tag` / `--verify [--min-entries <n>]`, and `audit verify --witness <path> [--min-entries <n>] [--json]` (MCP: `stigmerig_audit_verify`). Exports and offline-verifies redacted bundles via `telemetry bundle [--manifest | --verify-manifest <m> | --verify-bundle <b>] [--min-entries <n>]`. `gate --policy-check` adds opt-in policy gating. `press --federate <rig_dir> [--strict]` rolls up `policy_status` and `mcp_rbac_deny`.
+
 ## v0.3.4 Release Notes
 
 StigmeRig `v0.3.4` updates public documentation, skills, policy references, and UI screenshots for the `v0.3.3` oversight suite:
 
-- **Core Skill Router Sync (`stigmerig`)**: Updates `stigmerig guide --topic` coverage to all `19` command groups (`pushback`, `press`, `escalation`) and documents preflight and digest steps.
+- **Core Skill Router Sync (`stigmerig`)**: Updates `stigmerig guide --topic` coverage to all `21` command groups (`pushback`, `press`, `escalation`, `doctor`, `policy`) and documents preflight and digest steps.
 - **Public Docs & Policy Schemas**: Documents `Needs You` and `Press` controls in `docs/UI_AND_THEMING.md` and OpenRig updates in `docs/ARCHITECTURE_LINEAGE.md`. Adds `escalation_policy`, `policy.lock.json`, and environment variables to `README.md`.
 - **Refreshed Sanitized Screenshots**: Adds clean synthetic captures for the `Needs You` triage deck and 3-tier `Press` view alongside updated Apiary Daylight and Obsidian views.
 
@@ -149,7 +175,7 @@ StigmeRig `v0.3.1` hardens traps, gates, SQLite transactions, MCP stdio/guard ch
 - **Diff-Scoped Vacuous Test Guard**: Flags net-new tautological test assertions across worktree diffs and records vacuous_test_warn audit entries.
 - **Rust Never-Crash Trap Pack**: Enforces `TRAP-RS-003` and `TRAP-RS-004` on production Rust code with lazy inline `#[cfg(test)]` masking.
 - **Normalized Blocker Trap Harvesting**: Deduplicates recurring failure signatures in `.stigmerig/traps.json` and promotes persistent traps at three occurrences.
-- **On-Demand Capability Discovery (`stigmerig guide`)**: Renders token-bounded L1 overviews (`<= 300` tokens) and L2/L3 topic references from live `rig.json` policy across 19 command groups.
+- **On-Demand Capability Discovery (`stigmerig guide`)**: Renders token-bounded L1 overviews (`<= 300` tokens) and L2/L3 topic references from live `rig.json` policy across 21 command groups.
 - **Bundled Workflow Skills & Client Installer (`stigmerig install`)**: Installs SHA-256 stamped clean-room skills for Antigravity and Claude with `.stigmerig/overlays/<skill>.md` customization hooks.
 - **Stateless ICM Sync (`init --sync-icm`)**: Updates bounded `AGENTS.md` markers on existing `.stigmerig/` setups without opening legacy `audit.db` files or creating new tables.
 - **Staged & Sentinel Secret Scanning (`stigmerig secrets scan`)**: Scans working trees, `--staged` changes, and git history while honoring `rig.json` exclusions and sentinel markers.
@@ -406,6 +432,7 @@ Pass `--rig-dir <path>` before any subcommand to target an isolated `.stigmerig`
 | Command | Purpose | Key Flags |
 | :--- | :--- | :--- |
 | `stigmerig init` | Initialize SQLite databases, `Task_Board.md`, and check or sync bounded `AGENTS.md` markers and skill budgets. | `--path <dir>`, `--no-icm`, `--check`, `--sync-icm`, `--max-lines`, `--max-tokens`, `--skills-dir`, `--max-skill-bytes` |
+| `stigmerig doctor` | Run 4-chunk health triage, skill drift checks, Markdown summary, and safe allowlisted remediation. | `--compact`, `--fix-preview`, `--fix`, `--dry-run`, `--check-skills`, `--markdown`, `--json`, `--strict` |
 | `stigmerig guide` | Emit L1 capability overviews (`<= 300` tokens) or L2/L3 topic details with `rig.json` policy. | `--tier L1`, `--topic <group>`, `--json` |
 | `stigmerig install` | Scan client surfaces and install, sync, verify, or remove bundled skills. | `--pack`, `--harness`, `--scope`, `--dry-run`, `--apply`, `--sync`, `--check`, `--uninstall`, `--force`, `--json` |
 | `stigmerig task create` | Register a task in `queue.db` and scaffold its Markdown context. | `--id`, `--title`, `--parent`, `--archetype`, `--priority`, `--tags`, `--author` |
@@ -417,22 +444,29 @@ Pass `--rig-dir <path>` before any subcommand to target an isolated `.stigmerig`
 | `stigmerig task done` | Close a task after independent verification, spawn follow-ups, record friction or diff metrics, and compute next rail step. | `--id`, `--agent`, `--verifier`, `--session-id`, `--evidence`, `--touched`, `--model`, `--diffstat`, `--summary`, `--tradeoff`, `--closure-reason`, `--gate-receipt`, `--allow-self-approval`, `--follow-up`, `--friction`, `--check-code-health` |
 | `stigmerig task fail` | Mark a task blocked and deduplicate its blocker signature in `traps.json`. | `--id`, `--agent`, `--reason`, `--summary`, `--tradeoff`, `--closure-reason`, `--gate-receipt`, `--friction` |
 | `stigmerig audit log` | Append a custom SHA-256 hash-chained entry to `audit.db`. | `--task`, `--action`, `--agent`, `--status`, `--payload` |
-| `stigmerig audit verify` | Validate genesis continuity and SHA-256 digests across `audit_log`. | None |
+| `stigmerig audit verify` | Validate genesis continuity, SHA-256 digests, Merkle root, entry floor, and witness receipt. | `--json`, `--witness <path>`, `--min-entries <n>` |
+| `stigmerig audit witness` | Export, git-tag anchor (optionally signed), or verify a redacted Merkle audit witness receipt. | `--output <file>`, `--anchor-git-tag <tag>`, `--sign`, `--verify <path>`, `--min-entries <n>` |
+| `stigmerig audit report` | Export local NIST/CAISI report, verify signed witnesses, and assert required controls in CI. | `--format`, `--witness <path>`, `--require-control <id>`, `--strict`, `--output <file>` |
 | `stigmerig board sync` | Regenerate `<rig_dir>/Task_Board.md` from `queue.db`. | None |
 | `stigmerig telemetry sequence` | Emit a Mermaid sequence diagram of recorded agent handoffs. | `--task <id>`, `--output <file>` |
-| `stigmerig telemetry metrics` | Export task durations, Anti-DMV ratios, wave shapes, subtractive `diff_metrics`, and recurring traps. | `--json`, `--output <file>` |
+| `stigmerig telemetry metrics` | Export task durations, Anti-DMV ratios, wave shapes, subtractive `diff_metrics`, `mcp_rbac`, and recurring traps. | `--raw`, `--json`, `--output <file>` |
 | `stigmerig telemetry bands` | Evaluate Western Electric control bands across duration and diff metrics. | `--json`, `--output <file>` |
 | `stigmerig telemetry friction` | Export active post-ship friction notes or rotate triaged entries to archive. | `--limit <n>`, `--archive`, `--json`, `--output <file>` |
+| `stigmerig telemetry budget` | Evaluate recorded token and USD spend against `rig.json` budgets. | `--strict`, `--json` |
+| `stigmerig telemetry otel` | Export OTLP-compatible GenAI semantic and opt-in governance summary spans (`mcp_rbac`, `audit_chain`). | `--include-governance`, `--output <file>` |
+| `stigmerig telemetry rbac` | Display read-only aggregate MCP RBAC allow/deny counters (stateless). | `--strict`, `--json` |
+| `stigmerig telemetry bundle` | Export redacted governance bundle or verify saved bundles and manifests offline. | `--manifest`, `--verify-manifest <file>`, `--verify-bundle <file>`, `--min-entries <n>`, `--output <file>`, `--json` |
 | `stigmerig traps` | Seed, register, promote, dismiss, verify, scan traps, and check annotation freshness. | `scan`, `verify-receipt`, `freshness`, `verify`, `seed`, `register`, `promote`, `dismiss`, `--registry`, `--baseline`, `--write-baseline`, `--targets-json`, `--stale-days`, `--fail-on-expired`, `--pack`, `--json` |
 | `stigmerig health` | Run Core-4 polyglot unit size/CC/clone ratchets, orphan checks, and dependency cycle topology checks. | `diff`, `scan`, `topology`, `--root`, `--base`, `--fail-on-cycles`, `--max-fan-in`, `--include-lazy-imports`, `--orphans`, `--orphan-min-age-days`, `--json` |
 | `stigmerig secrets` | Scan repository files, staged changes, or commit history for credential leaks. | `scan`, `--root`, `--staged`, `--paths`, `--git-history`, `--json` |
 | `stigmerig worktree` | Manage isolated task worktrees or recover stale git lock files safely. | `prune`, `recover`, `--delete-branches`, `--all-locks`, `--dry-run`, `--force` |
 | `stigmerig checkpoint` | Create pre-wave checkpoint tags or restore checkpoints under safety gates. | `create`, `restore`, `--tag`, `--epic-id`, `--dry-run`, `--confirm-destructive`, `--json` |
 | `stigmerig plan` | Inspect Markdown plan phases and advance unseeded phases into `queue.db`. | `phases`, `advance`, `--plan`, `--epic`, `--phase`, `--dry-run`, `--json` |
-| `stigmerig gate` | Run unified secrets, traps, health, and test-lock checks. | `--changed`, `--staged`, `--full`, `--task`, `--json`, `--compact` |
+| `stigmerig gate` | Run unified secrets, traps, health, test-lock, and opt-in policy checks with `gate_scan_cache.json`. | `--changed`, `--staged`, `--full`, `--task`, `--progress`, `--entropy`, `--policy-check`, `--json`, `--compact` |
+| `stigmerig policy` | Validate, explain, simulate, preview, or safely apply `rig.json` policy profiles (exit `0/1/2`). | `check`, `explain`, `simulate`, `diff`, `apply`, `--profile`, `--role`, `--tool`, `--scope`, `--dry-run`, `--backup`, `--strict`, `--json` |
 | `stigmerig ui` | Launch or manage the local loopback Kanban web UI. | `--ensure`, `--port`, `--open`, `--hook`, `status`, `stop`, `--json` |
 | `stigmerig pushback check` | Evaluate preflight blast radius, cycles, 48-hour churn, overlap, and high-friction checkpoints. | `--paths`, `--task`, `--new-subsystem`, `--json` |
-| `stigmerig press` | Emit `schema_version: 1` `front_page`, `journal`, or `post` progress digests. | `--scope`, `--id`, `--format` |
+| `stigmerig press` | Emit `schema_version: 1` `front_page`, `journal`, `post`, or federated progress digests. | `--scope`, `--id`, `--format`, `--limit`, `--federate <rig_dir>`, `--strict` |
 | `stigmerig escalation` | Inspect, resolve, promote, simulate, and export escalation precedents. | `list`, `resolve`, `promote`, `check`, `simulate`, `export`, `--scope`, `--scope-glob`, `--disposition`, `--principal`, `--jsonl`, `--json` |
 
 Environment variables configure default runtime resolution:
@@ -488,7 +522,8 @@ Workflow, scanner, and review settings also live in `.stigmerig/rig.json`:
 - **`traps.registry_path`**: Point trap scans to a custom registry path instead of `.stigmerig/traps.json`.
 - **`scan` (`exclude_dirs`, `sentinel_filenames`, `ignore_files`) and `secrets.extra_patterns`**: Configure excluded directories, sentinel skip markers, ignored file paths, and extra secret regex rules.
 - **`escalation_policy` & `policy.lock.json`**: Configure `approval_threshold`, `default_expires_days` (default `60`), `max_delegated_fan_in` (default `5`), `require_verified_principal`, `immutable_tags`, `immutable_globs`, `always_ask_globs`, and `team_members`. Pair with `.stigmerig/policy.lock.json` (`floor_sha256`) and repo `CODEOWNERS` for monotonic enterprise floors.
-- **`mcp.blocked_dirs` & `mcp.sentinel_files`**: Restrict directories and sentinel markers blocked across `stigmerig mcp` reads and writes.
+- **`mcp.blocked_dirs`, `mcp.sentinel_files`, `mcp.allowed_tools`, `mcp.denied_tools`, `mcp.roles`, & `mcp.audit_rbac`**: Configure directory/sentinel containment, per-tool RBAC allowlists, and opt-in bounded aggregate deny/allow counters (`mcp_rbac_stats.json`).
+- **`budgets`**: Configure optional `max_tokens`, `max_usd`, and `warn_ratio` circuit-breaker ceilings evaluated by `telemetry budget [--strict] --json` and `doctor`.
 
 Query live CLI capabilities and active `rig.json` policy on demand without initializing databases:
 
@@ -525,7 +560,7 @@ stigmerig install --check --json
 
 - **Targets**: Pass `--harness auto|antigravity|claude|all` to install into Antigravity (`.agents/skills/`) and Claude (`.claude/skills/`). Auto mode detects installed clients and emits pointer-only suggestions for Cursor and Copilot.
 - **Packs & Scope**: Choose `--pack core|workflows|all` at `--scope project|user`.
-- **Lifecycle Modes**: Preview with `--dry-run`, write with `--apply`, upgrade with `--sync`, verify with `--check`, or remove with `--uninstall`. Pass `--force` to overwrite locally modified files and `--json` for machine output.
+- **Lifecycle Modes**: Preview with `--dry-run`, write with `--apply`, upgrade with `--sync`, verify with `--check`, or remove with `--uninstall`. Pass `--force` to overwrite locally modified files and `--json` for machine output. `--sync` re-stamps unmodified skills on version drift; `--check` reports `version_drift_count` and `@v<installed>!=v<bundled>`.
 - **Opt-In UI Auto-Start**: Pass `--with-ui-autostart --apply` to register SessionStart hooks without touching existing hooks. Combine `--uninstall --with-ui-autostart` to remove only the managed entry.
 
 Isolate sub-project sandboxes from parent workspace boards with `--rig-dir` or `STIGMERIG_ROOT`:
@@ -559,6 +594,7 @@ stigmerig ui stop
 - **Pluggable Themes**: Toggle between **Apiary Obsidian** (`obsidian`) and **Apiary Daylight** (`daylight`), or override tokens per repository in `.stigmerig/ui-theme.css`. See [docs/UI_AND_THEMING.md](docs/UI_AND_THEMING.md).
 - **WORM & Security Guards**: Enforces `X-CSRF-Token`, `script-src 'self'` CSP, and sentinel checks (`DO_NOT_READ_UNLESS_REQUESTED.md`). HTTP moves cannot mark tasks `done`; approvals still require `stigmerig task approve --verifier ...`.
 - **Altitude Oversight (`Needs You` & `Press`)**: `Needs You` triage cards and 3-tier `Press` digests (`Front Page -> Journal -> Post`) serve weak `ETag` (`304`) updates. Cards display honest `PASS`/`MISS` gate badges, `tradeoffs`, one-click `POST /api/needs-you/resolve` actions, and `Copy CLI` fallbacks.
+- **Compliance Panel (`GET /api/doctor`, `GET /api/nist-report`, `GET /api/policy`, `GET /api/bundle`)**: Renders up to 4 Cowan-capped read-only posture cards (`src/stigmerig/ui/compliance.js`, zero `innerHTML`) plus a header deny-spike badge (`#tel-rbac-wrap`). The NIST card renders the 16-hex `content_sha256` prefix and bundle status badge. Endpoints return `400` on query params, `403` on sentinel rigs, and `Cache-Control: no-store`.
 - **Keyboard Navigation**: `Ctrl+K` or `/` opens the Command Palette, `j`/`k`/`Enter` navigate cards and open the Unified Slide-Over Inspector, and `Esc` unwinds panels cleanly.
 
 ## Preflight Pushback, Press Digests, and Escalation Policy
@@ -566,13 +602,13 @@ stigmerig ui stop
 - **Deterministic Preflight (`stigmerig pushback check`)**: Checks package-scoped dependency cycles, blast radius, 48-hour git churn, active task overlaps, and high-friction checkpoints via `pushback.py`.
 - **Structured Closure Receipts**: `task review`, `task approve`, `task done`, and `task fail` accept `--summary`, repeatable `--tradeoff` (max 3), `--closure-reason`, and `--gate-receipt` (`auto` or repo-contained JSON path).
 - **Derived Human-Wait Filter**: `task list --status waiting_human` filters `blocked` tasks tagged `human-hold` while keeping persisted status enums unchanged.
-- **Press Digests (`stigmerig press`)**: Emits `schema_version: 1` `front_page`, `journal`, or `post` JSON and markdown digests using `rules.sanitize_repo_id()`.
+- **Press Digests (`stigmerig press`)**: Emits `schema_version: 1` `front_page`, `journal`, or `post` JSON and markdown digests using `rules.sanitize_repo_id()`. Pass `--federate <rig_dir>` for airgap-safe multi-repo digests with worst-case `policy_status` and summed `mcp_rbac_deny`. Add `--strict` to exit `1` on `FAIL` policy or degraded audit chains.
 - **Escalation Precedents (`stigmerig escalation`)**: Exposes `list`, `resolve`, `promote`, `check`, `simulate` (dry-run), and `export --jsonl` backed by `escalation_precedents`. Enforces 60-day TTLs, fan-in (`> 5`) auto-demotion, monotonic `STIGMERIG_POLICY_CHAIN` / `policy.lock.json` (`floor_sha256`), `CODEOWNERS`, and optional `STIGMERIG_VERIFIED_PRINCIPAL`.
 
 ## Native MCP Server (`stigmerig mcp`)
 
 StigmeRig includes a zero-dependency `stdio` MCP server for host AI clients on Windows, macOS, and Linux.
-It exposes 21 typed planning, task, board, audit, gate, and read-only oversight tools without open ports or background daemons. Write escalation actions (`escalation resolve` and `escalation promote`) remain excluded from the MCP catalog.
+It exposes 34 typed planning, task, board, audit, gate, compliance, and read-only oversight tools without open ports or background daemons. Write escalation actions (`escalation resolve` and `escalation promote`) remain excluded from the MCP catalog.
 
 ### Windows Client Setup
 

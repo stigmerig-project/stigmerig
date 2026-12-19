@@ -12,12 +12,28 @@ from stigmerig.traps_packs import OPT_IN_TRAP_PACKS
 
 
 def _run_cli(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [sys.executable, "-m", "stigmerig", *args],
-        cwd=str(cwd),
-        capture_output=True,
-        text=True,
-        check=False,
+    """Run stigmerig CLI in-process with cwd switched cleanly and stdout/stderr captured."""
+    import contextlib
+    import io
+    import os
+    from stigmerig.cli import main as cli_main
+
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    prev_cwd = os.getcwd()
+    try:
+        os.chdir(cwd)
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            try:
+                rc = int(cli_main(list(args)))
+            except SystemExit as exc:
+                rc = int(exc.code) if isinstance(exc.code, int) else 1
+    finally:
+        os.chdir(prev_cwd)
+    return subprocess.CompletedProcess(
+        args=[sys.executable, "-m", "stigmerig", *args],
+        returncode=rc,
+        stdout=out_buf.getvalue(),
+        stderr=err_buf.getvalue(),
     )
 
 

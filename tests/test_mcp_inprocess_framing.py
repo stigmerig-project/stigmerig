@@ -100,6 +100,7 @@ def _warmup_inprocess_tools(config: GuardConfig) -> None:
     assert warm_buf.getvalue() == ""
 
 
+@pytest.mark.serial
 def test_inprocess_10_calls_latency_and_zero_stdout(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

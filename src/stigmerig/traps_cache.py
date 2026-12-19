@@ -85,27 +85,28 @@ def load_scan_cache(
     return raw["files"]
 
 
-def save_scan_cache(
-    cache_path: Path,
-    key_meta: Mapping[str, str],
-    entries: Mapping[str, Any],
+def _atomic_write_json(
+    target_path: Path,
+    payload: Mapping[str, Any],
+    prefix: str,
+    *,
+    indent: Optional[int] = None,
+    trailing_newline: bool = False,
 ) -> None:
-    """Persist scan cache atomically via sibling temp file and os.replace."""
-    c_path = Path(cache_path)
-    if _is_link(c_path):
-        raise OSError(f"Refusing to write scan cache through link: {c_path}")
+    """Persist JSON atomically via sibling temp file and os.replace, refusing links."""
+    c_path = Path(target_path)
+    if any(_is_link(p) for p in (c_path, *c_path.parents)):
+        raise OSError(f"Refusing to write cache through link: {c_path}")
     c_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "version": CACHE_SCHEMA_VERSION,
-        "registry_sha256": key_meta.get("registry_sha", ""),
-        "packs_key": key_meta.get("packs_key", ""),
-        "config_sha256": key_meta.get("config_sha", ""),
-        "files": dict(entries),
-    }
-    fd, tmp_name = tempfile.mkstemp(prefix=".scan_cache.", suffix=".tmp", dir=str(c_path.parent))
+    fd, tmp_name = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=str(c_path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, separators=(",", ":"))
+            if indent is not None:
+                json.dump(payload, fh, indent=indent)
+            else:
+                json.dump(payload, fh, separators=(",", ":"))
+            if trailing_newline:
+                fh.write("\n")
         for attempt in range(6):
             try:
                 os.replace(tmp_name, c_path)
@@ -117,6 +118,65 @@ def save_scan_cache(
     except BaseException:
         Path(tmp_name).unlink(missing_ok=True)
         raise
+
+
+def save_scan_cache(
+    cache_path: Path,
+    key_meta: Mapping[str, str],
+    entries: Mapping[str, Any],
+) -> None:
+    """Persist scan cache atomically via sibling temp file and os.replace."""
+    payload = {
+        "version": CACHE_SCHEMA_VERSION,
+        "registry_sha256": key_meta.get("registry_sha", ""),
+        "packs_key": key_meta.get("packs_key", ""),
+        "config_sha256": key_meta.get("config_sha", ""),
+        "files": dict(entries),
+    }
+    _atomic_write_json(cache_path, payload, ".scan_cache.")
+
+
+def load_gate_scan_cache(
+    cache_path: Path,
+    registry_sha: str,
+    config_sha: str,
+    scanner_version: str,
+) -> Dict[str, Any]:
+    """Load incremental SHA-256 gate scan cache fail-closed."""
+    c_path = Path(cache_path)
+    if _is_link(c_path) or _is_link(c_path.parent) or not c_path.is_file():
+        return {}
+    try:
+        raw = json.loads(c_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    if (
+        raw.get("version") != CACHE_SCHEMA_VERSION
+        or raw.get("registry_sha256") != registry_sha
+        or raw.get("config_sha256") != config_sha
+        or raw.get("scanner_version") != scanner_version
+        or not isinstance(raw.get("files"), dict)
+    ):
+        return {}
+    return raw["files"]
+
+
+def save_gate_scan_cache(
+    cache_path: Path,
+    key_meta: Mapping[str, str],
+    entries: Mapping[str, Any],
+) -> None:
+    """Persist incremental SHA-256 gate scan cache atomically."""
+    payload = {
+        "version": CACHE_SCHEMA_VERSION,
+        "registry_sha256": key_meta.get("registry_sha", ""),
+        "config_sha256": key_meta.get("config_sha", ""),
+        "scanner_version": key_meta.get("scanner_version", ""),
+        "files": dict(entries),
+    }
+    _atomic_write_json(cache_path, payload, ".gate_scan_cache.")
 
 
 def _compile_glob_group(

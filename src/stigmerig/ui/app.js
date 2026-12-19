@@ -590,7 +590,16 @@
     const head = document.createElement('div');
     head.className = 'press-headline';
     const hc = digest.headline_counts || {};
-    head.textContent = `${digest.repo_id || 'local'} • Visible ${hc.visible_tasks || 0} • Epics ${hc.epics || 0} • Needs You ${digest.needs_you_count || 0}`;
+    const parts = [
+      digest.repo_id || 'local',
+      `Visible ${hc.visible_tasks || 0}`,
+      `Epics ${hc.epics || 0}`,
+      `Needs You ${digest.needs_you_count || 0}`,
+    ];
+    if (digest.budget_status) parts.push(`Budget ${digest.budget_status}`);
+    if (digest.escalation_posture && digest.escalation_posture.status) parts.push(`Escalation ${digest.escalation_posture.status}`);
+    if (digest.witness_posture && digest.witness_posture.status) parts.push(`Witness ${digest.witness_posture.status}`);
+    head.textContent = parts.join(' • ');
     deck.appendChild(head);
     (digest.journals || []).forEach(j => {
       const card = document.createElement('article');
@@ -675,6 +684,7 @@
     const board = document.getElementById('board');
     if (board && state.view === 'needs-you') { renderNeedsYouView(board); return; }
     if (board && state.view === 'press') { renderPressView(board); return; }
+    if (board && state.view === 'compliance' && window.StigmeRigCompliance) { window.StigmeRigCompliance.render(board); return; }
     if (board && board.classList.contains('oversight-view')) {
       board.className = 'board';
       board.replaceChildren();
@@ -814,11 +824,22 @@
       fetchTelemetrySummary();
       if (state.view === 'needs-you') fetchNeedsYou();
       if (state.view === 'press') fetchPress();
+      if (state.view === 'compliance' && window.StigmeRigCompliance) window.StigmeRigCompliance.fetchData(renderBoard);
       if (state.session.capabilities && state.session.capabilities.agents) fetchAgents();
       if (btn) btn.textContent = 'Sync';
     } catch (_) {
       if (btn) btn.textContent = 'Retry';
     }
+  }
+
+  function syncRbacDenyBadge(enabled, denyCount) {
+    const wrap = document.getElementById('tel-rbac-wrap');
+    const badge = document.getElementById('tel-rbac-deny');
+    if (!wrap || !badge) return;
+    const count = Math.max(0, Number(denyCount) || 0);
+    wrap.classList.toggle('hidden', !enabled && count <= 0);
+    badge.textContent = String(count);
+    badge.classList.toggle('urgent', count > 0);
   }
 
   async function fetchTelemetrySummary() {
@@ -835,6 +856,7 @@
       }
       if (wip) wip.textContent = String(d.active_wip ?? 0);
       if (fr) fr.textContent = String(d.friction_count ?? 0);
+      syncRbacDenyBadge(Boolean(d.mcp_rbac_enabled), d.mcp_rbac_deny);
       syncNeedsYouBadge(Number(d.waiting_human_count || 0) + Number(d.pending_review || 0), Number(d.waiting_human_count || 0));
       updateBackpressureGauge(Number(d.pending_review || 0), Number(d.max_pending_review || state.maxPendingReview));
     } catch (_) {}
@@ -908,11 +930,12 @@
   function bindGlobalChrome() {
     const setViewBtn = (viewName, activeId) => {
       state.view = viewName;
-      ['btn-view-tasks', 'btn-view-epics', 'btn-view-needs-you', 'btn-view-press'].forEach(id => {
+      ['btn-view-tasks', 'btn-view-epics', 'btn-view-needs-you', 'btn-view-press', 'btn-view-compliance'].forEach(id => {
         document.getElementById(id)?.classList.toggle('active', id === activeId);
       });
       if (viewName === 'needs-you') fetchNeedsYou();
       if (viewName === 'press') fetchPress();
+      if (viewName === 'compliance' && window.StigmeRigCompliance) window.StigmeRigCompliance.fetchData(renderBoard);
       renderBoard();
     };
     document.getElementById('refresh-btn')?.addEventListener('click', fetchTasks);
@@ -920,6 +943,7 @@
     document.getElementById('btn-view-epics')?.addEventListener('click', () => setViewBtn('epic', 'btn-view-epics'));
     document.getElementById('btn-view-needs-you')?.addEventListener('click', () => setViewBtn('needs-you', 'btn-view-needs-you'));
     document.getElementById('btn-view-press')?.addEventListener('click', () => setViewBtn('press', 'btn-view-press'));
+    document.getElementById('btn-view-compliance')?.addEventListener('click', () => setViewBtn('compliance', 'btn-view-compliance'));
     document.getElementById('btn-theme')?.addEventListener('click', () => {
       const cur = document.documentElement.dataset.theme || 'obsidian';
       const idx = state.themes.findIndex(t => t.id === cur);

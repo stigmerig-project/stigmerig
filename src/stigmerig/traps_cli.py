@@ -64,56 +64,46 @@ def _validate_trap_scan_paths(raw_paths: Sequence[Any], rig_dir: Optional[Path])
         if any(_traps_mod()._bad_trap_path_part(part) for part in (*cand.parts, *abs_cand.parts)):
             raise ValueError(f"Scan path '{s_path}' must not target '.git' or '.env' paths")
 
-def validate_traps_cli_args(args: argparse.Namespace, rig_dir: Optional[Path] = None) -> Path:
-    """Validate `stigmerig traps` CLI arguments before touching disk or state."""
-    reg_path = _resolve_default_registry_path(args, rig_dir)
-
-    for text_field in (
-        "pattern",
-        "positive_fixture",
-        "negative_fixture",
-        "remediation",
-        "forbidden",
-        "domain",
-        "source_trace",
-    ):
+def _validate_traps_text_and_glob_args(args: argparse.Namespace) -> None:
+    for text_field in ("pattern", "positive_fixture", "negative_fixture", "remediation", "forbidden", "domain", "source_trace"):
         val = getattr(args, text_field, None)
         if val is not None and not str(val).strip():
             raise ValueError(f"--{text_field.replace('_', '-')} must not be empty or whitespace")
-
     target_globs = getattr(args, "target_globs", None)
-    if target_globs is not None:
-        if not target_globs or any(not str(g).strip() for g in target_globs):
-            raise ValueError("--target-globs must not be empty or contain whitespace-only entries")
+    if target_globs is not None and (not target_globs or any(not str(g).strip() for g in target_globs)):
+        raise ValueError("--target-globs must not be empty or contain whitespace-only entries")
 
+
+def _validate_scan_or_freshness_args(args: argparse.Namespace, subcommand: str, rig_dir: Optional[Path]) -> None:
+    scan_paths_arg = getattr(args, "paths", None) or []
+    _validate_trap_scan_paths(scan_paths_arg, rig_dir)
+    if subcommand == "scan":
+        if getattr(args, "staged", False) and scan_paths_arg:
+            raise ValueError("--staged cannot be combined with explicit scan paths")
+        raw_write, raw_base = getattr(args, "write_baseline", None), getattr(args, "baseline", None)
+        if raw_write is not None and raw_base is not None:
+            raise ValueError("--write-baseline and --baseline cannot be used together")
+        for p_arg in (raw_write, raw_base):
+            if p_arg is not None:
+                _traps_mod()._resolve_validated_registry_path(p_arg, rig_dir)
+        return
+    raw_targets_json = getattr(args, "targets_json", None)
+    if raw_targets_json is not None:
+        _traps_mod()._resolve_validated_registry_path(raw_targets_json, rig_dir)
+    stale_days = getattr(args, "stale_days", None)
+    if stale_days is not None and (isinstance(stale_days, bool) or not isinstance(stale_days, int) or stale_days < 1):
+        raise ValueError("--stale-days must be a positive integer")
+
+
+def validate_traps_cli_args(args: argparse.Namespace, rig_dir: Optional[Path] = None) -> Path:
+    """Validate `stigmerig traps` CLI arguments before touching disk or state."""
+    reg_path = _resolve_default_registry_path(args, rig_dir)
+    _validate_traps_text_and_glob_args(args)
     subcommand = getattr(args, "subcommand", None)
     if subcommand == "verify-receipt":
         _validate_receipt_file_arg(args, rig_dir)
-        return reg_path
-    if subcommand in ("scan", "freshness"):
-        scan_paths_arg = getattr(args, "paths", None) or []
-        _validate_trap_scan_paths(scan_paths_arg, rig_dir)
-        if subcommand == "scan":
-            if getattr(args, "staged", False) and scan_paths_arg:
-                raise ValueError("--staged cannot be combined with explicit scan paths")
-            raw_write_baseline = getattr(args, "write_baseline", None)
-            raw_baseline = getattr(args, "baseline", None)
-            if raw_write_baseline is not None and raw_baseline is not None:
-                raise ValueError("--write-baseline and --baseline cannot be used together")
-            if raw_write_baseline is not None:
-                _traps_mod()._resolve_validated_registry_path(raw_write_baseline, rig_dir)
-            if raw_baseline is not None:
-                _traps_mod()._resolve_validated_registry_path(raw_baseline, rig_dir)
-        else:
-            raw_targets_json = getattr(args, "targets_json", None)
-            if raw_targets_json is not None:
-                _traps_mod()._resolve_validated_registry_path(raw_targets_json, rig_dir)
-            stale_days = getattr(args, "stale_days", None)
-            if stale_days is not None and (
-                isinstance(stale_days, bool) or not isinstance(stale_days, int) or stale_days < 1
-            ):
-                raise ValueError("--stale-days must be a positive integer")
-
+    elif subcommand in ("scan", "freshness"):
+        _validate_scan_or_freshness_args(args, subcommand, rig_dir)
     return reg_path
 
 def _add_freshness_and_receipt_parsers(traps_sub: Any) -> None:
@@ -804,248 +794,210 @@ def _collect_duplicate_fixture_matches(
     return matches
 
 
+def _load_scan_baseline(args: argparse.Namespace, baseline_path: Optional[Path]) -> Tuple[Optional[Dict[Tuple[str, str, str], int]], Optional[int]]:
+    if baseline_path is None:
+        return None, None
+    if not baseline_path.exists():
+        msg = f"Baseline file not found: {baseline_path}"
+        print(json.dumps({"ok": False, "error": msg, "baseline": str(baseline_path)}, indent=2) if args.json else f"[ERROR] {msg}", file=sys.stdout if args.json else sys.stderr)
+        return None, 1
+    try:
+        return _load_traps_baseline(baseline_path), None
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        msg = f"Failed to load baseline {baseline_path}: {exc}"
+        print(json.dumps({"ok": False, "error": msg, "baseline": str(baseline_path)}, indent=2) if args.json else f"[ERROR] {msg}", file=sys.stdout if args.json else sys.stderr)
+        return None, 1
+
+
+def _emit_scan_baseline_write(
+    args: argparse.Namespace,
+    scan_meta: Dict[str, Any],
+    write_baseline_path: Path,
+    fingerprinted_violations: List[Tuple[Dict[str, Any], Tuple[str, str, str]]],
+) -> int:
+    payload = _write_traps_baseline(write_baseline_path, fingerprinted_violations)
+    all_violations = scan_meta["all_violations"]
+    if args.json:
+        discovered_regs = scan_meta["discovered_regs"]
+        report = {
+            "ok": True,
+            "registry": str(discovered_regs[0] if len(discovered_regs) == 1 else scan_meta["reg_path"]),
+            "registries": [str(p) for p in discovered_regs],
+            "active_traps": len(scan_meta["traps"]),
+            "scanned_files": scan_meta["total_scanned"],
+            "baseline_written": str(write_baseline_path),
+            "baselined_fingerprints": len(payload["entries"]),
+            "baselined_violations": len(all_violations),
+        }
+        print(json.dumps(report, indent=2))
+        return 0
+    print(f"[PASS] Wrote trap baseline ({len(all_violations)} violation(s) across {len(payload['entries'])} fingerprint(s)) to {write_baseline_path}")
+    return 0
+
+
+def _filter_scan_baseline_violations(
+    fingerprinted_violations: List[Tuple[Dict[str, Any], Tuple[str, str, str]]],
+    baseline_counts: Optional[Dict[Tuple[str, str, str], int]],
+    all_violations: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], int]:
+    if baseline_counts is None:
+        return all_violations, 0
+    remaining = dict(baseline_counts)
+    excess: List[Dict[str, Any]] = []
+    suppressed = 0
+    for viol, fp in fingerprinted_violations:
+        avail = remaining.get(fp, 0)
+        if avail > 0:
+            remaining[fp] = avail - 1
+            suppressed += 1
+        else:
+            excess.append(viol)
+    return excess, suppressed
+
+
+def _emit_scan_result(
+    args: argparse.Namespace,
+    scan_meta: Dict[str, Any],
+    all_violations: List[Dict[str, Any]],
+    baseline_path: Optional[Path],
+    suppressed_count: int,
+) -> int:
+    total_scanned, traps, discovered_regs = scan_meta["total_scanned"], scan_meta["traps"], scan_meta["discovered_regs"]
+    if args.json:
+        report: Dict[str, Any] = {
+            "ok": len(all_violations) == 0,
+            "registry": str(discovered_regs[0] if len(discovered_regs) == 1 else scan_meta["reg_path"]),
+            "registries": [str(p) for p in discovered_regs],
+            "active_traps": len(traps),
+            "scanned_files": total_scanned,
+            "violations": all_violations,
+        }
+        if baseline_path is not None:
+            report["baseline"] = str(baseline_path)
+            report["suppressed_violations"] = suppressed_count
+        if not getattr(args, "staged", False):
+            _apply_zero_scanned_warning(report, total_scanned)
+        print(json.dumps(report, indent=2))
+        return 1 if all_violations else 0
+    if getattr(args, "staged", False) and total_scanned == 0:
+        print("[PASS] Scanned 0 staged file(s): zero violations.")
+        return 0
+    return _emit_scan_text_result(all_violations, total_scanned, len(traps), baseline_path, suppressed_count)
+
+
+def _run_scan_cli(args: argparse.Namespace, rig_dir: Path, reg_path: Path) -> int:
+    raw_write = getattr(args, "write_baseline", None)
+    raw_base = getattr(args, "baseline", None)
+    write_baseline_path = _traps_mod()._resolve_validated_registry_path(raw_write, rig_dir) if raw_write is not None else None
+    baseline_path = _traps_mod()._resolve_validated_registry_path(raw_base, rig_dir) if raw_base is not None else None
+    baseline_counts, err_rc = _load_scan_baseline(args, baseline_path)
+    if err_rc is not None:
+        return err_rc
+    active_baseline = write_baseline_path or baseline_path
+    excluded = (active_baseline,) if active_baseline is not None else ()
+    discovered_regs, traps, total_scanned, all_violations, fingerprinted = _run_traps_scan_with_rig(
+        args, rig_dir, reg_path, _load_traps_rig_defaults(rig_dir), excluded_scan_paths=excluded
+    )
+    scan_meta = {"reg_path": reg_path, "discovered_regs": discovered_regs, "traps": traps, "total_scanned": total_scanned, "all_violations": all_violations}
+    if write_baseline_path is not None:
+        return _emit_scan_baseline_write(args, scan_meta, write_baseline_path, fingerprinted)
+    filtered, suppressed = _filter_scan_baseline_violations(fingerprinted, baseline_counts, all_violations)
+    return _emit_scan_result(args, scan_meta, filtered, baseline_path, suppressed)
+
+
+def _run_verify_cli(args: argparse.Namespace, reg_path: Path) -> int:
+    ok, errors, count = _traps_mod().verify_trap_fixtures(
+        reg_path, include_candidates=bool(args.include_candidates), require_prescriptive_on_promoted=True
+    )
+    if args.json:
+        print(json.dumps({"ok": ok, "success": ok, "registry": str(reg_path), "verified_traps": count, "errors": errors}, indent=2))
+        return 0 if ok else 1
+    if not ok:
+        for err in errors:
+            print(f"[ERROR] {err}", file=sys.stderr)
+        return 1
+    print(f"[PASS] Verified {count} trap(s) in {reg_path}.")
+    return 0
+
+
+def _run_seed_cli(args: argparse.Namespace, reg_path: Path) -> int:
+    seeded = _traps_mod().seed_starter_traps(registry_path=reg_path, pack=args.pack, status=args.status)
+    if args.json:
+        print(json.dumps({"ok": True, "pack": args.pack, "status": args.status, "registry": str(reg_path), "seeded_count": len(seeded), "traps": seeded}, indent=2))
+    else:
+        print(f"Seeded {len(seeded)} trap(s) from pack '{args.pack}' ({args.status}) into {reg_path}")
+    return 0
+
+
+def _run_register_cli(args: argparse.Namespace, reg_path: Path) -> int:
+    entry = _traps_mod().register_trap(
+        domain=args.domain, title=args.title, pattern=args.pattern,
+        forbidden=args.forbidden if args.forbidden is not None else args.title,
+        source_trace=args.source_trace, pos_fixture=args.positive_fixture, neg_fixture=args.negative_fixture,
+        remediation=args.remediation or "", status=args.status, target_globs=args.target_globs,
+        match_mode=args.match_mode, trap_id=args.id, registry_path=reg_path,
+        enforce_prescriptive_remediation=(args.status == "promoted"),
+        ignore_comments=bool(getattr(args, "ignore_comments", False)),
+    )
+    dup_matches = _collect_duplicate_fixture_matches(reg_path, args.positive_fixture, str(entry.get("trap_id") or entry.get("id") or ""))
+    if dup_matches:
+        entry["duplicate_matches"] = dup_matches
+        summary = ", ".join(f"{m['id']} ({m['title']})" for m in dup_matches)
+        print(f"[WARN] Positive fixture also matched by existing active trap(s): {summary}", file=sys.stderr)
+    print(json.dumps(entry, indent=2))
+    return 0
+
+
+def _run_promote_cli(args: argparse.Namespace, reg_path: Path) -> int:
+    if args.pattern is None and _entry_lacks_code_fixtures(reg_path, args.id):
+        raise ValueError(f"Cannot promote harvested blocker {args.id}: explicit --pattern, --positive-fixture, --negative-fixture, and --remediation are required.")
+    ok = _traps_mod().promote_trap(
+        trap_id=args.id, registry_path=reg_path, pattern=args.pattern, pos_fixture=args.positive_fixture,
+        neg_fixture=args.negative_fixture, remediation=args.remediation, target_globs=args.target_globs,
+        match_mode=args.match_mode, domain=args.domain, title=args.title, forbidden=args.forbidden, enforce_prescriptive=True,
+    )
+    if not ok:
+        print(f"[ERROR] Trap {args.id} not found in {reg_path}", file=sys.stderr)
+        return 1
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": True, "trap_id": args.id, "status": "promoted", "registry": str(reg_path)}, indent=2))
+    else:
+        print(f"Promoted trap {args.id} in {reg_path}")
+    return 0
+
+
+def _run_dismiss_cli(args: argparse.Namespace, reg_path: Path) -> int:
+    ok = _traps_mod().dismiss_trap(trap_id=args.id, reason=args.reason, registry_path=reg_path)
+    if not ok:
+        print(f"[ERROR] Trap {args.id} not found in {reg_path}", file=sys.stderr)
+        return 1
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": True, "trap_id": args.id, "status": "dismissed", "registry": str(reg_path)}, indent=2))
+    else:
+        print(f"Dismissed trap {args.id} in {reg_path}")
+    return 0
+
+
 def run_traps_command(args: argparse.Namespace, rig_dir: Path) -> int:
     """Execute a `stigmerig traps` subcommand and return an exit status code."""
     reg_path = validate_traps_cli_args(args, rig_dir)
     sub = args.subcommand
-
     if sub == "scan":
-        raw_write_baseline = getattr(args, "write_baseline", None)
-        raw_baseline = getattr(args, "baseline", None)
-        write_baseline_path = (
-            _traps_mod()._resolve_validated_registry_path(raw_write_baseline, rig_dir)
-            if raw_write_baseline is not None
-            else None
-        )
-        baseline_path = (
-            _traps_mod()._resolve_validated_registry_path(raw_baseline, rig_dir)
-            if raw_baseline is not None
-            else None
-        )
-
-        baseline_counts: Optional[Dict[Tuple[str, str, str], int]] = None
-        if baseline_path is not None:
-            if not baseline_path.exists():
-                msg = f"Baseline file not found: {baseline_path}"
-                if args.json:
-                    print(json.dumps({"ok": False, "error": msg, "baseline": str(baseline_path)}, indent=2))
-                else:
-                    print(f"[ERROR] {msg}", file=sys.stderr)
-                return 1
-            try:
-                baseline_counts = _load_traps_baseline(baseline_path)
-            except (OSError, json.JSONDecodeError, ValueError) as exc:
-                msg = f"Failed to load baseline {baseline_path}: {exc}"
-                if args.json:
-                    print(json.dumps({"ok": False, "error": msg, "baseline": str(baseline_path)}, indent=2))
-                else:
-                    print(f"[ERROR] {msg}", file=sys.stderr)
-                return 1
-
-        active_baseline = write_baseline_path or baseline_path
-        excluded_scan_paths: Tuple[Path, ...] = (active_baseline,) if active_baseline is not None else ()
-        rig_defaults = _load_traps_rig_defaults(rig_dir)
-        discovered_regs, traps, total_scanned, all_violations, fingerprinted_violations = (
-            _run_traps_scan_with_rig(
-                args,
-                rig_dir,
-                reg_path,
-                rig_defaults,
-                excluded_scan_paths=excluded_scan_paths,
-            )
-        )
-
-        if write_baseline_path is not None:
-            payload = _write_traps_baseline(write_baseline_path, fingerprinted_violations)
-            if args.json:
-                report = {
-                    "ok": True,
-                    "registry": str(discovered_regs[0] if len(discovered_regs) == 1 else reg_path),
-                    "registries": [str(p) for p in discovered_regs],
-                    "active_traps": len(traps),
-                    "scanned_files": total_scanned,
-                    "baseline_written": str(write_baseline_path),
-                    "baselined_fingerprints": len(payload["entries"]),
-                    "baselined_violations": len(all_violations),
-                }
-                print(json.dumps(report, indent=2))
-                return 0
-            print(
-                f"[PASS] Wrote trap baseline ({len(all_violations)} violation(s) across "
-                f"{len(payload['entries'])} fingerprint(s)) to {write_baseline_path}"
-            )
-            return 0
-
-        suppressed_count = 0
-        if baseline_counts is not None:
-            remaining_budget = dict(baseline_counts)
-            excess_violations: List[Dict[str, Any]] = []
-            for viol, fp in fingerprinted_violations:
-                avail = remaining_budget.get(fp, 0)
-                if avail > 0:
-                    remaining_budget[fp] = avail - 1
-                    suppressed_count += 1
-                else:
-                    excess_violations.append(viol)
-            all_violations = excess_violations
-
-        if args.json:
-            report: Dict[str, Any] = {
-                "ok": len(all_violations) == 0,
-                "registry": str(discovered_regs[0] if len(discovered_regs) == 1 else reg_path),
-                "registries": [str(p) for p in discovered_regs],
-                "active_traps": len(traps),
-                "scanned_files": total_scanned,
-                "violations": all_violations,
-            }
-            if baseline_path is not None:
-                report["baseline"] = str(baseline_path)
-                report["suppressed_violations"] = suppressed_count
-            if not getattr(args, "staged", False):
-                _apply_zero_scanned_warning(report, total_scanned)
-            print(json.dumps(report, indent=2))
-            return 1 if all_violations else 0
-
-        if getattr(args, "staged", False) and total_scanned == 0:
-            print("[PASS] Scanned 0 staged file(s): zero violations.")
-            return 0
-        return _emit_scan_text_result(all_violations, total_scanned, len(traps), baseline_path, suppressed_count)
-
+        return _run_scan_cli(args, rig_dir, reg_path)
     if sub == "verify":
-        ok, errors, count = _traps_mod().verify_trap_fixtures(
-            reg_path,
-            include_candidates=bool(args.include_candidates),
-            require_prescriptive_on_promoted=True,
-        )
-        if args.json:
-            print(
-                json.dumps(
-                    {
-                        "ok": ok,
-                        "success": ok,
-                        "registry": str(reg_path),
-                        "verified_traps": count,
-                        "errors": errors,
-                    },
-                    indent=2,
-                )
-            )
-            return 0 if ok else 1
-        if not ok:
-            for err in errors:
-                print(f"[ERROR] {err}", file=sys.stderr)
-            return 1
-        print(f"[PASS] Verified {count} trap(s) in {reg_path}.")
-        return 0
-
+        return _run_verify_cli(args, reg_path)
     if sub == "seed":
-        seeded = _traps_mod().seed_starter_traps(
-            registry_path=reg_path,
-            pack=args.pack,
-            status=args.status,
-        )
-        if args.json:
-            print(
-                json.dumps(
-                    {
-                        "ok": True,
-                        "pack": args.pack,
-                        "status": args.status,
-                        "registry": str(reg_path),
-                        "seeded_count": len(seeded),
-                        "traps": seeded,
-                    },
-                    indent=2,
-                )
-            )
-        else:
-            print(
-                f"Seeded {len(seeded)} trap(s) from pack '{args.pack}' ({args.status}) into {reg_path}"
-            )
-        return 0
-
+        return _run_seed_cli(args, reg_path)
     if sub == "register":
-        entry = _traps_mod().register_trap(
-            domain=args.domain,
-            title=args.title,
-            pattern=args.pattern,
-            forbidden=args.forbidden if args.forbidden is not None else args.title,
-            source_trace=args.source_trace,
-            pos_fixture=args.positive_fixture,
-            neg_fixture=args.negative_fixture,
-            remediation=args.remediation or "",
-            status=args.status,
-            target_globs=args.target_globs,
-            match_mode=args.match_mode,
-            trap_id=args.id,
-            registry_path=reg_path,
-            enforce_prescriptive_remediation=(args.status == "promoted"),
-            ignore_comments=bool(getattr(args, "ignore_comments", False)),
-        )
-        dup_matches = _collect_duplicate_fixture_matches(
-            reg_path,
-            args.positive_fixture,
-            str(entry.get("trap_id") or entry.get("id") or ""),
-        )
-        if dup_matches:
-            entry["duplicate_matches"] = dup_matches
-            summary = ", ".join(f"{m['id']} ({m['title']})" for m in dup_matches)
-            print(
-                f"[WARN] Positive fixture also matched by existing active trap(s): {summary}",
-                file=sys.stderr,
-            )
-        print(json.dumps(entry, indent=2))
-        return 0
-
+        return _run_register_cli(args, reg_path)
     if sub == "promote":
-        if args.pattern is None and _entry_lacks_code_fixtures(reg_path, args.id):
-            raise ValueError(
-                f"Cannot promote harvested blocker {args.id}: explicit --pattern, --positive-fixture, --negative-fixture, and --remediation are required."
-            )
-        ok = _traps_mod().promote_trap(
-            trap_id=args.id,
-            registry_path=reg_path,
-            pattern=args.pattern,
-            pos_fixture=args.positive_fixture,
-            neg_fixture=args.negative_fixture,
-            remediation=args.remediation,
-            target_globs=args.target_globs,
-            match_mode=args.match_mode,
-            domain=args.domain,
-            title=args.title,
-            forbidden=args.forbidden,
-            enforce_prescriptive=True,
-        )
-        if not ok:
-            print(f"[ERROR] Trap {args.id} not found in {reg_path}", file=sys.stderr)
-            return 1
-        if getattr(args, "json", False):
-            print(json.dumps({"ok": True, "trap_id": args.id, "status": "promoted", "registry": str(reg_path)}, indent=2))
-        else:
-            print(f"Promoted trap {args.id} in {reg_path}")
-        return 0
-
+        return _run_promote_cli(args, reg_path)
     if sub == "dismiss":
-        ok = _traps_mod().dismiss_trap(
-            trap_id=args.id,
-            reason=args.reason,
-            registry_path=reg_path,
-        )
-        if not ok:
-            print(f"[ERROR] Trap {args.id} not found in {reg_path}", file=sys.stderr)
-            return 1
-        if getattr(args, "json", False):
-            print(json.dumps({"ok": True, "trap_id": args.id, "status": "dismissed", "registry": str(reg_path)}, indent=2))
-        else:
-            print(f"Dismissed trap {args.id} in {reg_path}")
-        return 0
-
+        return _run_dismiss_cli(args, reg_path)
     if sub == "freshness":
         return _run_freshness_cli(args, rig_dir)
-
     if sub == "verify-receipt":
         return _run_verify_receipt_cli(args)
-
     raise ValueError(f"Unknown traps subcommand: {sub}")
 
 __all__ = ["add_traps_parser", "run_traps_command", "validate_traps_cli_args"]

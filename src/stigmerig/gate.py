@@ -8,6 +8,8 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
+import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from stigmerig.rules import SCHEMA_VERSION
@@ -185,9 +187,11 @@ def _scan_texts_for_secrets(
     texts: Mapping[str, str],
     cfg: Mapping[str, Any],
     env_findings: Sequence[Dict[str, Any]],
+    *,
+    entropy: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Scan in-memory file contents once against secret patterns."""
-    from stigmerig.leaks import DEFAULT_SECRET_PATTERNS, SCANNABLE_EXTENSIONS
+    """Scan in-memory file contents once against secret patterns and optional entropy DLP."""
+    from stigmerig.leaks import DEFAULT_SECRET_PATTERNS, SCANNABLE_EXTENSIONS, find_entropy_findings
 
     extra = tuple(cfg.get("secrets", {}).get("extra_patterns", ()))
     patterns = (*DEFAULT_SECRET_PATTERNS, *extra)
@@ -200,6 +204,9 @@ def _scan_texts_for_secrets(
                 if pat.search(line_text):
                     out.append({"gate": "secrets", "path": rel, "line": line_no, "message": desc})
                     break
+        if entropy:
+            for hit in find_entropy_findings(rel, content):
+                out.append({"gate": "secrets", "path": rel, "line": hit["line"], "message": hit["description"]})
     return out
 
 
@@ -271,7 +278,13 @@ def _filter_unignored_env_warnings(ws_root: Path, warnings: Sequence[Mapping[str
     return [h for h in all_hits if str(h["path"]).replace("\\", "/").lstrip("/") in active]
 
 
-def _scan_full_secrets_and_traps(ws_root: Path, rig_dir: Path, cfg: Mapping[str, Any]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
+def _scan_full_secrets_and_traps(
+    ws_root: Path,
+    rig_dir: Path,
+    cfg: Mapping[str, Any],
+    *,
+    entropy: bool = False,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
     """Run full-tree gate secrets + cached traps scans via default_targets."""
     from stigmerig.leaks import run_secret_scan
     from stigmerig.traps_cli import _run_traps_scan_with_rig
@@ -284,6 +297,7 @@ def _scan_full_secrets_and_traps(ws_root: Path, rig_dir: Path, cfg: Mapping[str,
         extra_pruned_dirs=scan_cfg.get("exclude_dirs", ()),
         sentinel_files=scan_cfg.get("sentinel_files", ()),
         ignore_files=scan_cfg.get("ignore_files", ()),
+        entropy=entropy,
     )
     sec_viols = [{"gate": "secrets", "path": f.get("path", ""), "line": f.get("line", 1), "message": f.get("description", "secret")} for f in sec.get("findings", ())]
     sec_viols.extend(_filter_unignored_env_warnings(ws_root, sec.get("warnings", ())))
@@ -474,41 +488,277 @@ def _run_gate_git_failure(mode: str) -> Dict[str, Any]:
     return {"ok": False, "mode": mode, "scanned_files": 0, "gates": gates, "high_friction_matches": [], "violations": viol, "next_action": _next_gate_action(False, ())}
 
 
+def _emit_gate_tick(enabled: bool, idx: int, stage: str, t0: float) -> None:
+    if enabled:
+        ms = max(0.0, (time.perf_counter() - t0) * 1000.0)
+        print(f"[gate {idx}/4] {stage} ({ms:.1f}ms)", file=sys.stderr, flush=True)
+
+
+def _valid_gate_cache_entry(entry: Any, sha_hex: str, size_bytes: int) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("sha256") != sha_hex or entry.get("size") != size_bytes:
+        return False
+    if not isinstance(entry.get("trap_scanned"), bool):
+        return False
+    for key in ("secrets", "traps"):
+        rows = entry.get(key)
+        if not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows):
+            return False
+    return True
+
+
+def _resolve_gate_scan_cache_meta(
+    ws_root: Path,
+    resolved_rig: Path,
+    *,
+    entropy: bool = False,
+) -> tuple[Path, Dict[str, str]]:
+    from stigmerig import __version__
+    from stigmerig.traps_cache import compute_config_sha, compute_registry_sha
+    from stigmerig.traps_config import _load_traps_rig_defaults
+    from stigmerig.traps_engine import discover_repo_trap_registries
+
+    defaults = _load_traps_rig_defaults(resolved_rig)
+    reg_override = defaults.get("registry_path")
+    regs = [reg_override] if reg_override is not None and reg_override.exists() else discover_repo_trap_registries(ws_root, resolved_rig)
+    meta = {
+        "registry_sha": compute_registry_sha(regs),
+        "config_sha": compute_config_sha(resolved_rig),
+        "scanner_version": f"{__version__}:secrets+traps:entropy={int(bool(entropy))}",
+    }
+    return resolved_rig / "gate_scan_cache.json", meta
+
+
+def _partition_gate_cache_hits(
+    texts: Mapping[str, str],
+    cached: Mapping[str, Any],
+) -> tuple[Dict[str, tuple[str, int]], Dict[str, str], List[Dict[str, Any]], List[Dict[str, Any]], int, Dict[str, Any]]:
+    import hashlib
+
+    hashes: Dict[str, tuple[str, int]] = {}
+    miss_texts: Dict[str, str] = {}
+    sec_viols: List[Dict[str, Any]] = []
+    trap_viols: List[Dict[str, Any]] = []
+    scanned_n = 0
+    new_entries: Dict[str, Any] = {}
+    for rel, content in texts.items():
+        posix_rel = rel.replace("\\", "/")
+        raw_bytes = content.encode("utf-8", errors="ignore")
+        sha_hex = hashlib.sha256(raw_bytes).hexdigest()
+        size_b = len(raw_bytes)
+        hashes[rel] = (sha_hex, size_b)
+        entry = cached.get(posix_rel)
+        if _valid_gate_cache_entry(entry, sha_hex, size_b):
+            sec_viols.extend(entry["secrets"])
+            trap_viols.extend(entry["traps"])
+            if entry["trap_scanned"]:
+                scanned_n += 1
+            new_entries[posix_rel] = entry
+        else:
+            miss_texts[rel] = content
+    return hashes, miss_texts, sec_viols, trap_viols, scanned_n, new_entries
+
+
+def _persist_gate_miss_entries(
+    ws_root: Path,
+    cfg: Mapping[str, Any],
+    miss_texts: Mapping[str, str],
+    miss_results: tuple[List[Dict[str, Any]], List[Dict[str, Any]]],
+    hashes: Mapping[str, tuple[str, int]],
+    new_entries: Dict[str, Any],
+) -> None:
+    from stigmerig.traps_engine import DEFAULT_EXCLUDED_FILENAMES, POLYGLOT_EXTENSIONS
+
+    miss_sec, miss_trap = miss_results
+    sec_by_rel: Dict[str, List[Dict[str, Any]]] = {}
+    trap_by_rel: Dict[str, List[Dict[str, Any]]] = {}
+    for v in miss_sec:
+        sec_by_rel.setdefault(str(v.get("path", "")), []).append(v)
+    for v in miss_trap:
+        trap_by_rel.setdefault(str(v.get("path", "")), []).append(v)
+    rel_prefixes = tuple(str(p).strip().replace("\\", "/").strip("/") for p in cfg.get("scan", {}).get("exclude_rel_prefixes", ()) if str(p).strip())
+    excluded = set(DEFAULT_EXCLUDED_FILENAMES)
+    for rel in miss_texts:
+        posix_rel = rel.replace("\\", "/")
+        sha_hex, size_b = hashes[rel]
+        p = ws_root / rel
+        trap_ok = p.name not in excluded and p.suffix.lower() in POLYGLOT_EXTENSIONS and not any(posix_rel == pref or posix_rel.startswith(pref + "/") for pref in rel_prefixes)
+        new_entries[posix_rel] = {
+            "sha256": sha_hex,
+            "size": size_b,
+            "secrets": sec_by_rel.get(rel, []),
+            "traps": trap_by_rel.get(rel, []),
+            "trap_scanned": trap_ok,
+        }
+
+
+def _scan_miss_and_persist_cache(
+    ws_root: Path,
+    resolved_rig: Path,
+    cfg: Mapping[str, Any],
+    miss_bundle: tuple[Mapping[str, str], Mapping[str, tuple[str, int]], Dict[str, Any]],
+    cache_bundle: tuple[Path, Mapping[str, str], bool],
+    *,
+    entropy: bool = False,
+) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
+    from stigmerig.traps_cache import save_gate_scan_cache
+
+    miss_texts, hashes, new_entries = miss_bundle
+    cache_path, cache_meta, stale_keys = cache_bundle
+    miss_sec: List[Dict[str, Any]] = []
+    miss_trap: List[Dict[str, Any]] = []
+    miss_scanned = 0
+    if miss_texts:
+        miss_sec = _scan_texts_for_secrets(miss_texts, cfg, (), entropy=entropy)
+        miss_trap, miss_scanned = _scan_texts_for_traps(ws_root, resolved_rig, miss_texts, cfg)
+        _persist_gate_miss_entries(ws_root, cfg, miss_texts, (miss_sec, miss_trap), hashes, new_entries)
+    if miss_texts or stale_keys:
+        try:
+            save_gate_scan_cache(cache_path, cache_meta, new_entries)
+        except OSError:
+            pass
+    return miss_sec, miss_trap, miss_scanned
+
+
+def _run_gate_content_scans(
+    ws_root: Path,
+    resolved_rig: Path,
+    rel_paths: List[str],
+    cfg: Mapping[str, Any],
+    *,
+    opts: tuple[str, bool, bool],
+) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]], int, Optional[Dict[str, str]]]:
+    from stigmerig.traps_cache import load_gate_scan_cache
+
+    mode, progress, entropy = opts
+    t_s = time.perf_counter()
+    if mode == "full":
+        sec_viols, trap_viols, scanned_n = _scan_full_secrets_and_traps(ws_root, resolved_rig, cfg, entropy=entropy)
+        _emit_gate_tick(progress, 1, "secrets", t_s)
+        _emit_gate_tick(progress, 2, "traps", t_s)
+        return sec_viols, trap_viols, scanned_n, None
+    texts, env_viols = _read_candidate_texts(ws_root, rel_paths, cfg)
+    cache_path, cache_meta = _resolve_gate_scan_cache_meta(ws_root, resolved_rig, entropy=entropy)
+    cached = load_gate_scan_cache(cache_path, cache_meta["registry_sha"], cache_meta["config_sha"], cache_meta["scanner_version"])
+    hashes, miss_texts, hit_sec, hit_trap, hit_n, new_entries = _partition_gate_cache_hits(texts, cached)
+    stale_keys = set(cached.keys()) != set(new_entries.keys()) and not miss_texts
+    miss_sec, miss_trap, miss_n = _scan_miss_and_persist_cache(
+        ws_root, resolved_rig, cfg, (miss_texts, hashes, new_entries), (cache_path, cache_meta, stale_keys), entropy=entropy
+    )
+    _emit_gate_tick(progress, 1, "secrets", t_s)
+    _emit_gate_tick(progress, 2, "traps", t_s)
+    sec_viols = [*env_viols, *hit_sec, *miss_sec]
+    trap_viols = [*hit_trap, *miss_trap]
+    return sec_viols, trap_viols, max(hit_n + miss_n, len(texts)), texts
+
+
+def _run_policy_gate(resolved_rig: Path, enabled: bool) -> Optional[Mapping[str, Any]]:
+    if not enabled:
+        return None
+    from stigmerig.policy import validate_rig_policy
+
+    return validate_rig_policy(resolved_rig)
+
+
+def _build_policy_gate_payload(policy_res: Mapping[str, Any]) -> tuple[bool, Dict[str, Any], List[Dict[str, Any]]]:
+    status = str(policy_res.get("status") or "FAIL")
+    exit_code = int(policy_res.get("exit_code", 1))
+    policy_ok = (policy_res.get("ok") is True) and (status != "FAIL") and (exit_code == 0)
+    clean_issues: List[Dict[str, Any]] = []
+    viols: List[Dict[str, Any]] = []
+    for item in policy_res.get("issues") or ():
+        lvl = str(item.get("level") or "WARN")
+        code = str(item.get("code") or "policy_issue")
+        field = str(item.get("field") or "rig.json")
+        clean_issues.append({"level": lvl, "code": code, "field": field})
+        if lvl == "FAIL":
+            viols.append({"gate": "policy", "path": ".stigmerig/rig.json", "line": 1, "message": f"{code} ({field})"})
+    if not policy_ok and not viols:
+        viols.append({"gate": "policy", "path": ".stigmerig/rig.json", "line": 1, "message": "policy_check_failed (rig.json)"})
+    meta = {
+        "ok": policy_ok,
+        "status": status,
+        "exit_code": exit_code,
+        "rig_json": bool(policy_res.get("rig_json", False)),
+        "summary": dict(policy_res.get("summary") or {}),
+        "issues": clean_issues,
+    }
+    return policy_ok, meta, viols
+
+
+def _attach_policy_check(report: Dict[str, Any], policy_res: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    if policy_res is None:
+        return report
+    policy_ok, meta, p_viols = _build_policy_gate_payload(policy_res)
+    gates = dict(report.get("gates") or {})
+    gates["policy"] = policy_ok
+    viols = [*(report.get("violations") or ()), *p_viols]
+    ok = bool(report.get("ok", False)) and policy_ok
+    report["gates"] = gates
+    report["policy"] = meta
+    report["violations"] = viols
+    report["ok"] = ok
+    report["next_action"] = _next_gate_action(ok, list(report.get("high_friction_matches") or ()))
+    return report
+
+
+def _load_gate_cfg(
+    resolved_rig: Path,
+    mode: str,
+    policy_res: Optional[Mapping[str, Any]],
+) -> tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    from stigmerig.traps_config import load_rig_config
+
+    if policy_res is not None:
+        codes = {str(i.get("code") or "") for i in (policy_res.get("issues") or ())}
+        if not policy_res.get("rig_json") and (codes & {"policy_symlink_blocked", "invalid_rig_json"}):
+            return None, _attach_policy_check(_run_gate_clean_fast(resolved_rig, mode, None), policy_res)
+    try:
+        return load_rig_config(resolved_rig), None
+    except ValueError:
+        if policy_res is not None:
+            return None, _attach_policy_check(_run_gate_clean_fast(resolved_rig, mode, None), policy_res)
+        raise
+
+
 def run_gate(
     rig_dir: Path | str,
     *,
     mode: str = "changed",
     task_id: Optional[str] = None,
+    progress: bool = False,
+    entropy: bool = False,
+    policy_check: bool = False,
 ) -> Dict[str, Any]:
     """Run unified single-process StigmeRig gate and return structured truth table."""
     resolved_rig = Path(rig_dir).resolve()
     ws_root = resolved_rig.parent.resolve()
+    policy_res = _run_policy_gate(resolved_rig, policy_check)
     if mode != "full":
         rel_paths = _collect_mode_paths(ws_root, mode)
         if rel_paths is None:
-            return _run_gate_git_failure(mode)
+            return _attach_policy_check(_run_gate_git_failure(mode), policy_res)
         if not rel_paths:
-            return _run_gate_clean_fast(resolved_rig, mode, task_id)
+            return _attach_policy_check(_run_gate_clean_fast(resolved_rig, mode, task_id), policy_res)
     else:
         rel_paths = _collect_mode_paths(ws_root, "changed")
         if rel_paths is None:
-            return _run_gate_git_failure(mode)
+            return _attach_policy_check(_run_gate_git_failure(mode), policy_res)
 
-    from stigmerig.traps_config import load_rig_config
-
-    cfg = load_rig_config(resolved_rig)
+    cfg, early_fail = _load_gate_cfg(resolved_rig, mode, policy_res)
+    if early_fail is not None or cfg is None:
+        return early_fail  # type: ignore[return-value]
     task = _load_task_row(resolved_rig, task_id)
-    if mode == "full":
-        sec_viols, trap_viols, scanned_n = _scan_full_secrets_and_traps(ws_root, resolved_rig, cfg)
-        texts = None
-    else:
-        texts, env_viols = _read_candidate_texts(ws_root, rel_paths, cfg)
-        sec_viols = _scan_texts_for_secrets(texts, cfg, env_viols)
-        trap_viols, scanned_n = _scan_texts_for_traps(ws_root, resolved_rig, texts, cfg)
-        scanned_n = max(scanned_n, len(texts))
-
+    sec_viols, trap_viols, scanned_n, texts = _run_gate_content_scans(
+        ws_root, resolved_rig, rel_paths, cfg, opts=(mode, progress, entropy)
+    )
+    t_h = time.perf_counter()
     health_viols = _check_health_diff_gate(ws_root, cfg, None if mode == "full" else rel_paths, texts)
+    _emit_gate_tick(progress, 3, "health_diff", t_h)
+    t_l = time.perf_counter()
     lock_viols = _check_test_lock_gate(ws_root, mode, rel_paths, cfg, task)
+    _emit_gate_tick(progress, 4, "test_lock", t_l)
     friction_matches = _check_high_friction(rel_paths, cfg, task)
     all_viols = [*sec_viols, *trap_viols, *health_viols, *lock_viols]
     gates = {
@@ -519,7 +769,7 @@ def run_gate(
         "high_friction": not friction_matches,
     }
     ok = gates["secrets"] and gates["traps"] and gates["health_diff"] and gates["test_lock"]
-    return {
+    report = {
         "ok": ok,
         "mode": mode,
         "scanned_files": scanned_n,
@@ -528,6 +778,7 @@ def run_gate(
         "violations": all_viols,
         "next_action": _next_gate_action(ok, friction_matches),
     }
+    return _attach_policy_check(report, policy_res)
 
 
 def build_gate_receipt(
@@ -630,18 +881,77 @@ def add_gate_parser(subparsers: Any) -> argparse.ArgumentParser:
     p_gate.add_argument("--task", default=None, help="Optional task ID for test-lock and high-friction tag checks")
     p_gate.add_argument("--json", action="store_true", default=False, help="Emit structured JSON truth table")
     p_gate.add_argument("--compact", action="store_true", default=False, help="Emit single-line compact JSON (requires --json)")
+    p_gate.add_argument("--progress", action="store_true", default=False, help="Emit Doherty stage ticks to stderr without polluting JSON stdout")
+    p_gate.add_argument("--entropy", action="store_true", default=False, help="Enable opt-in Shannon-entropy DLP scanning (isolated cache key)")
+    p_gate.add_argument("--policy-check", action="store_true", default=False, dest="policy_check", help="Include read-only rig.json policy validation in gate verdict")
     return p_gate
 
 
+def _gate_cell_status(gates: Mapping[str, Any], report: Mapping[str, Any], name: str) -> str:
+    if name == "policy":
+        return str((report.get("policy") or {}).get("status") or ("PASS" if gates[name] else "FAIL"))
+    return "PASS" if gates[name] else ("WARN" if name == "high_friction" else "FAIL")
+
+
+_GATE_FIX_HINTS: tuple[tuple[str, str], ...] = (
+    ("secrets", "stigmerig secrets scan --entropy"),
+    ("traps", "stigmerig traps scan --changed"),
+    ("health_diff", "stigmerig health diff"),
+    ("test_lock", "stigmerig task list --json"),
+    ("policy", "stigmerig policy check --strict"),
+)
+
+
+def _suggest_gate_fix_command(report: Mapping[str, Any]) -> str:
+    gates = report.get("gates") or {}
+    for key, cmd in _GATE_FIX_HINTS:
+        if key in gates and not gates[key]:
+            return cmd
+    return "stigmerig gate --changed --json"
+
+
+def _clean_gate_line(text: Any) -> str:
+    import re
+
+    no_osc = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", str(text or ""))
+    no_csi = re.sub(r"(?:\x1b\[|\x9b)[0-9;?]*[ -/]*[@-~]", "", no_osc)
+    no_bidi = re.sub(r"[\u202a-\u202e\u2066-\u2069]", "", no_csi)
+    return re.sub(r"[\r\n\t\x00-\x1f\x7f-\x9f]+", " ", no_bidi).strip()
+
+
+def format_gate_blocked_cowan(report: Mapping[str, Any]) -> str:
+    """Render Cowan-capped (<=4 lines) blocked-gate summary with one copyable fix command."""
+    gates = report.get("gates") or {}
+    status = "PASS" if report.get("ok") else "FAIL"
+    all_keys = ("secrets", "traps", "health_diff", "test_lock", "high_friction", "policy")
+    keys = [k for k in all_keys if k in gates]
+    cells = " | ".join(f"{k}={_gate_cell_status(gates, report, k)}" for k in keys)
+    lines = [f"GATE [{status}] mode={_clean_gate_line(report.get('mode', 'changed'))} files={report.get('scanned_files', 0)}", f"  {cells}"]
+    violations = list(report.get("violations") or ())
+    if violations:
+        top = violations[0]
+        extra = f" (+{len(violations) - 1} more)" if len(violations) > 1 else ""
+        detail = _clean_gate_line(f"[{top.get('gate')}] {top.get('path')}:{top.get('line')} - {top.get('message')}{extra}")
+        lines.append(f"  {detail}")
+    if not report.get("ok"):
+        lines.append(f"  Fix: {_suggest_gate_fix_command(report)}")
+    else:
+        lines.append(f"  Next: {_clean_gate_line(report.get('next_action', 'ok'))}")
+    return "\n".join(lines[:4])
+
+
 def _format_gate_text(report: Mapping[str, Any]) -> str:
-    """Render concise human-readable 4-chunk truth table for `stigmerig gate`."""
+    """Render concise human-readable truth table for `stigmerig gate`."""
     gates = report["gates"]
     status = "PASS" if report["ok"] else "FAIL"
-    cells = " | ".join(f"{k}={'PASS' if gates[k] else ('WARN' if k == 'high_friction' else 'FAIL')}" for k in ("secrets", "traps", "health_diff", "test_lock", "high_friction"))
+    keys = ("secrets", "traps", "health_diff", "test_lock", "high_friction", "policy") if "policy" in gates else ("secrets", "traps", "health_diff", "test_lock", "high_friction")
+    cells = " | ".join(f"{k}={_gate_cell_status(gates, report, k)}" for k in keys)
     lines = [f"GATE [{status}] mode={report['mode']} files={report['scanned_files']}", f"  {cells}"]
     for v in report.get("violations", ())[:15]:
         lines.append(f"  [{v.get('gate')}] {v.get('path')}:{v.get('line')} - {v.get('message')}")
     lines.append(f"  Next: {report['next_action']}")
+    if not report["ok"]:
+        lines.append(f"  Fix: {_suggest_gate_fix_command(report)}")
     return "\n".join(lines)
 
 
@@ -654,7 +964,14 @@ def run_gate_command(args: argparse.Namespace, rig_dir: Path) -> int:
     if as_compact and not as_json:
         raise ValueError("--compact requires --json")
     mode = "staged" if getattr(args, "staged", False) else ("full" if getattr(args, "full", False) else "changed")
-    report = run_gate(rig_dir, mode=mode, task_id=getattr(args, "task", None))
+    report = run_gate(
+        rig_dir,
+        mode=mode,
+        task_id=getattr(args, "task", None),
+        progress=bool(getattr(args, "progress", False)),
+        entropy=bool(getattr(args, "entropy", False)),
+        policy_check=bool(getattr(args, "policy_check", False)),
+    )
     if as_json:
         print(json.dumps(report, separators=(",", ":")) if as_compact else json.dumps(report, indent=2))
     else:

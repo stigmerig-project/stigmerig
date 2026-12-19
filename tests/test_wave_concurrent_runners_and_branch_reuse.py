@@ -3,6 +3,8 @@
 from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import shutil
+import sqlite3
 import subprocess
 import threading
 from typing import Any, Callable
@@ -31,9 +33,9 @@ def _git(cwd: Path, *args: str) -> str:
     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
 
-@pytest.fixture
-def release_rig(tmp_path: Path) -> tuple[Path, str, StigmeRigDB, WorktreeManager]:
-    repo = tmp_path / "repo"
+@pytest.fixture(scope="module")
+def release_rig_template(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, str]:
+    repo = tmp_path_factory.mktemp("release_rig_tpl") / "repo"
     repo.mkdir()
     for cmd in (("init", "-b", "main"), ("config", "user.name", "Test"), ("config", "user.email", "t@local"), ("config", "commit.gpgsign", "false")):
         _git(repo, *cmd)
@@ -47,6 +49,18 @@ def release_rig(tmp_path: Path) -> tuple[Path, str, StigmeRigDB, WorktreeManager
     _git(repo, "commit", "-m", "init release/v1")
     db = StigmeRigDB(rig_dir=repo / ".stigmerig")
     db.init_rig(scaffold_icm=False)
+    for db_path in (db.queue_db_path, db.audit_db_path):
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+    return repo, main_sha
+
+
+@pytest.fixture
+def release_rig(tmp_path: Path, release_rig_template: tuple[Path, str]) -> tuple[Path, str, StigmeRigDB, WorktreeManager]:
+    tpl, main_sha = release_rig_template
+    repo = tmp_path / "repo"
+    shutil.copytree(tpl, repo)
+    db = StigmeRigDB(rig_dir=repo / ".stigmerig")
     return repo, main_sha, db, WorktreeManager(repo_root=repo, swarm_name="ReleaseSwarm")
 
 

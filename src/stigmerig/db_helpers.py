@@ -2,23 +2,37 @@
 
 from __future__ import annotations
 
-import datetime
+from contextlib import contextmanager
+from contextvars import ContextVar
 import fnmatch
 import hashlib
-import hmac
 import json
 import math
 import os
 import posixpath
 import re
 import stat
-import subprocess
-import tempfile
+import sys
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from stigmerig import __version__
-import stigmerig.traps as _traps_mod
+import stigmerig.traps_config as _traps_mod
+
+if TYPE_CHECKING:
+    import sqlite3
+
+_LAZY_STDLIB_MODULES: frozenset[str] = frozenset({"datetime", "hmac", "sqlite3", "subprocess", "tempfile"})
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_STDLIB_MODULES:
+        import importlib
+
+        mod = importlib.import_module(name)
+        globals()[name] = mod
+        return mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 GENESIS_HASH: str = "0" * 64
@@ -466,8 +480,13 @@ UTC_ISO_TIMESTAMP_PATTERN: re.Pattern[str] = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-
 def _is_canonical_utc_iso(value: str) -> bool:
     if not isinstance(value, str) or not UTC_ISO_TIMESTAMP_PATTERN.fullmatch(value):
         return False
+    import datetime
+
     try:
-        datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+        datetime.datetime(
+            int(value[0:4]), int(value[5:7]), int(value[8:10]),
+            int(value[11:13]), int(value[14:16]), int(value[17:19]),
+        )
     except ValueError:
         return False
     return True
@@ -538,6 +557,8 @@ def _canonicalize_rel_posix_path(raw_path: str) -> str:
 
 def _git_head_exists_or_error(root: Path) -> bool:
     """Return False only when git cleanly reports missing HEAD (unborn repo); fail closed otherwise."""
+    import subprocess
+
     clean_env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
     try:
         proc = subprocess.run(
@@ -628,6 +649,8 @@ def _validate_waiver_payback_title(raw_title: str) -> str:
         if days < 1 or days > 90:
             raise ValueError(f"--waiver-payback horizon {days}d exceeds 90d maximum")
     if date_m := re.search(r"@remove-when(?::|\s)+(\d{4}-\d{2}-\d{2})\b", title, re.IGNORECASE):
+        import datetime
+
         matched_horizon = True
         try:
             due = datetime.date.fromisoformat(date_m.group(1))
@@ -782,6 +805,44 @@ def _is_reparse_link(path: Path) -> bool:
     return stat.S_ISLNK(st.st_mode) or (getattr(st, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS)
 
 
+_MAX_TELEMETRY_FILE_BYTES: int = 1_048_576
+_MAX_RIG_JSON_BYTES: int = 2 * 1024 * 1024
+
+
+def _read_regular_nonlink_text(
+    path: Path,
+    rig_dir: Optional[Path] = None,
+    max_bytes: int = _MAX_TELEMETRY_FILE_BYTES,
+    *,
+    errors: str = "strict",
+) -> Optional[str]:
+    """Read a regular non-symlink file within max_bytes without following symlinks."""
+    if rig_dir is not None and _is_reparse_link(rig_dir):
+        return None
+    if _is_reparse_link(path) or not path.is_file():
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_size > max_bytes:
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            return None
+        return raw.decode("utf-8", errors=errors)
+    except (OSError, UnicodeDecodeError):
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def _check_safe_policy_file(path: Path, label: str) -> None:
     """Fail closed if a policy or lock file is a symlink or unreadable."""
     resolved_ancs = path.parents
@@ -841,6 +902,8 @@ def _verify_floor_sha256(chain_paths: Sequence[Path], floor_sha: Optional[str]) 
     _check_safe_policy_file(first, "policy floor layer")
     if not first.is_file():
         raise PermissionError(f"Policy floor layer not found: {first}")
+    import hmac
+
     actual_sha = hashlib.sha256(first.read_bytes()).hexdigest().lower()
     if not hmac.compare_digest(actual_sha, floor_sha):
         raise PermissionError(f"Policy floor_sha256 mismatch for {first.name}")
@@ -906,11 +969,11 @@ def _apply_monotonic_policy_layer(eff: Dict[str, Any], raw_layer: Mapping[str, A
 
 def _load_repo_codeowners(repo_root: Path) -> Tuple[Tuple[str, Tuple[str, ...]], ...]:
     """Parse the first non-symlink CODEOWNERS file found under repo_root."""
-    from stigmerig.rules import parse_codeowners
-
     for rel in _CODEOWNERS_CANDIDATES:
         cand = repo_root / rel
         if cand.is_file() and not _is_reparse_link(cand):
+            from stigmerig.rules import parse_codeowners
+
             return parse_codeowners(cand.read_text(encoding="utf-8", errors="replace"))
     return ()
 
@@ -987,3 +1050,539 @@ def resolve_verified_principal(
         if principal in (members or ()):
             groups.add(str(team_id))
     return principal, tuple(sorted(groups))
+
+
+def validate_usage_metrics(usage: Mapping[str, Any]) -> Dict[str, Any]:
+    """Validate optional provider-agnostic token, cost, and duration usage metrics."""
+    out: Dict[str, Any] = {
+        "tokens_in": 0,
+        "tokens_out": 0,
+        "model": None,
+        "cost_usd": None,
+        "duration_ms": None,
+        "agent": None,
+    }
+    for key in ("tokens_in", "tokens_out", "duration_ms"):
+        val = usage.get(key)
+        if val is None:
+            continue
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise ValueError(f"Invalid {key}: must be a non-negative integer")
+        out[key] = val
+    cost = usage.get("cost_usd")
+    if cost is not None:
+        if isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(cost) or cost < 0:
+            raise ValueError("Invalid cost_usd: must be a finite non-negative number")
+        out["cost_usd"] = round(float(cost), 6)
+    for key in ("model", "agent"):
+        val = usage.get(key)
+        if val is not None:
+            text = _validate_printable_str(val, key)
+            out[key] = text
+    return out
+
+
+TEAM_SLUG_PATTERN: re.Pattern[str] = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+
+
+def validate_team_slug(team: Any) -> str:
+    """Validate and normalize a tenant team slug (defaulting None to 'default')."""
+    if team is None:
+        return "default"
+    if not isinstance(team, str) or not TEAM_SLUG_PATTERN.fullmatch(team):
+        raise ValueError(f"Invalid team {team!r}: must match ^[a-z0-9][a-z0-9._-]{{0,63}}$")
+    return team
+
+
+def _has_rig_reparse_link(rig_dir: Path) -> bool:
+    """Return True if rig_dir or any existing parent (including above cwd) is a symlink or junction."""
+    abs_rig = Path(os.path.abspath(str(rig_dir)))
+    seen: set[Path] = set()
+    for base in (rig_dir, abs_rig):
+        for p in (base, *base.parents):
+            if p not in seen:
+                seen.add(p)
+                if _is_reparse_link(p):
+                    return True
+    return False
+
+
+def load_allowed_teams(rig_dir: Path) -> Optional[Tuple[str, ...]]:
+    """Load optional allowed_teams allowlist from rig.json (fail-closed; None means absent/unrestricted)."""
+    raw = _read_rig_json_strict(rig_dir)
+    if raw is None or "allowed_teams" not in raw or raw["allowed_teams"] is None:
+        return None
+    teams = raw["allowed_teams"]
+    if not isinstance(teams, list) or not teams:
+        raise ValueError("rig.json allowed_teams must be a non-empty list of team slugs")
+    return tuple(validate_team_slug(t) for t in teams)
+
+
+def compute_audit_merkle_root(entry_hashes: Sequence[str]) -> str:
+    """Compute deterministic pairwise SHA-256 binary Merkle root over audit entry hashes."""
+    if not entry_hashes:
+        return GENESIS_HASH
+    level = [str(h).lower() for h in entry_hashes]
+    while len(level) > 1:
+        if len(level) % 2 == 1:
+            level.append(level[-1])
+        next_level: List[str] = []
+        for idx in range(0, len(level), 2):
+            combined = f"{level[idx]}:{level[idx + 1]}".encode("utf-8")
+            next_level.append(hashlib.sha256(combined).hexdigest())
+        level = next_level
+    return level[0]
+
+
+_AUDIT_READ_CACHE: ContextVar[Optional[Dict[str, Tuple[Optional[Dict[str, Any]], bool, str]]]] = ContextVar(
+    "_stigmerig_audit_read_cache", default=None
+)
+
+
+@contextmanager
+def audit_read_cache():
+    """Scope a read-only audit snapshot cache per rig directory (nested-safe)."""
+    if _AUDIT_READ_CACHE.get() is not None:
+        yield
+        return
+    token = _AUDIT_READ_CACHE.set({})
+    try:
+        yield
+    finally:
+        _AUDIT_READ_CACHE.reset(token)
+
+
+def invalidate_audit_read_cache(rig_dir: Optional[Path] = None) -> None:
+    """Clear cached read-only audit snapshot for one rig (or all rigs when None)."""
+    cache = _AUDIT_READ_CACHE.get()
+    if cache is None:
+        return
+    if rig_dir is None:
+        cache.clear()
+        return
+    cache.pop(os.path.normcase(str(Path(rig_dir).resolve())), None)
+
+
+def open_sqlite_readonly(
+    db_path: Path,
+    rig_dir: Optional[Path] = None,
+    *,
+    timeout: float = 2.0,
+) -> sqlite3.Connection:
+    """Open a SQLite DB strictly read-only without creating -wal/-shm sidecars when absent."""
+    raw_db = Path(db_path)
+    if rig_dir is not None and _is_reparse_link(Path(rig_dir)):
+        raise PermissionError("Refusing symlink or junction rig directory")
+    if _is_reparse_link(raw_db):
+        raise PermissionError("Refusing symlink or junction database")
+    if not raw_db.is_file():
+        raise FileNotFoundError("Database file not found")
+    wal_path = raw_db.with_name(raw_db.name + "-wal")
+    shm_path = raw_db.with_name(raw_db.name + "-shm")
+    journal_path = raw_db.with_name(raw_db.name + "-journal")
+    if _is_reparse_link(wal_path) or _is_reparse_link(shm_path) or _is_reparse_link(journal_path):
+        raise PermissionError("Refusing symlink or junction SQLite sidecar")
+    suffix = "?mode=ro" if (wal_path.exists() or shm_path.exists() or journal_path.exists()) else "?mode=ro&immutable=1"
+    import sqlite3
+    from urllib.parse import quote
+
+    posix_db = raw_db.resolve().as_posix()
+    is_win_drive = len(posix_db) >= 3 and posix_db[0].isascii() and posix_db[0].isalpha() and posix_db[1:3] == ":/"
+    file_uri = f"file:///{posix_db[:2]}{quote(posix_db[2:], safe='/')}" if is_win_drive else f"file://{quote(posix_db, safe='/')}"
+    conn = sqlite3.connect(file_uri + suffix, uri=True, timeout=timeout)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _read_audit_snapshot_from_conn(conn: sqlite3.Connection) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+    """Read audit_log rows and sqlite_sequence inside one consistent read snapshot."""
+    tier_b_cols = ("timestamp", "task_id", "action", "agent", "verification_status", "payload_hash", "previous_hash")
+    conn.execute("BEGIN;")
+    try:
+        cur = conn.cursor()
+        master = cur.execute("SELECT type, sql FROM sqlite_master WHERE name='audit_log'").fetchone()
+        if not master or master["type"] != "table" or "VIRTUAL TABLE" in (master["sql"] or "").upper():
+            return ("audit_log table does not exist" if not master else "audit_log must be a base table"), None
+        cols = {r["name"] for r in cur.execute("PRAGMA table_info(audit_log)").fetchall()}
+        hash_col = "entry_hash" if "entry_hash" in cols else "hash"
+        is_tier_b = bool({c.lower() for c in cols} & TIER_B_AUDIT_MARKERS)
+        required = {"id", hash_col, *(tier_b_cols if is_tier_b else ("previous_hash",))}
+        if (is_tier_b and hash_col != "entry_hash") or not required.issubset(cols):
+            return "audit_log schema invalid", None
+        rows = [dict(r) for r in cur.execute("SELECT * FROM audit_log ORDER BY id ASC").fetchall()]
+        has_seq = cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'").fetchone()
+        seq_vals = [r["seq"] for r in cur.execute("SELECT seq FROM sqlite_sequence WHERE name='audit_log'").fetchall()] if has_seq else []
+        return None, {"master_sql": master["sql"] or "", "hash_col": hash_col, "is_tier_b": is_tier_b, "rows": rows, "seq_vals": seq_vals}
+    finally:
+        if conn.in_transaction:
+            conn.rollback()
+
+
+def read_audit_snapshot_readonly(rig_dir: Path) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+    """Open audit.db strictly read-only and read one consistent snapshot."""
+    raw_rig = Path(rig_dir)
+    conn = open_sqlite_readonly(raw_rig / "audit.db", raw_rig, timeout=2.0)
+    try:
+        return _read_audit_snapshot_from_conn(conn)
+    finally:
+        conn.close()
+
+
+def _verify_tier_b_audit_row(row: Mapping[str, Any], current_hash: Any) -> Optional[str]:
+    tier_b_cols = ("timestamp", "task_id", "action", "agent", "verification_status", "payload_hash", "previous_hash")
+    if not all(isinstance(row.get(c), str) for c in tier_b_cols):
+        return f"Invalid Tier B header column type at ID {row['id']}"
+    if not _is_canonical_utc_iso(row["timestamp"]):
+        return f"Invalid Tier B timestamp at ID {row['id']}"
+    header_err = _validate_audit_header_fields(row["task_id"], row["action"], row["agent"], row["verification_status"])
+    if header_err is not None:
+        return f"Invalid Tier B header at ID {row['id']}: {header_err}"
+    raw_header = (
+        f"{row['timestamp']}:{row['task_id']}:{row['action']}:"
+        f"{row['agent']}:{row['verification_status']}:{row['payload_hash']}:{row['previous_hash']}"
+    )
+    calculated_hash = hashlib.sha256(raw_header.encode("utf-8")).hexdigest()
+    if calculated_hash != current_hash:
+        return f"Hash mismatch at ID {row['id']}: calculated {calculated_hash}, stored {current_hash}"
+    if not isinstance(row.get("payload_hash"), str) or not SHA256_HEX_PATTERN.fullmatch(row["payload_hash"]):
+        return f"Invalid payload_hash format at ID {row['id']}"
+    return None
+
+
+def _verify_audit_row_link(
+    idx: int,
+    row: Mapping[str, Any],
+    prev_hash: Optional[str],
+    ctx: Tuple[str, bool, Tuple[Any, ...]],
+) -> Optional[str]:
+    hash_col, is_tier_b, allowed_genesis = ctx
+    if isinstance(row.get("id"), bool) or not isinstance(row.get("id"), int) or row.get("id") != idx + 1:
+        return f"Non-contiguous audit ID: expected {idx + 1}, got {row.get('id')!r}"
+    current_hash = row.get(hash_col)
+    previous_hash = row.get("previous_hash")
+    if idx == 0:
+        if previous_hash not in allowed_genesis:
+            return f"Hash break at genesis ID {row['id']}: expected genesis, got {previous_hash}"
+    elif not isinstance(previous_hash, str) or not SHA256_HEX_PATTERN.fullmatch(previous_hash):
+        return f"Invalid previous_hash format at ID {row['id']}"
+    elif previous_hash != prev_hash:
+        return f"Hash break at ID {row['id']}: expected previous {prev_hash}, got {previous_hash}"
+    if is_tier_b and (err := _verify_tier_b_audit_row(row, current_hash)) is not None:
+        return err
+    if not isinstance(current_hash, str) or not SHA256_HEX_PATTERN.fullmatch(current_hash):
+        return f"Invalid hash format at ID {row['id']}"
+    return None
+
+
+def _verify_audit_snapshot_rows(snap: Mapping[str, Any]) -> Tuple[bool, str]:
+    master_sql, hash_col, is_tier_b = snap["master_sql"], snap["hash_col"], snap["is_tier_b"]
+    rows, seq_vals = snap["rows"], snap["seq_vals"]
+    if len(seq_vals) > 1 or ("AUTOINCREMENT" in master_sql.upper() and rows and not seq_vals):
+        return False, "Audit sequence metadata corrupted"
+    if seq_vals and (isinstance(seq_vals[0], bool) or not isinstance(seq_vals[0], int) or seq_vals[0] < 1 or seq_vals[0] != len(rows)):
+        return False, f"Invalid or tampered audit sequence: seq={seq_vals[0]!r}, rows={len(rows)}"
+    if not rows:
+        return True, "Audit log is empty"
+    ctx: Tuple[str, bool, Tuple[Any, ...]] = (hash_col, is_tier_b, (GENESIS_HASH,) if is_tier_b else (GENESIS_HASH, None, ""))
+    prev_hash: Optional[str] = None
+    for i, row in enumerate(rows):
+        if (err := _verify_audit_row_link(i, row, prev_hash, ctx)) is not None:
+            return False, err
+        prev_hash = row.get(hash_col)
+    return True, f"Verified {len(rows)} audit entries with intact hash chain"
+
+
+def _build_audit_detailed_from_snapshot(
+    snap: Optional[Mapping[str, Any]],
+    min_entries: Optional[int],
+    chain_ok: bool,
+    msg: str,
+) -> Dict[str, Any]:
+    entries = 0
+    merkle_root = GENESIS_HASH
+    if chain_ok and snap is not None:
+        hcol = snap["hash_col"]
+        hashes = [str(r[hcol]) for r in snap["rows"]]
+        entries = len(hashes)
+        merkle_root = compute_audit_merkle_root(hashes)
+    if min_entries is None:
+        return {"ok": chain_ok, "entries": entries, "merkle_root": merkle_root, "message": msg}
+    min_ok = bool(chain_ok and entries >= min_entries)
+    if chain_ok and not min_ok:
+        msg = f"Audit entry count {entries} is below --min-entries {min_entries} (possible tail-truncation or rollback)"
+    return {
+        "ok": min_ok,
+        "chain_ok": chain_ok,
+        "entries": entries,
+        "min_entries": min_entries,
+        "min_entries_ok": min_ok,
+        "merkle_root": merkle_root,
+        "message": msg,
+    }
+
+
+def _sanitize_audit_label(raw: Any) -> str:
+    s = "".join(ch for ch in str(raw) if ch.isprintable() and ord(ch) >= 32 and ord(ch) != 127)
+    return s[:64] if s else "<redacted>"
+
+
+def _safe_iso_ts(raw: Any) -> Optional[str]:
+    s = str(raw).strip() if raw is not None else ""
+    return s if re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})", s) else None
+
+
+def _aggregate_audit_rows(
+    rows: Sequence[Any],
+    top_n: int,
+) -> Tuple[Optional[str], Optional[str], Dict[str, int], List[Dict[str, Any]]]:
+    action_counts: Dict[str, int] = {}
+    status_counts: Dict[str, int] = {}
+    first_ts: Optional[str] = None
+    last_ts: Optional[str] = None
+    for r in rows:
+        ts = _safe_iso_ts(r["timestamp"] if "timestamp" in r.keys() else None)
+        if ts is not None:
+            first_ts = ts if first_ts is None else first_ts
+            last_ts = ts
+        act = _sanitize_audit_label(r["action"] if "action" in r.keys() else "")
+        action_counts[act] = action_counts.get(act, 0) + 1
+        st_val = _sanitize_audit_label(r["verification_status"] if "verification_status" in r.keys() else "")
+        status_counts[st_val] = status_counts.get(st_val, 0) + 1
+    top_actions = [
+        {"action": k, "count": v}
+        for k, v in sorted(action_counts.items(), key=lambda pair: (-pair[1], pair[0]))[: max(0, top_n)]
+    ]
+    return first_ts, last_ts, dict(sorted(status_counts.items())), top_actions
+
+
+def is_audit_chain_monkeypatched() -> bool:
+    """Return True when StigmeRigDB audit read/verify hooks are monkeypatched."""
+    db_mod = sys.modules.get("stigmerig.db")
+    if db_mod is None:
+        return False
+    cls = getattr(db_mod, "StigmeRigDB", None)
+    base_verify = getattr(db_mod, "_BASE_VERIFY_AUDIT_CHAIN", None)
+    base_conn = getattr(db_mod, "_BASE_GET_AUDIT_CONN", None)
+    base_snap = getattr(db_mod, "_BASE_READ_AUDIT_SNAPSHOT", None)
+    if cls is None:
+        return False
+    if base_verify is not None and cls.verify_audit_chain is not base_verify:
+        return True
+    if base_conn is not None and cls.get_audit_conn is not base_conn:
+        return True
+    return base_snap is not None and cls._read_audit_snapshot is not base_snap
+
+
+def verify_audit_snapshot_readonly(
+    rig_dir: Path,
+    *,
+    use_cache: bool = True,
+) -> Tuple[Optional[Dict[str, Any]], bool, str]:
+    """Read and verify audit.db strictly read-only, reusing audit_read_cache when active."""
+    raw_rig = Path(rig_dir)
+    apath = raw_rig / "audit.db"
+    if _is_reparse_link(raw_rig) or _is_reparse_link(apath):
+        return None, False, "audit.db or rig dir is a symlink/junction"
+    if not apath.is_file():
+        return None, False, "audit.db does not exist"
+    cache = _AUDIT_READ_CACHE.get() if use_cache else None
+    key = os.path.normcase(str(raw_rig.resolve())) if cache is not None else ""
+    if cache is not None and key in cache:
+        return cache[key]
+    import sqlite3
+
+    try:
+        err, snap = read_audit_snapshot_readonly(raw_rig)
+    except PermissionError:
+        return None, False, "audit.db or rig dir is a symlink/junction"
+    except FileNotFoundError:
+        return None, False, "audit.db does not exist"
+    except (sqlite3.DatabaseError, OSError) as exc:
+        result: Tuple[Optional[Dict[str, Any]], bool, str] = (None, False, f"audit.db database error: {type(exc).__name__}")
+    else:
+        if err is not None or snap is None:
+            result = (None, False, err or "audit_log schema invalid")
+        else:
+            chain_ok, msg = _verify_audit_snapshot_rows(snap)
+            result = (snap, chain_ok, msg)
+    if cache is not None:
+        cache[key] = result
+    return result
+
+
+def _read_budget_rig_dict(raw_rig: Path, *, fail_closed: bool) -> Optional[Dict[str, Any]]:
+    cfg_path = raw_rig / "rig.json"
+    if fail_closed and (_is_reparse_link(raw_rig) or _is_reparse_link(cfg_path)):
+        raise PermissionError("rig.json or rig dir is a symlink/junction")
+    if not cfg_path.is_file():
+        if fail_closed:
+            try:
+                if not stat.S_ISREG(os.lstat(cfg_path).st_mode):
+                    raise ValueError("rig.json is not a regular file")
+            except FileNotFoundError:
+                return None
+        return None
+    text = _read_regular_nonlink_text(cfg_path, raw_rig)
+    if text is None:
+        if fail_closed:
+            raise ValueError("rig.json unreadable, oversized, or invalid UTF-8")
+        return None
+    try:
+        raw = json.loads(text)
+    except json.JSONDecodeError as exc:
+        if fail_closed:
+            raise ValueError(f"Invalid rig.json JSON: {exc}") from exc
+        return None
+    if not isinstance(raw, dict):
+        if fail_closed:
+            raise ValueError("rig.json root must be a JSON object")
+        return None
+    return raw
+
+
+def load_budget_envelope(rig_dir: Path, *, fail_closed: bool = False) -> Optional[Any]:
+    """Load optional budgets envelope from rig.json (returns None when absent)."""
+    raw = _read_budget_rig_dict(Path(rig_dir), fail_closed=fail_closed)
+    if raw is None or "budgets" not in raw or raw["budgets"] is None:
+        return None
+    b = raw["budgets"]
+    if not isinstance(b, dict):
+        raise ValueError("rig.json 'budgets' must be a JSON object")
+    from stigmerig.rules import BudgetEnvelope, _is_finite_number
+
+    warn_raw = 0.80 if b.get("warn_ratio") is None else b["warn_ratio"]
+    if not _is_finite_number(warn_raw):
+        raise ValueError("rig.json 'budgets.warn_ratio' must be a finite number")
+    return BudgetEnvelope(
+        max_tokens=b.get("max_tokens"),
+        max_usd=b.get("max_usd"),
+        warn_ratio=float(warn_raw),
+    )
+
+
+POLICY_TEMPLATES: Dict[str, Dict[str, Any]] = {
+    "solo": {"enforce_code_health": True},
+    "team": {
+        "enforce_code_health": True,
+        "max_pending_review": 3,
+        "allowed_teams": ["default"],
+    },
+    "enterprise": {
+        "enforce_code_health": True,
+        "max_pending_review": 3,
+        "allowed_teams": ["default"],
+        "budgets": {"max_tokens": 500000, "warn_ratio": 0.8},
+        "mcp": {"denied_tools": []},
+        "plan_review": {"independence_mode": "cross_model"},
+    },
+}
+
+
+def build_profile_rig_patch(profile: str) -> Dict[str, Any]:
+    """Return additive rig.json policy defaults for solo, team, or enterprise profiles."""
+    import copy
+
+    key = str(profile or "").strip().lower()
+    if key in POLICY_TEMPLATES:
+        return copy.deepcopy(POLICY_TEMPLATES[key])
+    raise ValueError(f"Unknown profile {profile!r}; expected one of: solo, team, enterprise")
+
+
+def merge_rig_profile_dict(existing: Mapping[str, Any], profile: str) -> Dict[str, Any]:
+    """Pure additive merge of a progressive profile patch onto an existing rig.json mapping."""
+    import copy
+
+    patch = build_profile_rig_patch(profile)
+    out = copy.deepcopy(dict(existing))
+    for k, v in patch.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            merged_sub = copy.deepcopy(v)
+            merged_sub.update(out[k])
+            out[k] = merged_sub
+        elif k not in out or k == "enforce_code_health":
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def _replace_with_windows_retry(tmp_name: str, path: Path) -> None:
+    """Replace destination path, retrying transient Windows sharing/access locks."""
+    import time
+
+    for attempt in range(8):
+        try:
+            os.replace(tmp_name, path)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == 7:
+                raise
+            time.sleep(0.01 * (attempt + 1))
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    """Write UTF-8 text atomically via sibling temp file and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if _is_reparse_link(path.parent) or _is_reparse_link(path):
+        raise ValueError(f"Refusing symlink or junction for atomic write: {path}")
+    import tempfile
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write(content)
+        if _is_reparse_link(path.parent) or _is_reparse_link(path):
+            raise ValueError(f"Refusing symlink or junction for atomic write: {path}")
+        _replace_with_windows_retry(tmp_name, path)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+
+
+def _read_rig_json_strict(rig_dir: Path) -> Optional[Dict[str, Any]]:
+    """Read rig.json strictly; return None only when absent, raise ValueError on any safety/parse defect."""
+    cfg_path = rig_dir / "rig.json"
+    if _has_rig_reparse_link(rig_dir) or _is_reparse_link(cfg_path):
+        raise ValueError(f"Refusing symlink or junction for rig.json: {cfg_path}")
+    try:
+        st = os.lstat(cfg_path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ValueError(f"Unreadable rig.json: {cfg_path}") from exc
+    if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"rig.json is not a regular file: {cfg_path}")
+    raw_text = _read_regular_nonlink_text(cfg_path, rig_dir, max_bytes=_MAX_RIG_JSON_BYTES)
+    if raw_text is None:
+        raise ValueError(f"Unreadable, oversized, or invalid UTF-8 rig.json: {cfg_path}")
+    try:
+        loaded = json.loads(raw_text)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"Invalid or deeply nested rig.json: {cfg_path}") from exc
+    if not isinstance(loaded, dict):
+        raise ValueError(f"rig.json root must be a JSON object: {cfg_path}")
+    return loaded
+
+
+def apply_rig_profile(rig_dir: Path, profile: str) -> Dict[str, Any]:
+    """Idempotently and atomically merge a progressive profile patch into <rig_dir>/rig.json."""
+    cfg_path = rig_dir / "rig.json"
+    existing = _read_rig_json_strict(rig_dir) or {}
+    try:
+        merged = merge_rig_profile_dict(existing, profile)
+        payload = json.dumps(merged, indent=2) + "\n"
+    except RecursionError as exc:
+        raise ValueError(f"Invalid deeply nested rig.json: {cfg_path}") from exc
+    atomic_write_text(cfg_path, payload)
+    return merged
+
+
+def load_require_distinct_model_family(rig_dir: Path) -> bool:
+    """Read optional opt-in require_distinct_model_family boolean from rig.json (fail-closed)."""
+    raw = _read_rig_json_strict(rig_dir)
+    if raw is None:
+        return False
+    val = raw.get("require_distinct_model_family", False)
+    if not isinstance(val, bool):
+        raise ValueError("rig.json 'require_distinct_model_family' must be a boolean")
+    return val
+
+

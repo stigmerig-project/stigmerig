@@ -110,14 +110,9 @@ def _rpc_call(
 
 
 def _init_temp_rig(tmp_path: Path) -> None:
-    subprocess.run(
-        [sys.executable, "-m", "stigmerig", "init", "--path", str(tmp_path / ".stigmerig")],
-        cwd=tmp_path,
-        check=True,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    )
+    from stigmerig import cli
+
+    assert cli.main(["init", "--path", str(tmp_path / ".stigmerig")]) == 0
     restricted_rig = tmp_path / "Restricted" / ".stigmerig"
     restricted_rig.mkdir(parents=True, exist_ok=True)
     (restricted_rig / "DO_NOT_READ_UNLESS_REQUESTED.md").write_text("# Restricted Sentinel\n", encoding="utf-8")
@@ -152,7 +147,7 @@ def _verify_handshake_and_tools(proc: subprocess.Popen[str], reader: _LineReader
     list_resp = _rpc_call(proc, reader, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
     assert "error" not in list_resp
     tools = list_resp["result"]["tools"]
-    assert len(tools) == 21
+    assert len(tools) == 34
     assert EXPECTED_TOOLS.issubset({tool["name"] for tool in tools})
 
 

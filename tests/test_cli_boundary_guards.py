@@ -19,6 +19,17 @@ def seeded_rig(tmp_path: Path) -> Path:
     return rig_dir
 
 
+@pytest.fixture(scope="module")
+def ro_seeded_rig(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    base = tmp_path_factory.mktemp("ro_boundary")
+    rig_dir = base / "ws" / ".stigmerig"
+    (base / "ws").mkdir()
+    (base / "ws" / "note.txt").write_text("artifact", encoding="utf-8")
+    assert main(["--rig-dir", str(rig_dir), "init", "--no-icm"]) == 0
+    assert main(["--rig-dir", str(rig_dir), "task", "create", "--id", "TSK-1", "--title", "Seed"]) == 0
+    return rig_dir
+
+
 def test_rig_dir_and_init_path_reject_blank_and_regular_files(
     seeded_rig: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -60,9 +71,9 @@ def test_rig_dir_and_init_path_reject_blank_and_regular_files(
     ["task", "done", "--id", "TSK-1", "--agent", "W", "--allow-self-approval", "--evidence", "note.txt", "--evidence", "  "],
 ])
 def test_validate_cli_args_rejects_blank_strings_and_malformed_parent(
-    seeded_rig: Path, argv: list[str], capsys: pytest.CaptureFixture[str]
+    ro_seeded_rig: Path, argv: list[str], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    full_argv = ["--rig-dir", str(seeded_rig), *argv]
+    full_argv = ["--rig-dir", str(ro_seeded_rig), *argv]
     with pytest.raises(ValueError):
         _validate_cli_args(build_parser().parse_args(full_argv))
     assert main(full_argv) == 1 and "[ERROR]" in capsys.readouterr().err

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 DEFAULT_SENTINEL_FILES: tuple[str, ...] = ("DO_NOT_READ_UNLESS_REQUESTED.md",)
 
@@ -23,6 +23,10 @@ class GuardConfig:
     allowed_rigs: frozenset[str]
     blocked_dirs: frozenset[str]
     sentinel_files: tuple[str, ...] = DEFAULT_SENTINEL_FILES
+    allowed_tools: Optional[frozenset[str]] = None
+    denied_tools: frozenset[str] = frozenset()
+    role_tool_allowlists: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    audit_rbac: bool = False
 
 
 def _norm_key(path: Path) -> str:
@@ -62,15 +66,17 @@ def _check_ancestor_sentinels(
     sentinel_files: tuple[str, ...],
     raw_path: str,
 ) -> None:
-    """Walk resolved directories up to root and block if any sentinel file exists."""
+    """Walk resolved directories up to and including root; block if any sentinel exists."""
     if not sentinel_files:
         return
     cur = resolved
-    while cur != root and cur.is_relative_to(root):
+    while cur.is_relative_to(root):
         if cur.is_dir():
             for sentinel in sentinel_files:
-                if (cur / sentinel).exists():
+                if os.path.lexists(cur / sentinel):
                     raise AirgapViolation(f"Path guarded by sentinel '{sentinel}': {raw_path}")
+        if cur == root:
+            break
         cur = cur.parent
 
 
@@ -102,20 +108,41 @@ def _resolve_contained(
 
 def _parse_rig_str_list(raw: Any, label: str) -> list[str]:
     """Validate an optional JSON list of non-empty strings inside rig.json."""
-    if raw is None:
-        return []
-    if not isinstance(raw, list) or any(not isinstance(item, str) for item in raw):
-        raise AirgapViolation(f"rig.json '{label}' must be a list of strings")
-    return [item.strip() for item in raw if item.strip()]
+    from stigmerig.traps_config import _parse_mcp_str_list
+
+    try:
+        return _parse_mcp_str_list(raw, label)
+    except ValueError as exc:
+        raise AirgapViolation(str(exc)) from exc
 
 
-def _read_rig_mcp_settings(root: Path) -> tuple[frozenset[str], tuple[str, ...]]:
-    """Read optional mcp.blocked_dirs and mcp.sentinel_files from <root>/.stigmerig/rig.json."""
-    rig_json = root / ".stigmerig" / "rig.json"
-    if rig_json.is_symlink():
-        raise AirgapViolation(f"Symlinked rig.json is not allowed: {rig_json}")
+def _parse_role_allowlists(raw: Any) -> dict[str, frozenset[str]]:
+    """Validate optional mcp.roles mapping of role name to allowed tool names."""
+    from stigmerig.traps_config import _parse_mcp_role_allowlists
+
+    try:
+        return _parse_mcp_role_allowlists(raw)
+    except ValueError as exc:
+        raise AirgapViolation(str(exc)) from exc
+
+
+def _read_rig_mcp_policy(root: Path, rig_json_path: Optional[Path] = None) -> dict[str, Any]:
+    """Read optional mcp containment and RBAC policy from rig.json."""
+    from stigmerig.db_helpers import _is_reparse_link
+
+    defaults: dict[str, Any] = {
+        "blocked_dirs": frozenset(),
+        "sentinel_files": DEFAULT_SENTINEL_FILES,
+        "allowed_tools": None,
+        "denied_tools": frozenset(),
+        "role_tool_allowlists": {},
+        "audit_rbac": False,
+    }
+    rig_json = Path(rig_json_path) if rig_json_path is not None else (root / ".stigmerig" / "rig.json")
+    if _is_reparse_link(rig_json.parent) or _is_reparse_link(rig_json):
+        raise AirgapViolation(f"Symlinked or junctioned rig.json is not allowed: {rig_json}")
     if not rig_json.exists():
-        return frozenset(), DEFAULT_SENTINEL_FILES
+        return defaults
     if not rig_json.is_file():
         raise AirgapViolation(f"Invalid rig.json path: {rig_json}")
     try:
@@ -126,25 +153,98 @@ def _read_rig_mcp_settings(root: Path) -> tuple[frozenset[str], tuple[str, ...]]
         raise AirgapViolation("rig.json root must be a JSON object")
     mcp_cfg = data.get("mcp")
     if mcp_cfg is None:
-        return frozenset(), DEFAULT_SENTINEL_FILES
+        return defaults
     if not isinstance(mcp_cfg, dict):
         raise AirgapViolation("rig.json 'mcp' must be a JSON object")
 
     blocked = frozenset(item.casefold() for item in _parse_rig_str_list(mcp_cfg.get("blocked_dirs"), "mcp.blocked_dirs"))
     custom_sentinels = _parse_rig_str_list(mcp_cfg.get("sentinel_files"), "mcp.sentinel_files")
-    sentinels = tuple(dict.fromkeys([*DEFAULT_SENTINEL_FILES, *custom_sentinels]))
-    return blocked, sentinels
+    allowed_raw = mcp_cfg.get("allowed_tools")
+    allowed_tools = None if allowed_raw is None else frozenset(_parse_rig_str_list(allowed_raw, "mcp.allowed_tools"))
+    denied_tools = frozenset(_parse_rig_str_list(mcp_cfg.get("denied_tools"), "mcp.denied_tools"))
+    audit_rbac = mcp_cfg.get("audit_rbac", False)
+    if not isinstance(audit_rbac, bool):
+        raise AirgapViolation("rig.json 'mcp.audit_rbac' must be a boolean")
+    return {
+        "blocked_dirs": blocked,
+        "sentinel_files": tuple(dict.fromkeys([*DEFAULT_SENTINEL_FILES, *custom_sentinels])),
+        "allowed_tools": allowed_tools,
+        "denied_tools": denied_tools,
+        "role_tool_allowlists": _parse_role_allowlists(mcp_cfg.get("roles")),
+        "audit_rbac": audit_rbac,
+    }
 
 
-def load_guard_config(root: str | Path, allow_rigs: Sequence[str] = ()) -> GuardConfig:
+def _read_rig_mcp_settings(root: Path) -> tuple[frozenset[str], tuple[str, ...]]:
+    """Read optional mcp.blocked_dirs and mcp.sentinel_files from <root>/.stigmerig/rig.json."""
+    pol = _read_rig_mcp_policy(root)
+    return pol["blocked_dirs"], pol["sentinel_files"]
+
+
+def evaluate_tool_access(
+    config: GuardConfig,
+    tool_name: str,
+    *,
+    role: Optional[str] = None,
+) -> tuple[bool, str]:
+    """Return (allowed, stable_reason_code) without leaking policy contents or arguments."""
+    if not isinstance(tool_name, str) or not tool_name.strip():
+        return False, "invalid_tool_name"
+    if tool_name in config.denied_tools:
+        return False, "denied_tool"
+    if config.allowed_tools is not None and tool_name not in config.allowed_tools:
+        return False, "not_in_allowed_tools"
+    if config.role_tool_allowlists:
+        if role is None or not isinstance(role, str) or not role.strip():
+            return False, "role_required"
+        clean_role = role.strip()
+        if clean_role not in config.role_tool_allowlists:
+            return False, "unknown_role"
+        if tool_name not in config.role_tool_allowlists[clean_role]:
+            return False, "role_not_permitted"
+    return True, "allowed"
+
+
+def validate_tool_access(
+    config: GuardConfig,
+    tool_name: str,
+    *,
+    role: Optional[str] = None,
+) -> None:
+    """Fail closed when tool_name violates denied_tools, allowed_tools, or role RBAC allowlists."""
+    ok, reason = evaluate_tool_access(config, tool_name, role=role)
+    if ok:
+        return
+    clean_role = role.strip() if isinstance(role, str) else ""
+    msgs = {
+        "invalid_tool_name": "tool_name must be a non-empty string",
+        "denied_tool": f"MCP tool '{tool_name}' is denied by policy",
+        "not_in_allowed_tools": f"MCP tool '{tool_name}' is not in mcp.allowed_tools",
+        "role_required": "STIGMERIG_MCP_ROLE is required when mcp.roles is configured",
+        "unknown_role": f"Unknown MCP role '{clean_role}'",
+        "role_not_permitted": f"MCP tool '{tool_name}' is not permitted for role '{clean_role}'",
+    }
+    raise AirgapViolation(msgs.get(reason, f"MCP access denied ({reason})"))
+
+
+def load_guard_config(
+    root: str | Path,
+    allow_rigs: Sequence[str] = (),
+    *,
+    rig_json_path: Optional[Path] = None,
+) -> GuardConfig:
     """Build a GuardConfig from a containment root, rig.json policy, and --allow-rig list."""
     resolved_root = Path(root).resolve()
-    blocked_dirs, sentinel_files = _read_rig_mcp_settings(resolved_root)
+    pol = _read_rig_mcp_policy(resolved_root, rig_json_path=rig_json_path)
     base_cfg = GuardConfig(
         root=resolved_root,
         allowed_rigs=frozenset({_norm_key(resolved_root / ".stigmerig")}),
-        blocked_dirs=blocked_dirs,
-        sentinel_files=sentinel_files,
+        blocked_dirs=pol["blocked_dirs"],
+        sentinel_files=pol["sentinel_files"],
+        allowed_tools=pol["allowed_tools"],
+        denied_tools=pol["denied_tools"],
+        role_tool_allowlists=pol["role_tool_allowlists"],
+        audit_rbac=pol["audit_rbac"],
     )
     allowed = set(base_cfg.allowed_rigs)
     for rel_rig in allow_rigs:
@@ -153,8 +253,12 @@ def load_guard_config(root: str | Path, allow_rigs: Sequence[str] = ()) -> Guard
     return GuardConfig(
         root=resolved_root,
         allowed_rigs=frozenset(allowed),
-        blocked_dirs=blocked_dirs,
-        sentinel_files=sentinel_files,
+        blocked_dirs=pol["blocked_dirs"],
+        sentinel_files=pol["sentinel_files"],
+        allowed_tools=pol["allowed_tools"],
+        denied_tools=pol["denied_tools"],
+        role_tool_allowlists=pol["role_tool_allowlists"],
+        audit_rbac=pol["audit_rbac"],
     )
 
 

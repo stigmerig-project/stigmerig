@@ -68,7 +68,7 @@ def _start_ui(
 ) -> tuple[Any, int, threading.Thread]:
     srv = create_ui_server(rig_dir=rig_dir, port=0, hooks=hooks, control_token=control_token)
     port = int(srv.server_address[1])
-    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thr.start()
     return srv, port, thr
 
@@ -295,6 +295,7 @@ def test_ui_server_post_guards_mutations_and_path_traversal(tmp_path: Path) -> N
         _stop_ui(srv, thr)
 
 
+@pytest.mark.serial
 def test_ui_lifecycle_probe_and_warm_hook_benchmark(tmp_path: Path) -> None:
     """In-process probe <= 50ms and warm subprocess --ensure --hook <= 300ms."""
     import os

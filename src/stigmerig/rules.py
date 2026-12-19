@@ -5,7 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 import datetime
 import fnmatch
+import math
 import re
+import unicodedata
 from typing import Any, Mapping, Optional, Sequence
 
 SCHEMA_VERSION: int = 1
@@ -312,7 +314,8 @@ def _latest_matching_precedent(
     ]
     if not matched:
         return None
-    matched.sort(key=lambda p: str(p.get("created_at") or ""))
+    epoch_min = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
+    matched.sort(key=lambda p: _parse_iso_utc(p.get("created_at")) or epoch_min)
     return matched[-1]
 
 
@@ -362,3 +365,125 @@ def resolve_escalation_band(
         return "ask_human"
     owners = match_codeowners(query.scope_path, query.codeowners_rules)
     return "delegated_auto" if _is_delegation_valid(latest, owners, effective_policy) else "ask_human"
+
+
+@dataclass(frozen=True)
+class BudgetEnvelope:
+    """Optional token and USD cost budget limits with warning downgrade ratio."""
+
+    max_tokens: Optional[int] = None
+    max_usd: Optional[float] = None
+    warn_ratio: float = 0.80
+
+
+@dataclass(frozen=True)
+class BudgetVerdict:
+    """Deterministic budget gate verdict for autonomous agent sessions."""
+
+    status: str
+    recommended_action: str
+    token_ratio: float
+    cost_ratio: float
+    reason: str
+
+
+def _is_finite_number(val: Any) -> bool:
+    return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(val)
+
+
+def _validate_budget_inputs(spent_tokens: int, spent_usd: float, envelope: BudgetEnvelope) -> None:
+    if isinstance(spent_tokens, bool) or not isinstance(spent_tokens, int) or spent_tokens < 0:
+        raise ValueError("spent_tokens must be a non-negative integer")
+    if not _is_finite_number(spent_usd) or spent_usd < 0:
+        raise ValueError("spent_usd must be a finite non-negative number")
+    if not _is_finite_number(envelope.warn_ratio) or not (0.0 < envelope.warn_ratio < 1.0):
+        raise ValueError("envelope.warn_ratio must be strictly between 0.0 and 1.0")
+    if envelope.max_tokens is not None and (isinstance(envelope.max_tokens, bool) or not isinstance(envelope.max_tokens, int) or envelope.max_tokens <= 0):
+        raise ValueError("envelope.max_tokens must be a positive integer")
+    if envelope.max_usd is not None and (not _is_finite_number(envelope.max_usd) or envelope.max_usd <= 0):
+        raise ValueError("envelope.max_usd must be a finite positive number")
+
+
+def evaluate_budget_envelope(spent_tokens: int, spent_usd: float, envelope: BudgetEnvelope) -> BudgetVerdict:
+    """Evaluate token and USD spend against a BudgetEnvelope (warn -> downgrade, >=1.0 -> halt)."""
+    _validate_budget_inputs(spent_tokens, spent_usd, envelope)
+    token_ratio = round(spent_tokens / envelope.max_tokens, 4) if envelope.max_tokens is not None else 0.0
+    cost_ratio = round(float(spent_usd) / float(envelope.max_usd), 4) if envelope.max_usd is not None else 0.0
+    peak = max(token_ratio, cost_ratio)
+    if peak >= 1.0:
+        return BudgetVerdict(
+            status="halt",
+            recommended_action="halt_circuit_breaker",
+            token_ratio=token_ratio,
+            cost_ratio=cost_ratio,
+            reason=f"Budget ceiling reached (peak_ratio={peak:.4f} >= 1.0)",
+        )
+    if peak >= envelope.warn_ratio:
+        return BudgetVerdict(
+            status="downgrade",
+            recommended_action="downgrade_model",
+            token_ratio=token_ratio,
+            cost_ratio=cost_ratio,
+            reason=f"Budget warning threshold reached (peak_ratio={peak:.4f} >= {envelope.warn_ratio:.2f})",
+        )
+    return BudgetVerdict(
+        status="ok",
+        recommended_action="proceed",
+        token_ratio=token_ratio,
+        cost_ratio=cost_ratio,
+        reason="Spend within budget envelope",
+    )
+
+
+_ZERO_WIDTH_RE: re.Pattern[str] = re.compile(r"[\u200b\u200c\u200d\ufeff]+")
+_MODEL_TOKEN_SPLIT_RE: re.Pattern[str] = re.compile(r"[\s\-_.]+")
+_MODEL_FAMILY_ALIASES: Mapping[str, str] = {
+    "case_a_l4_western_moe": "openai",
+    "case-a-l4-western-moe": "openai",
+}
+_MODEL_FAMILY_TOKENS: tuple[tuple[str, frozenset[str]], ...] = (
+    ("gemini", frozenset({"gemini"})),
+    ("claude", frozenset({"claude", "opus", "sonnet", "haiku"})),
+    ("openai", frozenset({"gpt", "o1", "o3", "o4", "codex", "chatgpt", "openai"})),
+    ("qwen", frozenset({"qwen", "qwq"})),
+    ("llama", frozenset({"llama"})),
+    ("phi", frozenset({"phi"})),
+    ("deepseek", frozenset({"deepseek"})),
+    ("mistral", frozenset({"mistral", "mixtral", "codestral"})),
+    ("gemma", frozenset({"gemma"})),
+)
+
+
+def classify_model_family(model_id: Optional[str]) -> str:
+    """Map provider-prefixed model identifiers to a canonical model family or 'unknown'."""
+    if not isinstance(model_id, str):
+        return "unknown"
+    nfkc = unicodedata.normalize("NFKC", model_id)
+    cleaned = "".join(ch for ch in nfkc if unicodedata.category(ch) not in ("Cf", "Mn"))
+    norm = _ZERO_WIDTH_RE.sub("", cleaned).strip().casefold()
+    if not norm:
+        return "unknown"
+    if norm in _MODEL_FAMILY_ALIASES:
+        return _MODEL_FAMILY_ALIASES[norm]
+    segments = [seg for seg in re.split(r"[/:]", norm) if seg]
+    for seg in reversed(segments):
+        if seg in _MODEL_FAMILY_ALIASES:
+            return _MODEL_FAMILY_ALIASES[seg]
+        tokens = set(_MODEL_TOKEN_SPLIT_RE.split(seg))
+        for family, keys in _MODEL_FAMILY_TOKENS:
+            if any(tok in keys or (family != "phi" and any(tok.startswith(k) for k in keys if len(k) >= 3)) for tok in tokens):
+                return family
+    return "unknown"
+
+
+def check_distinct_model_family(author_model: Optional[str], verifier_model: Optional[str]) -> tuple[bool, str]:
+    """Fail closed when either model family is unknown or both resolve to the same family."""
+    a_fam = classify_model_family(author_model)
+    v_fam = classify_model_family(verifier_model)
+    if a_fam == "unknown":
+        return False, f"Author model family is unknown ({author_model!r}); distinct model family required"
+    if v_fam == "unknown":
+        return False, f"Verifier model family is unknown ({verifier_model!r}); distinct model family required"
+    if a_fam == v_fam:
+        return False, f"Cross-model independence violated: author ({a_fam}) and verifier ({v_fam}) share model family"
+    return True, f"Distinct model families verified: {a_fam} vs {v_fam}"

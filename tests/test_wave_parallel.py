@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import threading
 
@@ -12,18 +13,25 @@ from stigmerig.telemetry import TelemetryExporter
 from stigmerig.wave import WaveRunner, WorktreeManager
 
 
+@pytest.fixture(scope="module")
+def _rig_repo_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    tmpl = tmp_path_factory.mktemp("wave_parallel_tmpl") / "repo"
+    tmpl.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=tmpl, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=tmpl, check=True)
+    subprocess.run(["git", "config", "user.email", "test@local"], cwd=tmpl, check=True)
+    (tmpl / "shared.txt").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "add", "shared.txt"], cwd=tmpl, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=tmpl, check=True, capture_output=True)
+    StigmeRigDB(rig_dir=tmpl / ".stigmerig").init_rig(scaffold_icm=False)
+    return tmpl
+
+
 @pytest.fixture
-def rig_repo(tmp_path: Path):
+def rig_repo(tmp_path: Path, _rig_repo_template: Path):
     repo = tmp_path / "repo"
-    repo.mkdir()
-    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
-    subprocess.run(["git", "config", "user.email", "test@local"], cwd=repo, check=True)
-    (repo / "shared.txt").write_text("base\n", encoding="utf-8")
-    subprocess.run(["git", "add", "shared.txt"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    shutil.copytree(_rig_repo_template, repo, symlinks=True)
     db = StigmeRigDB(rig_dir=repo / ".stigmerig")
-    db.init_rig(scaffold_icm=False)
     wt_mgr = WorktreeManager(repo_root=repo)
     return repo, db, wt_mgr, WaveRunner(db=db, worktree_mgr=wt_mgr)
 

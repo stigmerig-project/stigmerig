@@ -105,12 +105,17 @@ def _load_bundled_skill_files(skill_name: str) -> Dict[str, bytes]:
 
 def _resolve_target_root(repo_root: Path, client: str, scope: str) -> Path:
     """Resolve safe skill root directory for antigravity or claude."""
-    if scope == "user":
-        base = Path.home().resolve()
-    else:
-        base = repo_root.resolve()
+    base = Path.home().resolve() if scope == "user" else repo_root.resolve()
     rel = INSTALLABLE_CLIENTS[client]["rel_dir"]
-    target = (base / rel).resolve()
+    raw_target = base / rel
+    check = raw_target
+    while True:
+        if _is_link(check):
+            raise ValueError(f"Refusing symlink or junction skill root: {check}")
+        if check == base or check.parent == check:
+            break
+        check = check.parent
+    target = raw_target.resolve()
     if not target.is_relative_to(base):
         raise ValueError(f"Unsafe target directory outside {base}: {target}")
     return target
@@ -169,32 +174,70 @@ def _select_clients(scan: Dict[str, Any], harness: str, scope: str) -> List[str]
     return ["antigravity"] if scope == "project" else ["antigravity"]
 
 
-def _inspect_one_skill(skill_root: Path, skill_name: str, version: str) -> Dict[str, Any]:
+def _extract_stamp_version(text: str) -> Optional[str]:
+    """Extract stamped installed version string from a SKILL.md if present."""
+    fm_match = _FM_CLOSE_RE.match(text)
+    if not fm_match:
+        return None
+    rest = text[fm_match.end() :].replace("\r\n", "\n")
+    lines = rest.splitlines()
+    if not lines:
+        return None
+    m = _STAMP_RE.match(lines[0].strip())
+    return m.group(2) if m else None
+
+
+def _guard_skill_path(path: Path, skill_root: Path, root_verified: bool) -> None:
+    """Reject symlink/junction targets and intermediate segments inside skill_root."""
+    if not root_verified:
+        _assert_safe_path(path, skill_root)
+        return
+    if ".." in path.parts:
+        raise ValueError(f"Unsafe traversal segment in skill path: {path}")
+    cur = path
+    while cur != skill_root and cur.parent != cur:
+        if _is_link(cur):
+            raise ValueError(f"Refusing symlink or junction path: {cur}")
+        cur = cur.parent
+    if cur != skill_root:
+        raise ValueError(f"Unsafe skill path outside root: {path}")
+    if _is_link(skill_root):
+        raise ValueError(f"Refusing symlink or junction path: {skill_root}")
+
+
+def _inspect_one_skill(
+    skill_root: Path,
+    skill_name: str,
+    version: str,
+    *,
+    expected: Optional[Dict[str, bytes]] = None,
+    root_verified: bool = False,
+) -> Dict[str, Any]:
     """Inspect installed skill files against bundled package contents."""
-    expected = _load_bundled_skill_files(skill_name)
+    bundle = expected if expected is not None else _load_bundled_skill_files(skill_name)
     skill_dir = skill_root / skill_name
-    _assert_safe_path(skill_dir, skill_root)
+    _guard_skill_path(skill_dir, skill_root, root_verified)
     if not skill_dir.exists():
-        return {"skill": skill_name, "path": str(skill_dir), "status": "missing"}
+        return {"skill": skill_name, "path": str(skill_dir), "status": "missing", "installed_version": None, "bundled_version": version}
     skill_md = skill_dir / "SKILL.md"
-    _assert_safe_path(skill_md, skill_root)
+    _guard_skill_path(skill_md, skill_root, root_verified)
     if not skill_md.is_file():
-        return {"skill": skill_name, "path": str(skill_dir), "status": "modified"}
+        return {"skill": skill_name, "path": str(skill_dir), "status": "modified", "installed_version": None, "bundled_version": version}
 
-    md_status = _verify_stamped_markdown(skill_md.read_text(encoding="utf-8"), expected["SKILL.md"])
+    raw_md = skill_md.read_text(encoding="utf-8")
+    installed_ver = _extract_stamp_version(raw_md)
+    md_status = _verify_stamped_markdown(raw_md, bundle["SKILL.md"])
     if md_status != "ok":
-        return {"skill": skill_name, "path": str(skill_dir), "status": md_status}
+        return {"skill": skill_name, "path": str(skill_dir), "status": md_status, "installed_version": installed_ver, "bundled_version": version}
 
-    for rel, raw_bytes in expected.items():
+    for rel, raw_bytes in bundle.items():
         if rel == "SKILL.md":
             continue
         dest = skill_dir / rel
-        _assert_safe_path(dest, skill_root)
-        if not dest.is_file():
-            return {"skill": skill_name, "path": str(skill_dir), "status": "outdated"}
-        if dest.read_bytes().replace(b"\r\n", b"\n") != raw_bytes.replace(b"\r\n", b"\n"):
-            return {"skill": skill_name, "path": str(skill_dir), "status": "outdated"}
-    return {"skill": skill_name, "path": str(skill_dir), "status": "ok", "version": version}
+        _guard_skill_path(dest, skill_root, root_verified)
+        if not dest.is_file() or dest.read_bytes().replace(b"\r\n", b"\n") != raw_bytes.replace(b"\r\n", b"\n"):
+            return {"skill": skill_name, "path": str(skill_dir), "status": "outdated", "installed_version": installed_ver, "bundled_version": version}
+    return {"skill": skill_name, "path": str(skill_dir), "status": "ok", "version": version, "installed_version": installed_ver or version, "bundled_version": version}
 
 
 def _write_one_skill(skill_root: Path, skill_name: str, version: str) -> List[str]:
@@ -234,22 +277,25 @@ def install_skills(
     clients = _select_clients(scan, harness, scope)
     version = _package_version()
     skills = SKILL_PACKS[pack]
+    bundles = {s: _load_bundled_skill_files(s) for s in skills}
     results: List[Dict[str, Any]] = []
     blocked = False
 
     for client in clients:
         root_dir = _resolve_target_root(repo_root, client, scope)
         for skill in skills:
-            state = _inspect_one_skill(root_dir, skill, version)
+            state = _inspect_one_skill(root_dir, skill, version, expected=bundles[skill], root_verified=True)
             status = state["status"]
+            version_drift = status == "ok" and state.get("installed_version") != version
             if mode == "preview":
-                results.append({"client": client, "action": f"would_install({status})", **state})
+                label = "version_drift" if version_drift else status
+                results.append({"client": client, "action": f"would_install({label})", **state})
                 continue
             if status == "modified" and not force:
                 blocked = True
                 results.append({"client": client, "action": "blocked_modified", **state})
                 continue
-            if mode == "sync" and status == "ok" and not force:
+            if mode == "sync" and status == "ok" and not version_drift and not force:
                 results.append({"client": client, "action": "unchanged", **state})
                 continue
             files = _write_one_skill(root_dir, skill, version)
@@ -278,13 +324,61 @@ def check_installed_skills(
     scan = scan_harnesses(repo_root, scope=scope)
     clients = _select_clients(scan, harness, scope)
     version = _package_version()
-    results = [
-        {"client": c, **_inspect_one_skill(_resolve_target_root(repo_root, c, scope), s, version)}
-        for c in clients
-        for s in SKILL_PACKS[pack]
-    ]
+    skills = SKILL_PACKS[pack]
+    bundles = {s: _load_bundled_skill_files(s) for s in skills}
+    results: List[Dict[str, Any]] = []
+    for c in clients:
+        root_dir = _resolve_target_root(repo_root, c, scope)
+        for s in skills:
+            results.append({"client": c, **_inspect_one_skill(root_dir, s, version, expected=bundles[s], root_verified=True)})
     all_ok = all(r["status"] == "ok" for r in results)
-    return {"ok": all_ok, "mode": "check", "pack": pack, "scope": scope, "results": results}
+    version_drift_count = sum(
+        1
+        for r in results
+        if r["status"] != "missing" and r.get("installed_version") not in (None, version)
+    )
+    return {"ok": all_ok, "mode": "check", "pack": pack, "scope": scope, "version_drift_count": version_drift_count, "results": results}
+
+
+def summarize_installed_skills(
+    repo_root: Path,
+    pack: str = "all",
+    harness: str = "auto",
+    scope: str = "project",
+) -> Dict[str, Any]:
+    """Return read-only version and drift counts for installed StigmeRig skills."""
+    check = check_installed_skills(repo_root, pack=pack, harness=harness, scope=scope)
+    bundled_ver = _package_version()
+    results = check["results"]
+    counts = {"ok": 0, "outdated": 0, "modified": 0, "missing": 0}
+    drift_versions: set[str] = set()
+    version_drift = 0
+    clients: set[str] = set()
+    for row in results:
+        clients.add(str(row.get("client") or ""))
+        st = str(row.get("status") or "missing")
+        if st in counts:
+            counts[st] += 1
+        iv = row.get("installed_version")
+        if st != "missing" and isinstance(iv, str) and iv:
+            drift_versions.add(iv)
+            if iv != bundled_ver:
+                version_drift += 1
+    installed = counts["ok"] + counts["outdated"] + counts["modified"]
+    return {
+        "ok": bool(check["ok"]),
+        "bundled_version": bundled_ver,
+        "clients": sorted(c for c in clients if c),
+        "total": len(results),
+        "installed": installed,
+        "ok_count": counts["ok"],
+        "outdated_count": counts["outdated"],
+        "modified_count": counts["modified"],
+        "missing_count": counts["missing"],
+        "version_drift_count": version_drift,
+        "installed_versions": sorted(drift_versions),
+        "results": results,
+    }
 
 
 def uninstall_skills(
@@ -480,7 +574,9 @@ def add_install_parser(subparsers: Any) -> argparse.ArgumentParser:
 def _print_install_text(res: Dict[str, Any]) -> None:
     for item in res.get("results", []):
         action = item.get("action") or item.get("status")
-        print(f"[{action}] {item['client']}:{item['skill']} -> {item['path']}")
+        iv, bv = item.get("installed_version"), item.get("bundled_version")
+        drift = f" @v{iv}!=v{bv}" if iv and bv and iv != bv and item.get("status") != "missing" else ""
+        print(f"[{action}] {item['client']}:{item['skill']}{drift} -> {item['path']}")
     for client, markers in res.get("pointer_suggestions", {}).items():
         hint = "add folderOpen task for 'python -m stigmerig ui --ensure --quiet'." if client == "vscode" else "add bounded StigmeRig ICM pointer block."
         print(f"[SUGGEST] Detected {client} ({', '.join(markers)}): {hint}")

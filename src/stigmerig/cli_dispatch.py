@@ -118,6 +118,8 @@ FAST_STATELESS_COMMANDS: frozenset[str] = frozenset({
     "install",
     "mcp",
     "ui",
+    "policy",
+    "doctor",
 })
 
 
@@ -170,8 +172,10 @@ def add_escalation_parser(subparsers: Any) -> None:
 def register_extra_subcommands(subparsers: Any) -> None:
     """Extension hook for Phase 2+ subcommands registered lazily."""
     from stigmerig.gate import add_gate_parser
+    from stigmerig.policy import add_policy_parser
 
     add_gate_parser(subparsers)
+    add_policy_parser(subparsers)
     add_escalation_parser(subparsers)
     p_push = subparsers.add_parser("pushback", help="Run deterministic preflight pushback tripwires")
     push_sub = p_push.add_subparsers(dest="subcommand", required=True)
@@ -185,6 +189,13 @@ def register_extra_subcommands(subparsers: Any) -> None:
     p_press.add_argument("--scope", choices=("front_page", "journal", "post"), default="front_page", help="Digest tier")
     p_press.add_argument("--id", default=None, help="Epic ID (journal) or Task ID (post)")
     p_press.add_argument("--format", choices=("json", "markdown"), default="json", help="Output format")
+    p_press.add_argument("--limit", type=int, default=None, help="Cap front_page journals to top N active epics")
+    p_press.add_argument("--federate", action="append", default=None, dest="federate_rigs", help="Repeatable rig_dir for airgap-safe federated front_page digest")
+    p_press.add_argument("--strict", action="store_true", default=False, help="Fail closed (exit 1) when federated policy_status is FAIL, budget_status is halt/error, or audit chain is degraded")
+    p_press.add_argument("--snapshot", action="store_true", default=False, help="Emit versioned v1 federated snapshot envelope with canonical SHA-256 digest and Cowan <= 4 chunks (strict exit 0/1/2)")
+    p_press.add_argument("--min-repos", type=int, default=None, dest="min_repos", help="Minimum valid repos required when --snapshot --strict is set")
+    p_press.add_argument("--json", action="store_true", default=False, help="Emit structured JSON digest (alias for --format json)")
+    p_press.add_argument("--output", default=None, help="Output file path (prints to stdout if omitted)")
 
 
 def extract_fast_command(raw_argv: Sequence[str]) -> Optional[str]:
@@ -239,6 +250,38 @@ def _parse_rig_dir_prefix(raw_argv: Sequence[str]) -> Optional[tuple[Optional[st
     return rig_dir, rest
 
 
+def _fast_parse_refocus(rig_dir: Optional[str], tokens: Sequence[str]) -> Optional[SimpleNamespace]:
+    """Parse common `stigmerig refocus` flags without importing argparse or extension parsers."""
+    limit, team, no_git, as_json = 5, None, False, False
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--no-git":
+            no_git = True
+        elif tok == "--json":
+            as_json = True
+        elif tok == "--limit" and i + 1 < len(tokens):
+            try:
+                limit = int(tokens[i + 1])
+            except ValueError:
+                return None
+            i += 1
+        elif tok.startswith("--limit="):
+            try:
+                limit = int(tok.split("=", 1)[1])
+            except ValueError:
+                return None
+        elif tok == "--team" and i + 1 < len(tokens):
+            team = tokens[i + 1]
+            i += 1
+        elif tok.startswith("--team="):
+            team = tok.split("=", 1)[1]
+        else:
+            return None
+        i += 1
+    return SimpleNamespace(command="refocus", rig_dir=rig_dir, limit=limit, team=team, no_git=no_git, json=as_json)
+
+
 def try_fast_stateless_argv(raw_argv: Sequence[str]) -> Optional[SimpleNamespace]:
     """Parse common guide and traps scan invocations without importing argparse."""
     parsed = _parse_rig_dir_prefix(raw_argv)
@@ -253,40 +296,346 @@ def try_fast_stateless_argv(raw_argv: Sequence[str]) -> Optional[SimpleNamespace
         return _fast_parse_gate(rig_dir, rest[1:])
     if rest[0] == "ui":
         return _fast_parse_ui(rig_dir, rest[1:])
+    if rest[0] == "refocus":
+        return _fast_parse_refocus(rig_dir, rest[1:])
+    if rest[0] == "policy":
+        return _fast_parse_policy(rig_dir, rest[1:])
+    if rest[0] == "doctor":
+        return _fast_parse_doctor(rig_dir, rest[1:])
+    if len(rest) >= 2 and rest[0] == "telemetry" and rest[1] == "bundle":
+        return _fast_parse_telemetry_bundle(rig_dir, rest[2:])
     if len(rest) >= 2 and rest[0] == "traps" and rest[1] == "scan":
         return _fast_parse_traps_scan(rig_dir, rest[2:])
     return None
 
 
-def _fast_parse_gate(rig_dir: Optional[str], tail: Sequence[str]) -> Optional[SimpleNamespace]:
-    changed, staged, full, as_json, as_compact = False, False, False, False, False
-    task: Optional[str] = None
+_BUNDLE_VALUE_FLAGS: dict[str, tuple[str, bool]] = {
+    "--output": ("output", True),
+    "--verify-manifest": ("verify_manifest", False),
+    "--verify-bundle": ("verify_bundle", False),
+    "--min-entries": ("min_entries", False),
+}
+
+
+def _consume_bundle_flag_value(tail: Sequence[str], idx: int) -> Optional[tuple[str, str, int]]:
+    tok = tail[idx]
+    if "=" in tok:
+        flag, val = tok.split("=", 1)
+        spec = _BUNDLE_VALUE_FLAGS.get(flag)
+        return (spec[0], val, idx + 1) if spec else None
+    spec = _BUNDLE_VALUE_FLAGS.get(tok)
+    if spec is None or idx + 1 >= len(tail):
+        return None
+    val = tail[idx + 1]
+    if not spec[1] and val.startswith("-"):
+        return None
+    return spec[0], val, idx + 2
+
+
+def _fast_parse_telemetry_bundle(rig_dir: Optional[str], tail: Sequence[str]) -> Optional[SimpleNamespace]:
+    vals: dict[str, Any] = {"output": None, "verify_manifest": None, "verify_bundle": None, "min_entries": None}
+    as_json, manifest, i = False, False, 0
+    while i < len(tail):
+        tok = tail[i]
+        if tok == "--json":
+            as_json, i = True, i + 1
+        elif tok == "--manifest":
+            manifest, i = True, i + 1
+        else:
+            parsed = _consume_bundle_flag_value(tail, i)
+            if parsed is None:
+                return None
+            key, val, i = parsed
+            if key == "min_entries":
+                try:
+                    val = int(val)
+                except ValueError:
+                    return None
+            vals[key] = val
+    return SimpleNamespace(command="telemetry", subcommand="bundle", manifest=manifest, json=as_json, rig_dir=rig_dir, **vals)
+
+
+def _check_bundle_flag_conflicts(args: Any) -> None:
+    vb = getattr(args, "verify_bundle", None)
+    vm = getattr(args, "verify_manifest", None)
+    mf = bool(getattr(args, "manifest", False))
+    min_entries = _parse_min_entries_arg(args)
+    if vb is not None and mf:
+        raise ValueError("Cannot combine --verify-bundle with --manifest")
+    if vm is not None and mf:
+        raise ValueError("Cannot combine --verify-manifest with --manifest")
+    if min_entries is not None and vb is None and vm is None:
+        raise ValueError("--min-entries requires --verify-bundle or --verify-manifest")
+
+
+def _build_bundle_manifest(bundle: dict[str, Any]) -> dict[str, Any]:
+    audit = bundle.get("audit") or {}
+    raw_entries = audit.get("entries")
+    entries = raw_entries if isinstance(raw_entries, int) and not isinstance(raw_entries, bool) and raw_entries >= 0 else 0
+    return {
+        "schema_version": 1,
+        "manifest_type": "stigmerig.governance.bundle.manifest.v1",
+        "bundle_type": str(bundle.get("bundle_type") or "stigmerig.governance.bundle.v1"),
+        "generated_at": bundle.get("generated_at"),
+        "ok": bundle.get("ok") is True,
+        "degraded": bool(bundle.get("degraded", False)),
+        "bundle_sha256": str(bundle.get("content_sha256") or ""),
+        "audit_merkle_root": str(audit.get("merkle_root") or ""),
+        "audit_entries": entries,
+    }
+
+
+def _validate_bundle_output_path(raw_output: str) -> None:
+    from stigmerig.db import _is_link_or_junction
+
+    if not isinstance(raw_output, str) or not raw_output.strip():
+        raise ValueError("Bundle output path must be non-empty")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_output):
+        raise ValueError("Bundle output path contains control characters")
+    cand = Path(raw_output)
+    if ".." in cand.parts:
+        raise ValueError("Bundle output path cannot contain parent traversal ('..')")
+    abs_cand = Path(os.path.abspath(str(cand)))
+    if any(_is_link_or_junction(p) for p in (cand, *cand.parents, abs_cand, *abs_cand.parents)):
+        raise ValueError("Bundle output path cannot traverse or target symlinks or junctions")
+
+
+def _emit_verify_result(
+    res: dict[str, Any],
+    out_path: Optional[str],
+    write_output: Any,
+    rig_dir: Optional[Path] = None,
+) -> int:
+    payload = json.dumps(res, indent=2)
+    if out_path is not None:
+        write_output(out_path, payload + "\n", rig_dir)
+    print(payload)
+    return 0 if res.get("verified") is True else 1
+
+
+def _verify_bundle_cli(
+    verify_path: str,
+    out_path: Optional[str],
+    write_output: Any,
+    rig_dir: Optional[Path] = None,
+    min_entries: Optional[int] = None,
+) -> int:
+    from stigmerig.ui_actions import verify_governance_bundle
+
+    bundle_data, err_code = _load_safe_json_object(verify_path, noun="bundle")
+    res = verify_governance_bundle(bundle_data, error_override=err_code, min_entries=min_entries)
+    return _emit_verify_result(res, out_path, write_output, rig_dir=rig_dir)
+
+
+def _verify_bundle_pair_cli(
+    bundle_path: str,
+    manifest_path: str,
+    out_path: Optional[str],
+    write_output: Any,
+    rig_dir: Optional[Path] = None,
+    min_entries: Optional[int] = None,
+) -> int:
+    from stigmerig.ui_actions import verify_governance_bundle_pair
+
+    bundle_data, b_err = _load_safe_json_object(bundle_path, noun="bundle")
+    manifest_data, m_err = _load_safe_json_object(manifest_path, noun="manifest")
+    res = verify_governance_bundle_pair(bundle_data, manifest_data, bundle_error=b_err, manifest_error=m_err, min_entries=min_entries)
+    return _emit_verify_result(res, out_path, write_output, rig_dir=rig_dir)
+
+
+def run_verify_bundle_stateless(args: Any, write_output: Any, rig_dir: Optional[Path] = None) -> int:
+    """Verify a saved governance bundle (and optional manifest) offline without touching any DB."""
+    _check_bundle_flag_conflicts(args)
+    min_entries = _parse_min_entries_arg(args)
+    out_path = getattr(args, "output", None)
+    if out_path is not None:
+        _validate_bundle_output_path(out_path)
+        write_output(out_path, None, rig_dir)
+    verify_bundle = getattr(args, "verify_bundle")
+    verify_manifest = getattr(args, "verify_manifest", None)
+    if verify_manifest is not None:
+        return _verify_bundle_pair_cli(verify_bundle, verify_manifest, out_path, write_output, rig_dir=rig_dir, min_entries=min_entries)
+    return _verify_bundle_cli(verify_bundle, out_path, write_output, rig_dir=rig_dir, min_entries=min_entries)
+
+
+def _verify_bundle_manifest_cli(
+    verify_path: str,
+    rig: Any,
+    out_path: Optional[str],
+    write_output: Any,
+    min_entries: Optional[int] = None,
+) -> int:
+    from stigmerig.ui_actions import _attach_failed_floor, _guard_rig_dir_paths, verify_governance_bundle_manifest
+
+    raw_rig = getattr(rig, "_raw_rig_dir", None)
+    inp_rig = getattr(rig, "_input_rig_dir", None)
+    _guard_rig_dir_paths(rig.rig_dir, raw_rig, inp_rig)
+    manifest_data, err_code = _load_safe_json_object(verify_path, noun="manifest")
+    override = (err_code or "invalid_manifest_json") if (err_code is not None or manifest_data is None) else None
+    res = verify_governance_bundle_manifest(
+        rig.rig_dir,
+        manifest_data,
+        raw_rig_dir=raw_rig,
+        input_rig_dir=inp_rig,
+        min_entries=min_entries,
+        error_override=override,
+    )
+    return _emit_verify_result(res, out_path, write_output, rig_dir=rig.rig_dir)
+
+
+def _run_telemetry_bundle(args: Any, rig: Any, write_output: Any) -> int:
+    from stigmerig.ui_actions import build_governance_bundle
+
+    _check_bundle_flag_conflicts(args)
+    min_entries = _parse_min_entries_arg(args)
+    out_path = getattr(args, "output", None)
+    if out_path is not None:
+        _validate_bundle_output_path(out_path)
+    verify_bundle = getattr(args, "verify_bundle", None)
+    verify_path = getattr(args, "verify_manifest", None)
+    if verify_bundle is not None and verify_path is not None:
+        return _verify_bundle_pair_cli(verify_bundle, verify_path, out_path, write_output, rig_dir=rig.rig_dir, min_entries=min_entries)
+    if verify_bundle is not None:
+        return _verify_bundle_cli(verify_bundle, out_path, write_output, rig_dir=rig.rig_dir, min_entries=min_entries)
+    if verify_path is not None:
+        return _verify_bundle_manifest_cli(verify_path, rig, out_path, write_output, min_entries=min_entries)
+    bundle = build_governance_bundle(
+        rig.rig_dir,
+        raw_rig_dir=getattr(rig, "_raw_rig_dir", None),
+        input_rig_dir=getattr(rig, "_input_rig_dir", None),
+    )
+    out_obj = _build_bundle_manifest(bundle) if getattr(args, "manifest", False) else bundle
+    payload = json.dumps(out_obj, indent=2)
+    if out_path is not None:
+        write_output(out_path, payload + "\n", rig.rig_dir)
+    print(payload)
+    return 0
+
+
+def _fast_parse_policy_profile(sub: str, rig_dir: Optional[str], tail: Sequence[str]) -> Optional[SimpleNamespace]:
+    as_json, dry_run, backup, profile, i = False, False, False, None, 1
+    while i < len(tail):
+        tok = tail[i]
+        if tok == "--json":
+            as_json = True
+        elif tok == "--dry-run" and sub == "apply":
+            dry_run = True
+        elif tok == "--backup" and sub == "apply":
+            backup = True
+        elif tok == "--profile" and i + 1 < len(tail):
+            profile = tail[i + 1]
+            i += 1
+        elif tok.startswith("--profile="):
+            profile = tok.split("=", 1)[1]
+        else:
+            return None
+        i += 1
+    if profile not in ("solo", "team", "enterprise"):
+        return None
+    if sub == "diff":
+        return SimpleNamespace(command="policy", subcommand="diff", profile=profile, rig_dir=rig_dir, json=as_json)
+    return SimpleNamespace(command="policy", subcommand="apply", profile=profile, dry_run=dry_run, backup=backup, rig_dir=rig_dir, json=as_json)
+
+
+def _fast_parse_policy_explain(rig_dir: Optional[str], tail: Sequence[str]) -> Optional[SimpleNamespace]:
+    as_json, as_list, code = False, False, None
+    for tok in tail:
+        if tok == "--json":
+            as_json = True
+        elif tok == "--list":
+            as_list = True
+        elif tok.startswith("-"):
+            return None
+        elif code is None:
+            code = tok
+        else:
+            return None
+    if not ((as_list and code is None) or (not as_list and code is not None)):
+        return None
+    return SimpleNamespace(command="policy", subcommand="explain", code=code, list=as_list, rig_dir=rig_dir, json=as_json)
+
+
+_DOCTOR_BOOL_FLAGS: dict[str, str] = {
+    "--json": "json",
+    "--compact": "compact",
+    "--fix-preview": "fix_preview",
+    "--guided": "guided",
+    "--fix": "fix",
+    "--dry-run": "dry_run",
+    "--check-skills": "check_skills",
+    "--markdown": "markdown",
+    "--strict": "strict",
+}
+
+
+def _fast_parse_doctor(rig_dir: Optional[str], tail: Sequence[str]) -> Optional[SimpleNamespace]:
+    flags = {attr: False for attr in _DOCTOR_BOOL_FLAGS.values()}
+    output: Optional[str] = None
     i = 0
     while i < len(tail):
         tok = tail[i]
-        if tok == "--changed":
-            changed = True
+        if tok in _DOCTOR_BOOL_FLAGS:
+            flags[_DOCTOR_BOOL_FLAGS[tok]] = True
             i += 1
-        elif tok == "--staged":
-            staged = True
+        elif tok == "--output":
+            if i + 1 >= len(tail):
+                return None
+            output = tail[i + 1]
+            i += 2
+        elif tok.startswith("--output="):
+            output = tok.split("=", 1)[1]
             i += 1
-        elif tok == "--full":
-            full = True
-            i += 1
-        elif tok == "--json":
-            as_json = True
-            i += 1
-        elif tok == "--compact":
-            as_compact = True
+        else:
+            return None
+    return SimpleNamespace(command="doctor", rig_dir=rig_dir, output=output, **flags)
+
+
+def _fast_parse_policy(rig_dir: Optional[str], tail: Sequence[str]) -> Optional[SimpleNamespace]:
+    if not tail:
+        return None
+    sub = tail[0]
+    if sub == "check":
+        as_json, strict = False, False
+        for tok in tail[1:]:
+            if tok == "--json":
+                as_json = True
+            elif tok == "--strict":
+                strict = True
+            else:
+                return None
+        return SimpleNamespace(command="policy", subcommand="check", rig_dir=rig_dir, json=as_json, strict=strict)
+    if sub == "explain":
+        return _fast_parse_policy_explain(rig_dir, tail[1:])
+    if sub in ("diff", "apply"):
+        return _fast_parse_policy_profile(sub, rig_dir, tail)
+    return None
+
+
+def _fast_parse_gate(rig_dir: Optional[str], tail: Sequence[str]) -> Optional[SimpleNamespace]:
+    opts: dict[str, Any] = {
+        "changed": False, "staged": False, "full": False, "json": False,
+        "compact": False, "progress": False, "entropy": False, "policy_check": False,
+        "task": None, "rig_dir": rig_dir, "command": "gate",
+    }
+    flag_map = {
+        "--changed": "changed", "--staged": "staged", "--full": "full",
+        "--json": "json", "--compact": "compact", "--progress": "progress",
+        "--entropy": "entropy", "--policy-check": "policy_check",
+    }
+    i = 0
+    while i < len(tail):
+        tok = tail[i]
+        if tok in flag_map:
+            opts[flag_map[tok]] = True
             i += 1
         elif tok == "--task" and i + 1 < len(tail) and not tail[i + 1].startswith("-"):
-            task = tail[i + 1]
+            opts["task"] = tail[i + 1]
             i += 2
         else:
             return None
-    if (changed + staged + full) > 1:
+    if (opts["changed"] + opts["staged"] + opts["full"]) > 1:
         return None
-    return SimpleNamespace(rig_dir=rig_dir, command="gate", changed=changed, staged=staged, full=full, task=task, json=as_json, compact=as_compact)
+    return SimpleNamespace(**opts)
 
 
 def _fast_parse_guide(rig_dir: Optional[str], tail: Sequence[str]) -> Optional[SimpleNamespace]:
@@ -373,6 +722,29 @@ def _fast_parse_traps_scan(rig_dir: Optional[str], tail: Sequence[str]) -> Optio
     )
 
 
+def _register_inline_stateless_parser(cmd: str, subparsers: Any) -> bool:
+    if cmd == "mcp":
+        p_mcp = subparsers.add_parser("mcp", help="Run native stdio MCP server")
+        p_mcp.add_argument("--root", default=".")
+        p_mcp.add_argument("--allow-rig", action="append", default=None)
+        p_mcp.add_argument("--timeout", type=int, default=30)
+        return True
+    if cmd == "doctor":
+        p_doc = subparsers.add_parser("doctor", help="Run read-only 4-chunk Cowan health triage")
+        p_doc.add_argument("--json", action="store_true", default=False)
+        p_doc.add_argument("--compact", action="store_true", default=False)
+        p_doc.add_argument("--fix-preview", action="store_true", default=False, dest="fix_preview")
+        p_doc.add_argument("--guided", action="store_true", default=False, dest="guided")
+        p_doc.add_argument("--fix", action="store_true", default=False, dest="fix")
+        p_doc.add_argument("--dry-run", action="store_true", default=False, dest="dry_run")
+        p_doc.add_argument("--check-skills", action="store_true", default=False, dest="check_skills")
+        p_doc.add_argument("--markdown", action="store_true", default=False)
+        p_doc.add_argument("--strict", action="store_true", default=False)
+        p_doc.add_argument("--output", default=None)
+        return True
+    return False
+
+
 def build_single_stateless_parser(cmd: str) -> Any:
     """Construct a minimal ArgumentParser loading only the requested stateless subcommand."""
     import argparse
@@ -383,6 +755,8 @@ def build_single_stateless_parser(cmd: str) -> Any:
     )
     parser.add_argument("--rig-dir", type=str, default=None)
     subparsers = parser.add_subparsers(dest="command", required=True)
+    if _register_inline_stateless_parser(cmd, subparsers):
+        return parser
     if cmd == "guide":
         from stigmerig.guide import add_guide_parser
 
@@ -412,11 +786,6 @@ def build_single_stateless_parser(cmd: str) -> Any:
         from stigmerig.skills_installer import add_install_parser
 
         add_install_parser(subparsers)
-    elif cmd == "mcp":
-        p_mcp = subparsers.add_parser("mcp", help="Run native stdio MCP server")
-        p_mcp.add_argument("--root", default=".")
-        p_mcp.add_argument("--allow-rig", action="append", default=None)
-        p_mcp.add_argument("--timeout", type=int, default=30)
     elif cmd == "gate":
         from stigmerig.gate import add_gate_parser
 
@@ -425,6 +794,10 @@ def build_single_stateless_parser(cmd: str) -> Any:
         from stigmerig.ui_lifecycle import add_ui_parser
 
         add_ui_parser(subparsers)
+    elif cmd == "policy":
+        from stigmerig.policy import add_policy_parser
+
+        add_policy_parser(subparsers)
     return parser
 
 
@@ -506,17 +879,18 @@ def _run_task_list(args: argparse.Namespace, rig: Any) -> int:
     if compact_json and not as_json:
         raise ValueError("--compact requires --json")
     active_only = args.status is None and not getattr(args, "include_all", False)
+    team_filter = getattr(args, "team", None)
     if args.status == "waiting_human":
         from stigmerig.rules import classify_wait_state
 
-        raw_blocked = rig.list_tasks(status="blocked", parent_id=args.parent, active_only=active_only)
+        raw_blocked = rig.list_tasks(status="blocked", parent_id=args.parent, active_only=active_only, team=team_filter)
         tasks = [
             t
             for t in raw_blocked
             if classify_wait_state("blocked", [s.strip() for s in str(t.get("tags") or "").split(",") if s.strip()]) == "waiting_human"
         ]
     else:
-        tasks = rig.list_tasks(status=args.status, parent_id=args.parent, active_only=active_only)
+        tasks = rig.list_tasks(status=args.status, parent_id=args.parent, active_only=active_only, team=team_filter)
     if getattr(args, "card", False):
         cards = [format_cli_review_card(build_cli_review_card(rig, str(t["id"]))) for t in tasks[:35]]
         print("\n\n".join(cards) if cards else "No tasks found.")
@@ -549,6 +923,7 @@ def _run_task_create_or_read(args: argparse.Namespace, rig: Any) -> int:
             author=args.author,
             archetype=args.archetype,
             priority=args.priority,
+            team=getattr(args, "team", "default") or "default",
         )
         print(json.dumps(task, indent=2))
         return 0
@@ -731,6 +1106,21 @@ def _run_task_claim_or_fail(args: argparse.Namespace, rig: Any) -> int:
     return 0
 
 
+def record_usage_from_args(rig: Any, args: Any, stage: str, agent: Optional[str]) -> Optional[dict[str, Any]]:
+    """Persist optional token/cost/duration CLI usage metrics when any usage flag is set."""
+    fields = {
+        "tokens_in": getattr(args, "tokens_in", None),
+        "tokens_out": getattr(args, "tokens_out", None),
+        "cost_usd": getattr(args, "cost_usd", None),
+        "duration_ms": getattr(args, "duration_ms", None),
+    }
+    if all(v is None for v in fields.values()):
+        return None
+    fields["model"] = getattr(args, "model", None) or os.environ.get("STIGMERIG_MODEL") or None
+    fields["agent"] = agent
+    return rig.record_task_usage(args.id, stage, fields)
+
+
 def _run_task_done(args: argparse.Namespace, rig: Any, helpers: Mapping[str, Any]) -> int:
     from stigmerig.db import parse_diffstat_metrics
 
@@ -775,6 +1165,8 @@ def _run_task_done(args: argparse.Namespace, rig: Any, helpers: Mapping[str, Any
         res["follow_up_ids"] = fu_ids
     if friction_count:
         res["friction_recorded"] = friction_count
+    if usage_rec := record_usage_from_args(rig, args, "done", args.agent):
+        res["usage_recorded"] = usage_rec
     if getattr(args, "compact", False):
         print(json.dumps(res, separators=(",", ":")))
     else:
@@ -795,7 +1187,249 @@ def _run_task_command(args: argparse.Namespace, rig: Any, helpers: Mapping[str, 
     return 0
 
 
-def _run_audit_or_board(args: argparse.Namespace, rig: Any) -> int:
+def _verify_audit_witness_cli(args: argparse.Namespace, rig: Any) -> tuple[str, str, int]:
+    from stigmerig.nist_report import verify_audit_witness
+
+    min_entries = _parse_min_entries_arg(args)
+    wit_data, err_code = _load_witness_receipt(args.verify_path)
+    if err_code is not None or wit_data is None:
+        res: dict[str, Any] = {
+            "ok": False,
+            "prefix_only": False,
+            "anchor_verified": False,
+            "error": err_code,
+            "message": f"Witness load failed: {err_code}",
+        }
+    else:
+        res = dict(verify_audit_witness(rig.rig_dir, wit_data))
+    if min_entries is not None:
+        chain = _fetch_audit_chain_detail(rig, min_entries)
+        chain_raw_ok = bool(chain.get("ok", False))
+        chain_ok = bool(chain.get("chain_ok", chain_raw_ok))
+        live_entries = int(chain.get("entries", 0))
+        floor_ok = live_entries >= min_entries
+        res["chain_ok"] = chain_ok
+        res["live_entries"] = live_entries
+        res["min_entries"] = min_entries
+        res["min_entries_ok"] = floor_ok
+        res["ok"] = bool(res["ok"]) and chain_raw_ok and floor_ok
+        if not chain_ok:
+            res["message"] = f"{res.get('message', '')}; {chain.get('message', 'audit chain verification failed')}".lstrip("; ")
+        elif not floor_ok:
+            res["message"] = f"{res.get('message', '')}; live audit entries {live_entries} < min_entries {min_entries}".lstrip("; ")
+    return json.dumps(res, indent=2), "witness verification", (0 if res["ok"] else 1)
+
+
+def _run_audit_report_or_witness(args: argparse.Namespace, rig: Any, write_output: Any) -> int:
+    from stigmerig.nist_report import (
+        anchor_witness_to_git_tag,
+        build_audit_witness,
+        build_nist_compliance_report,
+        evaluate_nist_report_assertions,
+        render_nist_report_markdown,
+    )
+
+    if args.subcommand == "report":
+        witness_path = getattr(args, "witness", None)
+        if witness_path:
+            wit_data, err_code = _load_witness_receipt(witness_path)
+            if err_code is not None or wit_data is None:
+                print(json.dumps({"ok": False, "error": err_code or "invalid_witness_receipt"}, indent=2))
+                return 1
+            base_rep = build_nist_compliance_report(rig.rig_dir, witness=wit_data)
+        else:
+            base_rep = build_nist_compliance_report(rig.rig_dir)
+        rep, rc = evaluate_nist_report_assertions(
+            base_rep,
+            getattr(args, "require_controls", None),
+            strict=bool(getattr(args, "strict", False)),
+            min_entries=_parse_min_entries_arg(args),
+        )
+        body = json.dumps(rep, indent=2) if args.format == "json" else render_nist_report_markdown(rep)
+        label = "NIST compliance report"
+    elif getattr(args, "verify_path", None):
+        body, label, rc = _verify_audit_witness_cli(args, rig)
+    else:
+        wit = build_audit_witness(rig.rig_dir)
+        if getattr(args, "anchor_git_tag", None):
+            wit = anchor_witness_to_git_tag(rig.rig_dir, wit, args.anchor_git_tag, sign=bool(getattr(args, "sign", False)))
+        body = json.dumps(wit, indent=2)
+        label, rc = "audit witness", (0 if wit["audit_chain"]["ok"] else 1)
+    if args.output:
+        write_output(args.output, body if body.endswith("\n") else body + "\n", rig.rig_dir)
+        print(f"Wrote {label} to {args.output}")
+    else:
+        print(body)
+    return rc
+
+
+_MAX_WITNESS_BYTES: int = 1_048_576
+_WITNESS_BAD_PARTS: frozenset[str] = frozenset({".git", ".worktrees", ".env"})
+
+
+def _validate_safe_json_path(raw_path: str, noun: str = "witness") -> tuple[Optional[Path], Optional[str]]:
+    from stigmerig.db import _is_link_or_junction
+
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None, f"invalid_{noun}_path"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
+        return None, f"invalid_{noun}_path"
+    cand = Path(raw_path)
+    for part in cand.parts:
+        norm = part.rstrip(". ").lower()
+        if part == ".." or norm in _WITNESS_BAD_PARTS or norm.startswith(".env."):
+            return None, f"{noun}_path_blocked"
+    abs_cand = Path(os.path.abspath(str(cand)))
+    if any(_is_link_or_junction(p) for p in (cand, *cand.parents, abs_cand, *abs_cand.parents)):
+        return None, f"{noun}_symlink_blocked"
+    return abs_cand, None
+
+
+def _load_safe_json_object(
+    raw_path: str,
+    noun: str = "witness",
+    max_bytes: int = _MAX_WITNESS_BYTES,
+) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """Safely load a JSON object with traversal, link, O_NOFOLLOW, fstat, and bounded size guards."""
+    import errno
+    import stat
+
+    abs_cand, path_err = _validate_safe_json_path(raw_path, noun=noun)
+    if path_err is not None or abs_cand is None:
+        return None, path_err or f"invalid_{noun}_path"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(abs_cand), flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, f"{noun}_symlink_blocked"
+        return None, f"{noun}_missing_or_unreadable"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            return None, f"{noun}_symlink_blocked"
+        if st.st_size > max_bytes:
+            return None, f"{noun}_file_too_large"
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw_bytes = fh.read(max_bytes + 1)
+        if len(raw_bytes) > max_bytes:
+            return None, f"{noun}_file_too_large"
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        return None, f"invalid_{noun}_json"
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if not isinstance(data, dict):
+        return None, f"invalid_{noun}_json"
+    return data, None
+
+
+def _validate_witness_path(raw_path: str) -> tuple[Optional[Path], Optional[str]]:
+    return _validate_safe_json_path(raw_path, noun="witness")
+
+
+def _load_witness_receipt(raw_path: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """Safely load a witness JSON receipt with traversal, link, and 1MB size guards."""
+    return _load_safe_json_object(raw_path, noun="witness")
+
+
+def _parse_min_entries_arg(args: Any) -> Optional[int]:
+    val = getattr(args, "min_entries", None)
+    if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val < 0):
+        raise ValueError("--min-entries must be a non-negative integer (>= 0)")
+    return val
+
+
+def _fetch_audit_chain_detail(rig: Any, min_entries: Optional[int]) -> dict[str, Any]:
+    return rig.verify_audit_chain_detailed() if min_entries is None else rig.verify_audit_chain_detailed(min_entries=min_entries)
+
+
+def _run_audit_verify_chain_only(rig: Any, as_json: bool, min_entries: Optional[int]) -> int:
+    if as_json:
+        detail = _fetch_audit_chain_detail(rig, min_entries)
+        print(json.dumps(detail, indent=2))
+        return 0 if detail["ok"] else 1
+    if min_entries is not None:
+        detail = _fetch_audit_chain_detail(rig, min_entries)
+        ok, msg = bool(detail["ok"]), str(detail["message"])
+    else:
+        ok, msg = rig.verify_audit_chain()
+    if ok:
+        print(f"Audit verification PASSED: {msg}")
+        return 0
+    print(f"[ERROR] Audit verification FAILED: {msg}", file=sys.stderr)
+    return 1
+
+
+def _run_audit_verify(args: argparse.Namespace, rig: Any) -> int:
+    from stigmerig.nist_report import verify_audit_witness
+
+    witness_path = getattr(args, "witness", None)
+    as_json = bool(getattr(args, "json", False))
+    min_entries = _parse_min_entries_arg(args)
+    if not witness_path:
+        return _run_audit_verify_chain_only(rig, as_json, min_entries)
+    chain = _fetch_audit_chain_detail(rig, min_entries)
+    wit_data, err_code = _load_witness_receipt(witness_path)
+    wit_res = (
+        {"ok": False, "prefix_only": False, "anchor_verified": False, "message": f"Witness load failed: {err_code}"}
+        if err_code is not None or wit_data is None
+        else verify_audit_witness(rig.rig_dir, wit_data)
+    )
+    overall_ok = bool(chain["ok"]) and bool(wit_res["ok"])
+    if as_json:
+        payload = {**chain, "ok": overall_ok, "chain_ok": bool(chain.get("chain_ok", chain["ok"])), "witness": wit_res}
+        print(json.dumps(payload, indent=2))
+        return 0 if overall_ok else 1
+    stream = sys.stdout if overall_ok else sys.stderr
+    print(f"Audit verification {'PASSED' if chain['ok'] else 'FAILED'}: {chain['message']}", file=stream)
+    print(f"Witness verification {'PASSED' if wit_res['ok'] else 'FAILED'}: {wit_res['message']}", file=stream)
+    return 0 if overall_ok else 1
+
+
+def _apply_summary_min_entries(summary: dict[str, Any], min_entries: Optional[int]) -> dict[str, Any]:
+    """Attach anti-truncation floor metadata to audit summary without altering default schema."""
+    if min_entries is None:
+        return summary
+    raw_entries = summary.get("entries", 0)
+    entries = raw_entries if isinstance(raw_entries, int) and not isinstance(raw_entries, bool) else 0
+    chain_ok = summary.get("ok") is True
+    floor_ok = chain_ok and entries >= min_entries
+    summary["min_entries"] = min_entries
+    summary["min_entries_ok"] = floor_ok
+    summary["ok"] = chain_ok and floor_ok
+    if chain_ok and not floor_ok:
+        summary["message"] = f"Audit entry count {entries} is below --min-entries {min_entries} (possible tail-truncation or rollback)"
+    return summary
+
+
+def _run_audit_summary(args: argparse.Namespace, rig: Any) -> int:
+    min_entries = _parse_min_entries_arg(args)
+    raw = rig.summarize_audit_log()
+    summary = dict(raw) if isinstance(raw, dict) else {"ok": False, "error": "invalid_summary_shape"}
+    summary = _apply_summary_min_entries(summary, min_entries)
+    is_ok = summary.get("ok") is True
+    if getattr(args, "json", False):
+        print(json.dumps(summary, indent=2))
+        return 0 if is_ok else 1
+    status = "PASS" if is_ok else "FAIL"
+    win = f"{summary.get('first_ts') or '-'}..{summary.get('last_ts') or '-'}"
+    lines = [f"AUDIT SUMMARY | status={status} entries={summary.get('entries', 0)} root={summary.get('merkle_root_prefix', '-')} window={win}"]
+    if summary.get("by_status"):
+        pairs = " ".join(f"{k}={v}" for k, v in summary["by_status"].items())
+        lines.append(f"  status: {pairs}")
+    for item in summary.get("top_actions") or ():
+        lines.append(f"  action {item['action']}: {item['count']}")
+    if min_entries is not None and not is_ok and summary.get("message"):
+        lines.append(f"  {summary['message']}")
+    stream = sys.stdout if is_ok else sys.stderr
+    print("\n".join(lines), file=stream)
+    return 0 if is_ok else 1
+
+
+def _run_audit_or_board(args: argparse.Namespace, rig: Any, write_output: Any = None) -> int:
     if args.command == "audit":
         if args.subcommand == "log":
             entry_hash = rig.log_audit(
@@ -807,12 +1441,11 @@ def _run_audit_or_board(args: argparse.Namespace, rig: Any) -> int:
             )
             print(f"Logged audit entry: {entry_hash}")
             return 0
-        ok, msg = rig.verify_audit_chain()
-        if ok:
-            print(f"Audit verification PASSED: {msg}")
-            return 0
-        print(f"[ERROR] Audit verification FAILED: {msg}", file=sys.stderr)
-        return 1
+        if args.subcommand == "summary":
+            return _run_audit_summary(args, rig)
+        if args.subcommand in ("report", "witness"):
+            return _run_audit_report_or_witness(args, rig, write_output)
+        return _run_audit_verify(args, rig)
     if args.command == "board" and args.subcommand == "sync":
         path = rig.sync_board()
         print(f"Board synchronized: {path}")
@@ -822,28 +1455,53 @@ def _run_audit_or_board(args: argparse.Namespace, rig: Any) -> int:
 
 def _read_press_repo_id(rig_dir: Path) -> str:
     """Resolve collision-safe repo_id from raw rig.json override or git origin URL."""
+    from stigmerig.db_helpers import _read_rig_json_strict
     from stigmerig.rules import sanitize_repo_id
 
     override: Optional[str] = None
-    cfg_path = rig_dir / "rig.json"
-    if cfg_path.is_file():
-        if cfg_path.is_symlink() or getattr(cfg_path, "is_junction", lambda: False)():
-            raise ValueError("rig.json must not be a symlink or junction")
-        raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-        if not isinstance(raw_cfg, dict):
-            raise ValueError("Invalid rig.json: expected object")
-        if raw_cfg.get("repo_id") is not None:
-            cand = raw_cfg["repo_id"]
-            if not isinstance(cand, str) or not cand.strip() or not cand.isprintable() or len(cand.strip()) > 128:
-                raise ValueError("rig.json repo_id must be a non-empty printable string <= 128 chars")
-            override = cand.strip()
+    raw_cfg = _read_rig_json_strict(Path(rig_dir))
+    if raw_cfg is not None and raw_cfg.get("repo_id") is not None:
+        cand = raw_cfg["repo_id"]
+        if not isinstance(cand, str) or not cand.strip() or not cand.isprintable() or len(cand.strip()) > 128:
+            raise ValueError("rig.json repo_id must be a non-empty printable string <= 128 chars")
+        override = cand.strip()
     ws_root = rig_dir.parent.resolve()
     clean_env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
     remote_lines = _git_output_lines(ws_root, clean_env, "config", "--get", "remote.origin.url") if (ws_root / ".git").exists() else None
     return sanitize_repo_id(remote_lines[0].strip() if remote_lines else None, ws_root.name, override=override)
 
 
-def _load_press_inputs(rig: Any) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]], list[dict[str, Any]], dict[str, Any]]:
+def _build_press_posture_summary(
+    rig: Any,
+    audit_ok: bool,
+    include_posture: bool,
+    rig_is_link: bool,
+) -> dict[str, Any]:
+    if not include_posture:
+        return {"audit_chain_ok": audit_ok}
+    from stigmerig.nist_report import _default_witness_posture
+    from stigmerig.ui_actions import _degraded_escalation_posture, _safe_escalation_posture, _safe_witness_posture
+
+    if rig_is_link:
+        return {
+            "audit_chain_ok": audit_ok,
+            "budget_status": "error",
+            "escalation_posture": _degraded_escalation_posture(),
+            "witness_posture": _default_witness_posture("invalid"),
+        }
+    return {
+        "audit_chain_ok": audit_ok,
+        "budget_status": _eval_federated_budget_status(rig),
+        "escalation_posture": _safe_escalation_posture(rig.rig_dir),
+        "witness_posture": _safe_witness_posture(rig.rig_dir),
+    }
+
+
+def _load_press_inputs(
+    rig: Any,
+    *,
+    include_posture: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]], list[dict[str, Any]], dict[str, Any]]:
     """Collect tasks, grouped events, friction entries, and audit status for press digests."""
     tasks = rig.list_tasks(status=None, parent_id=None, active_only=False)
     events_by_task: dict[str, list[dict[str, Any]]] = {}
@@ -859,17 +1517,17 @@ def _load_press_inputs(rig: Any) -> tuple[list[dict[str, Any]], dict[str, list[d
         ).fetchall():
             d = dict(row)
             events_by_task.setdefault(str(d.get("task_id") or ""), []).append(d)
-    friction: list[dict[str, Any]] = []
+    from stigmerig.db_helpers import _is_reparse_link, audit_read_cache
+    from stigmerig.telemetry import _load_friction_jsonl_safe
+
     fpath = rig.rig_dir / "friction.jsonl"
-    if fpath.is_file():
-        for ln in fpath.read_text(encoding="utf-8", errors="replace").splitlines():
-            if ln.strip().startswith("{"):
-                try:
-                    friction.append(json.loads(ln))
-                except json.JSONDecodeError:
-                    continue
-    audit_ok, _ = rig.verify_audit_chain()
-    return tasks, events_by_task, friction, {"audit_chain_ok": audit_ok}
+    rig_cands = (getattr(rig, "_raw_rig_dir", None), getattr(rig, "_input_rig_dir", None), rig.rig_dir)
+    rig_is_link = any(c is not None and _is_reparse_link(Path(c)) for c in rig_cands)
+    friction = [] if (rig_is_link or _is_reparse_link(fpath)) else list(_load_friction_jsonl_safe(rig.rig_dir))
+    with audit_read_cache():
+        audit_ok, _ = rig.verify_audit_chain()
+        telem = _build_press_posture_summary(rig, audit_ok, include_posture, rig_is_link)
+    return tasks, events_by_task, friction, telem
 
 
 def _latest_task_audit_hash(rig: Any, task_id: str) -> Optional[str]:
@@ -893,14 +1551,153 @@ def _run_pushback_command(args: argparse.Namespace, rig: Any) -> int:
     return 0
 
 
-def _run_press_command(args: argparse.Namespace, rig: Any) -> int:
-    from stigmerig.press import build_front_page_digest, build_journal_digest, build_post_digest
+def _dir_has_sentinel_ci(node: Path) -> bool:
+    """Return True if node contains DO_NOT_READ_UNLESS_REQUESTED.md (case-insensitive)."""
+    if not node.is_dir():
+        return False
+    try:
+        return any(entry.name.casefold() == "do_not_read_unless_requested.md" for entry in os.scandir(node))
+    except OSError:
+        return True
+
+
+def _validate_federated_rig_path(raw_rig: str) -> tuple[Optional[Path], Optional[str]]:
+    """Enforce airgap, no-traversal, no-symlink, sentinel, and DB-existence checks before SQLite open."""
+    from stigmerig.db import _is_link_or_junction
+
+    cleaned = str(raw_rig or "").strip()
+    if not cleaned:
+        return None, "empty_path"
+    raw_parts = [p.casefold() for p in cleaned.replace("\\", "/").split("/") if p]
+    if ".." in raw_parts:
+        return None, "path_traversal_blocked"
+    if any(seg in ("restricted", "personal") for seg in raw_parts):
+        return None, "airgap_blocked_segment"
+    cand = Path(cleaned)
+    abs_cand = Path(os.path.abspath(cleaned))
+    for node in (cand, *cand.parents, abs_cand, *abs_cand.parents):
+        if _is_link_or_junction(node):
+            return None, "symlink_or_junction_blocked"
+        if _dir_has_sentinel_ci(node):
+            return None, "sentinel_blocked"
+    if not cand.is_dir():
+        return None, "rig_dir_missing"
+    qdb, adb = cand / "queue.db", cand / "audit.db"
+    if _is_link_or_junction(qdb) or _is_link_or_junction(adb):
+        return None, "db_symlink_blocked"
+    if not (qdb.is_file() and adb.is_file()):
+        return None, "uninitialized_rig"
+    return cand.resolve(), None
+
+
+def _emit_press_output(
+    payload_obj: Mapping[str, Any],
+    args: argparse.Namespace,
+    rig_dir: Path,
+    write_output: Any,
+) -> None:
+    body = str(payload_obj["markdown"]) if args.format == "markdown" else json.dumps(payload_obj, indent=2)
+    out_path = getattr(args, "output", None)
+    if out_path is not None and write_output is not None:
+        write_output(out_path, body if body.endswith("\n") else body + "\n", rig_dir)
+        print(f"Wrote press digest to {out_path}")
+    else:
+        print(body)
+
+
+def _eval_federated_budget_status(sub_rig: Any) -> str:
+    import sqlite3
+    from stigmerig.telemetry import TelemetryExporter
+
+    try:
+        res = TelemetryExporter(sub_rig).evaluate_budget_status()
+        return str(res.get("status") or "unconfigured")
+    except (sqlite3.DatabaseError, OSError, ValueError):
+        return "error"
+
+
+def _load_single_federated_digest(
+    safe_path: Path,
+    seen_repo_ids: set[str],
+) -> tuple[Optional[dict[str, Any]], Optional[tuple[str, dict[str, Any]]], Optional[str]]:
+    from stigmerig.db import StigmeRigDB
+    from stigmerig.policy import validate_rig_policy
+    from stigmerig.press import build_front_page_digest
+    from stigmerig.telemetry import _read_mcp_rbac_stats_dir
+    from stigmerig.ui_actions import _safe_witness_posture
+
+    sub_rig = StigmeRigDB(rig_dir=safe_path)
+    repo_id = _read_press_repo_id(sub_rig.rig_dir)
+    if repo_id in seen_repo_ids:
+        return None, None, "duplicate_repo_id"
+    seen_repo_ids.add(repo_id)
+    tasks, events_by_task, friction, telem = _load_press_inputs(sub_rig, include_posture=False)
+    pol = validate_rig_policy(safe_path)
+    budget_status = _eval_federated_budget_status(sub_rig)
+    rbac = _read_mcp_rbac_stats_dir(safe_path)
+    wp = _safe_witness_posture(safe_path)
+    telem_enriched = {**telem, "budget_status": budget_status, "escalation_posture": pol.get("escalation_posture"), "witness_posture": wp}
+    digest = build_front_page_digest(tasks, events_by_task, friction, telem_enriched, repo_id=repo_id)
+    digest["policy_status"] = str(pol.get("status") or "FAIL")
+    digest["budget_status"] = budget_status
+    digest["mcp_rbac_deny"] = int(rbac.get("deny") or 0)
+    return digest, (repo_id, wp), None
+
+
+def _run_federated_press(args: argparse.Namespace, primary_rig_dir: Path, write_output: Any = None) -> int:
+    import sqlite3
+    from stigmerig.press import build_federated_press_digest, evaluate_federated_press_strict
+
+    digests: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+    witness_postures: dict[str, dict[str, Any]] = {}
+    seen_rigs: set[Path] = set()
+    seen_repo_ids: set[str] = set()
+    out_path = getattr(args, "output", None)
+    for raw_rig in args.federate_rigs:
+        safe_path, err = _validate_federated_rig_path(raw_rig)
+        if err is not None or safe_path is None:
+            skipped.append({"rig_dir": str(raw_rig), "reason": err or "invalid_path"})
+            continue
+        if safe_path in seen_rigs:
+            skipped.append({"rig_dir": str(raw_rig), "reason": "duplicate_rig_dir"})
+            continue
+        seen_rigs.add(safe_path)
+        if out_path is not None and write_output is not None:
+            write_output(out_path, None, safe_path)
+        try:
+            digest, wp_item, dup_err = _load_single_federated_digest(safe_path, seen_repo_ids)
+            if dup_err is not None or digest is None or wp_item is None:
+                skipped.append({"rig_dir": str(raw_rig), "reason": dup_err or "invalid_digest"})
+                continue
+            witness_postures[wp_item[0]] = wp_item[1]
+            digests.append(digest)
+        except (OSError, ValueError, FileNotFoundError, sqlite3.DatabaseError) as exc:
+            skipped.append({"rig_dir": str(raw_rig), "reason": type(exc).__name__})
+    limit = getattr(args, "limit", None)
+    fed = build_federated_press_digest(digests, limit=4 if limit is None else limit, skipped_repos=skipped)
+    if getattr(args, "snapshot", False):
+        from stigmerig.press import build_federated_snapshot_v1, evaluate_federated_snapshot_exit_code
+
+        snap = build_federated_snapshot_v1(fed, witness_postures=witness_postures)
+        _emit_press_output(snap, args, primary_rig_dir, write_output)
+        return evaluate_federated_snapshot_exit_code(snap, strict=bool(getattr(args, "strict", False)), min_repos=getattr(args, "min_repos", None))
+    _emit_press_output(fed, args, primary_rig_dir, write_output)
+    return evaluate_federated_press_strict(fed, strict=bool(getattr(args, "strict", False)))
+
+
+def _run_press_command(args: argparse.Namespace, rig: Any, write_output: Any = None) -> int:
+    from stigmerig.press import apply_front_page_limit, build_front_page_digest, build_journal_digest, build_post_digest
+
+    if getattr(args, "federate_rigs", None):
+        return _run_federated_press(args, rig.rig_dir, write_output=write_output)
 
     repo_id = _read_press_repo_id(rig.rig_dir)
-    tasks, events_by_task, friction, telem = _load_press_inputs(rig)
+    tasks, events_by_task, friction, telem = _load_press_inputs(rig, include_posture=(args.scope == "front_page"))
     by_id = {str(t.get("id") or ""): t for t in tasks}
     if args.scope == "front_page":
-        digest = build_front_page_digest(tasks, events_by_task, friction, telem, repo_id=repo_id)
+        raw_digest = build_front_page_digest(tasks, events_by_task, friction, telem, repo_id=repo_id)
+        digest = apply_front_page_limit(raw_digest, getattr(args, "limit", None))
     elif args.scope == "journal":
         if not args.id:
             raise ValueError("--id is required for --scope journal")
@@ -914,7 +1711,7 @@ def _run_press_command(args: argparse.Namespace, rig: Any) -> int:
         if args.id not in by_id:
             raise KeyError(f"Task '{args.id}' not found")
         digest = build_post_digest(by_id[args.id], events_by_task.get(args.id, ()), _latest_task_audit_hash(rig, args.id), repo_id=repo_id)
-    print(digest["markdown"] if args.format == "markdown" else json.dumps(digest, indent=2))
+    _emit_press_output(digest, args, rig.rig_dir, write_output)
     return 0
 
 
@@ -993,15 +1790,17 @@ def dispatch_stateful_command(
     if args.command == "task":
         return _run_task_command(args, rig, helpers)
     if args.command in ("audit", "board"):
-        return _run_audit_or_board(args, rig)
+        return _run_audit_or_board(args, rig, helpers["write_output"])
     if args.command == "telemetry":
+        if getattr(args, "subcommand", None) == "bundle":
+            return _run_telemetry_bundle(args, rig, helpers["write_output"])
         return helpers["run_telemetry"](args, rig)
     if args.command == "refocus":
         return helpers["run_refocus"](args, rig)
     if args.command == "pushback":
         return _run_pushback_command(args, rig)
     if args.command == "press":
-        return _run_press_command(args, rig)
+        return _run_press_command(args, rig, write_output=helpers["write_output"])
     if args.command == "escalation":
         return _run_escalation_command(args, rig)
     return 0

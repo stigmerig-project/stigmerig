@@ -11,6 +11,7 @@ import hmac
 import http.server
 import json
 import logging
+import os
 from pathlib import Path
 import secrets
 import socketserver
@@ -25,10 +26,15 @@ from stigmerig import __version__
 from stigmerig.db import StigmeRigDB, _is_link_or_junction
 from stigmerig.db_helpers import load_rig_config, resolve_rig_dir
 from stigmerig.ui_actions import (
+    _dir_has_sentinel_ci_local,
     apply_ui_needs_you_resolve,
     apply_ui_status_transition,
     apply_ui_task_edit,
+    build_bundle_payload,
+    build_doctor_payload,
     build_needs_you_queue,
+    build_nist_report_payload,
+    build_policy_payload,
     build_press_payload,
     build_review_card,
     build_telemetry_summary,
@@ -281,6 +287,8 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
         if etag is not None:
             self.send_header("ETag", etag)
             self.send_header("Cache-Control", "no-cache")
+        else:
+            self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(json.dumps(payload).encode("utf-8"))
 
@@ -515,6 +523,40 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
             code, payload = build_press_payload(conn, rig_dir, scope=scope, target_id=target_id, task_filter=hooks.task_filter)
         self._send_json(code, payload, etag=etag if code == 200 else None)
 
+    def _has_sentinel_ancestor(self) -> bool:
+        rig_dir, srv = self._rig_dir(), getattr(self, "server", None)
+        roots = [
+            Path(p)
+            for p in (getattr(srv, "_input_rig_dir", None), getattr(srv, "_raw_rig_dir", None), rig_dir)
+            if p is not None
+        ]
+        seen: set[str] = set()
+        for root in roots:
+            for node in (root, *root.parents):
+                key = str(node)
+                if key in seen:
+                    continue
+                seen.add(key)
+                if _dir_has_sentinel_ci_local(node):
+                    return True
+        return False
+
+    def _handle_get_compliance_endpoint(self, parsed: urllib.parse.ParseResult, builder: Callable[[Path], tuple[int, dict[str, Any]]]) -> None:
+        if parsed.query:
+            self._send_json(400, {"error": "Query parameters not supported"})
+            return
+        if self._has_sentinel_ancestor():
+            self._send_json(403, {"error": "Sentinel-protected rig is airgapped"})
+            return
+        code, payload = builder(self._rig_dir())
+        self._send_json(code, payload)
+
+    def _handle_get_telemetry_summary(self) -> None:
+        if self._has_sentinel_ancestor():
+            self._send_json(403, {"error": "Sentinel-protected rig is airgapped"})
+            return
+        self._send_json(200, build_telemetry_summary(self._rig_dir(), task_filter=self._hooks().task_filter))
+
     def _dispatch_api_get(self, parsed: urllib.parse.ParseResult) -> bool:
         path = parsed.path
         hooks = self._hooks()
@@ -526,7 +568,20 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
         elif path == "/api/session":
             self._handle_session()
         elif path == "/api/telemetry/summary":
-            self._send_json(200, build_telemetry_summary(self._rig_dir(), task_filter=hooks.task_filter))
+            self._handle_get_telemetry_summary()
+        elif path in ("/api/doctor", "/api/nist-report", "/api/policy", "/api/bundle"):
+            srv = self.server
+            builders = {
+                "/api/doctor": build_doctor_payload,
+                "/api/nist-report": build_nist_report_payload,
+                "/api/policy": build_policy_payload,
+                "/api/bundle": lambda rd: build_bundle_payload(
+                    rd,
+                    raw_rig_dir=getattr(srv, "_raw_rig_dir", None),
+                    input_rig_dir=getattr(srv, "_input_rig_dir", None),
+                ),
+            }
+            self._handle_get_compliance_endpoint(parsed, builders[path])
         elif path == "/api/needs-you":
             self._handle_get_needs_you()
         elif path == "/api/press":
@@ -680,6 +735,8 @@ class StigmeRigUIServer(socketserver.ThreadingTCPServer):
         bind_host = str(server_address[0]).strip().lower() if server_address else ""
         if bind_host not in _LOOPBACK_HOSTS:
             raise ValueError(f"Non-loopback UI bind host forbidden: {bind_host!r}")
+        self._input_rig_dir: Optional[Path] = Path(rig_dir) if rig_dir else None
+        self._raw_rig_dir: Optional[Path] = Path(os.path.abspath(str(rig_dir))) if rig_dir else None
         self.rig_dir = Path(rig_dir).resolve() if rig_dir else resolve_rig_dir()
         self.hooks = hooks
         self.csrf_token = csrf_token if csrf_token is not None else secrets.token_urlsafe(24)

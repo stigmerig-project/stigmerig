@@ -215,7 +215,7 @@ def _init_rig(base: Path) -> StigmeRigDB:
 def _start_ui(rig_dir: Path) -> tuple[Any, int, threading.Thread]:
     srv = create_ui_server(rig_dir=rig_dir, port=0)
     port = int(srv.server_address[1])
-    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thr.start()
     return srv, port, thr
 

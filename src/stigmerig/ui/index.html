@@ -12,6 +12,7 @@
   <link rel="stylesheet" href="/api/custom-theme.css">
   <script src="/app.js" defer></script>
   <script src="/inspector.js" defer></script>
+  <script src="/compliance.js" defer></script>
 </head>
 <body>
   <div class="app-shell">
@@ -42,6 +43,7 @@
           <button class="seg-btn" id="btn-view-epics" type="button">Epics</button>
           <button class="seg-btn" id="btn-view-needs-you" type="button">Needs You <span class="badge-pill hidden" id="needs-you-badge">0</span></button>
           <button class="seg-btn" id="btn-view-press" type="button">Press</button>
+          <button class="seg-btn" id="btn-view-compliance" type="button">Compliance</button>
         </div>
 
         <button class="icon-btn" id="btn-theme" type="button" title="Toggle theme">
@@ -62,6 +64,7 @@
         <span class="metric-item">WORM Chain: <span class="metric-val" id="tel-audit">--</span></span>
         <span class="metric-item">Active WIP: <span class="metric-val" id="tel-wip">0</span></span>
         <span class="metric-item">Friction: <span class="metric-val" id="tel-friction">0</span></span>
+        <span class="metric-item hidden" id="tel-rbac-wrap" title="MCP RBAC denials">MCP Deny: <span class="badge-pill" id="tel-rbac-deny">0</span></span>
       </div>
     </div>
 

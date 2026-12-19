@@ -3,6 +3,7 @@
 from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import shutil
 import subprocess
 import threading
 import pytest
@@ -15,17 +16,24 @@ def _git(cwd: Path, *args: str) -> str:
     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
 
-@pytest.fixture
-def rig_repo(tmp_path: Path) -> tuple[Path, StigmeRigDB, WorktreeManager, WaveRunner]:
-    repo = tmp_path / "repo"
-    repo.mkdir()
+@pytest.fixture(scope="module")
+def _rig_repo_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    tmpl = tmp_path_factory.mktemp("wave_precommit_tmpl") / "repo"
+    tmpl.mkdir()
     for cmd in (("init", "-b", "main"), ("config", "user.name", "Test"), ("config", "user.email", "t@local"), ("config", "commit.gpgsign", "false")):
-        _git(repo, *cmd)
-    (repo / "shared.txt").write_text("base\n", encoding="utf-8")
-    _git(repo, "add", "shared.txt")
-    _git(repo, "commit", "-m", "init")
+        _git(tmpl, *cmd)
+    (tmpl / "shared.txt").write_text("base\n", encoding="utf-8")
+    _git(tmpl, "add", "shared.txt")
+    _git(tmpl, "commit", "-m", "init")
+    StigmeRigDB(rig_dir=tmpl / ".stigmerig").init_rig(scaffold_icm=False)
+    return tmpl
+
+
+@pytest.fixture
+def rig_repo(tmp_path: Path, _rig_repo_template: Path) -> tuple[Path, StigmeRigDB, WorktreeManager, WaveRunner]:
+    repo = tmp_path / "repo"
+    shutil.copytree(_rig_repo_template, repo, symlinks=True)
     db = StigmeRigDB(rig_dir=repo / ".stigmerig")
-    db.init_rig(scaffold_icm=False)
     wt_mgr = WorktreeManager(repo_root=repo)
     return repo, db, wt_mgr, WaveRunner(db=db, worktree_mgr=wt_mgr)
 

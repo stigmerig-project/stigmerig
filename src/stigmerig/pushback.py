@@ -202,6 +202,21 @@ def _check_active_task_contradiction(
     return False
 
 
+def _resolve_nested_git_context(
+    repo_root: Path,
+    pkg_root: Path,
+    norm_paths: Sequence[str],
+) -> tuple[Path, list[str]]:
+    """Use pkg_root as git_root when targets live inside a nested git repository."""
+    if pkg_root == repo_root or not (pkg_root / ".git").exists():
+        return repo_root, list(norm_paths)
+    rel_list: list[str] = []
+    for p in norm_paths:
+        abs_p = (repo_root / p).resolve()
+        rel_list.append(abs_p.relative_to(pkg_root).as_posix() if abs_p.is_relative_to(pkg_root) else p)
+    return pkg_root, rel_list
+
+
 def run_pushback_check(
     rig_dir: Path | str,
     paths: Sequence[str],
@@ -219,11 +234,12 @@ def run_pushback_check(
     touches_hf = any(_match_segment_glob(p, g) for p in norm_paths for g in hf_globs)
     hf_no_cp = bool(touches_hf and not _has_recent_checkpoint(repo_root))
 
-    _, tree_digest = compute_working_tree_digest(repo_root) if (repo_root / ".git").exists() else ("", "")
     pkg_root = find_nearest_package_root(repo_root, norm_paths)
+    git_root, git_rel_paths = _resolve_nested_git_context(repo_root, pkg_root, norm_paths)
+    _, tree_digest = compute_working_tree_digest(git_root) if (git_root / ".git").exists() else ("", "")
     topo, cached_cycles, over_budget = _load_or_build_topology(resolved_rig, pkg_root, tree_digest, budget_ms)
-    blast_count, has_cycles = (0, False) if over_budget else _blast_metrics_from_topology(topo, pkg_root, repo_root, norm_paths, cached_cycles)
-    churn_files = _read_recent_churn_files(repo_root, norm_paths)
+    blast_count, has_cycles = (0, False) if over_budget else _blast_metrics_from_topology(topo, pkg_root, git_root, git_rel_paths, cached_cycles)
+    churn_files = _read_recent_churn_files(git_root, git_rel_paths)
     contradicts = _check_active_task_contradiction(resolved_rig, norm_paths, task_id)
 
     verdict = evaluate_pushback_tripwires(

@@ -13,7 +13,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import stigmerig.db as _db_mod
 from stigmerig.db import StigmeRigDB, _is_self_approval, utc_now_iso
@@ -396,53 +396,53 @@ class WorktreeManager:
                 text=True,
             )
 
+    def _validate_merge_target_and_refs(self, branch_name: str, target_branch: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+        if repo_op := _in_progress_git_op(_git_dir(self.repo_root)):
+            return None, f"Repository at {self.repo_root} has in-progress git operation: {repo_op}"
+        raw_target = get_active_branch(self.repo_root) if target_branch is None else target_branch
+        target = raw_target.strip() if isinstance(raw_target, str) else ""
+        if not target or target != raw_target or target.upper() == "HEAD" or target.startswith("-") or target == branch_name:
+            return None, f"Invalid or detached target branch: {raw_target!r}"
+        for ref, label in ((target, f"Target branch {target}"), (branch_name, f"Task branch {branch_name}")):
+            if subprocess.run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{ref}"], cwd=str(self.repo_root), capture_output=True).returncode != 0:
+                return None, f"{label} does not exist"
+        return target, None
+
+    def _verify_clean_worktree_for_merge(self, worktree_path: Path, branch_name: str) -> Optional[str]:
+        if not worktree_path.exists():
+            return None
+        if not self._is_valid_worktree(worktree_path):
+            return f"Worktree at {worktree_path} is not a valid git worktree"
+        if _symbolic_head(worktree_path) != f"refs/heads/{branch_name}":
+            return f"Worktree at {worktree_path} is not on refs/heads/{branch_name}"
+        if wt_op := _in_progress_git_op(_git_dir(worktree_path)):
+            return f"Worktree at {worktree_path} has in-progress git operation: {wt_op}"
+        status_res = subprocess.run(
+            [
+                "git", "status", "--porcelain", "--", ".",
+                ":(exclude).stigmerig", ":(exclude).stigmerig/**",
+                ":(exclude).worktrees", ":(exclude).worktrees/**",
+                ":(exclude)*.db-wal", ":(exclude)*.db-shm",
+            ],
+            cwd=str(worktree_path), capture_output=True, text=True,
+        )
+        if status_res.returncode != 0:
+            return f"Failed to check git status in worktree {worktree_path}: {status_res.stderr.strip()}"
+        if status_res.stdout.strip():
+            return f"Worktree at {worktree_path} has uncommitted changes"
+        return None
+
     @_git_locked
     def merge_worktree(self, task_id: str, target_branch: Optional[str] = None) -> Tuple[bool, str]:
         """Merge task branch back into the target branch."""
         clean_id, worktree_path = self._resolve_worktree_target(task_id)
         branch_name = f"task/{clean_id}"
-        if repo_op := _in_progress_git_op(_git_dir(self.repo_root)):
-            return False, f"Repository at {self.repo_root} has in-progress git operation: {repo_op}"
-        raw_target = get_active_branch(self.repo_root) if target_branch is None else target_branch
-        target = raw_target.strip() if isinstance(raw_target, str) else ""
-        if not target or target != raw_target or target.upper() == "HEAD" or target.startswith("-") or target == branch_name:
-            return False, f"Invalid or detached target branch: {raw_target!r}"
-        for ref, label in ((target, f"Target branch {target}"), (branch_name, f"Task branch {branch_name}")):
-            if subprocess.run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{ref}"], cwd=str(self.repo_root), capture_output=True).returncode != 0:
-                return False, f"{label} does not exist"
+        target, err = self._validate_merge_target_and_refs(branch_name, target_branch)
+        if err is not None or target is None:
+            return False, err or "Invalid target branch"
+        if wt_err := self._verify_clean_worktree_for_merge(worktree_path, branch_name):
+            return False, wt_err
 
-        # Check clean worktree first
-        if worktree_path.exists():
-            if not self._is_valid_worktree(worktree_path):
-                return False, f"Worktree at {worktree_path} is not a valid git worktree"
-            if _symbolic_head(worktree_path) != f"refs/heads/{branch_name}":
-                return False, f"Worktree at {worktree_path} is not on refs/heads/{branch_name}"
-            if wt_op := _in_progress_git_op(_git_dir(worktree_path)):
-                return False, f"Worktree at {worktree_path} has in-progress git operation: {wt_op}"
-            status_res = subprocess.run(
-                [
-                    "git",
-                    "status",
-                    "--porcelain",
-                    "--",
-                    ".",
-                    ":(exclude).stigmerig",
-                    ":(exclude).stigmerig/**",
-                    ":(exclude).worktrees",
-                    ":(exclude).worktrees/**",
-                    ":(exclude)*.db-wal",
-                    ":(exclude)*.db-shm",
-                ],
-                cwd=str(worktree_path),
-                capture_output=True,
-                text=True,
-            )
-            if status_res.returncode != 0:
-                return False, f"Failed to check git status in worktree {worktree_path}: {status_res.stderr.strip()}"
-            if status_res.stdout.strip():
-                return False, f"Worktree at {worktree_path} has uncommitted changes"
-
-        # Ensure we are on target branch
         initial_branch = get_active_branch(self.repo_root)
         switched, merge_ok = bool(initial_branch != target), False
         try:
@@ -450,10 +450,10 @@ class WorktreeManager:
                 checkout = subprocess.run(["git", "checkout", target], cwd=str(self.repo_root), capture_output=True, text=True)
                 if checkout.returncode != 0:
                     return False, f"Failed to checkout {target}: {checkout.stderr}"
-            if err := _run_merge_subprocess(self.repo_root, self.swarm_name, clean_id, branch_name):
-                return False, err
-            self.remove_worktree(clean_id, delete_branch=True)
+            if merge_err := _run_merge_subprocess(self.repo_root, self.swarm_name, clean_id, branch_name):
+                return False, merge_err
             merge_ok = True
+            self.remove_worktree(clean_id, delete_branch=True)
             return True, f"Successfully merged {branch_name} into {target}"
         finally:
             if not merge_ok and switched:
@@ -559,6 +559,220 @@ class WaveRunner:
             commit_msg += f"Model: {effective_model}\n"
         subprocess.run(["git", "commit", "--no-gpg-sign", "-m", commit_msg], cwd=str(worktree_path), env=env, capture_output=True, check=True)
 
+    @staticmethod
+    def _validate_worktree_task_flags(
+        task_id: str,
+        allow_self_approval: Any,
+        check_code_health: Any,
+        kwargs: Dict[str, Any],
+    ) -> Tuple[Any, Optional[str]]:
+        health_waiver = kwargs.pop("health_waiver", None)
+        if kwargs:
+            raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(kwargs))}")
+        if health_waiver is not None and allow_self_approval:
+            return None, "Health waivers are forbidden with allow_self_approval=True"
+        if not isinstance(task_id, str) or not TASK_ID_PATTERN.fullmatch(task_id):
+            return None, f"Invalid task_id: {task_id!r}"
+        if not isinstance(allow_self_approval, bool):
+            return None, "allow_self_approval must be a boolean"
+        if not isinstance(check_code_health, bool):
+            return None, "check_code_health must be a boolean"
+        return health_waiver, None
+
+    @staticmethod
+    def _validate_worktree_task_actors(
+        agent: str,
+        verifier: Optional[str],
+        archetype: Optional[str],
+        model_id: Optional[str],
+        allow_self_approval: bool,
+    ) -> Optional[str]:
+        bad_model = model_id is not None and (not isinstance(model_id, str) or not model_id.strip() or _invalid_meta("ok", model_id))
+        if _invalid_meta(agent, verifier, archetype) or bad_model:
+            return "Invalid or control-character metadata in agent, verifier, archetype, or model_id"
+        if not allow_self_approval:
+            clean_verifier = str(verifier).strip() if verifier is not None else ""
+            if not clean_verifier or _is_self_approval(agent, clean_verifier):
+                return "Independent verifier required unless allow_self_approval is True"
+        return None
+
+    def _claim_task_for_worktree(self, task_id: str, agent: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        with self._db_lock:
+            if (child_err := self._pre_merge_error(task_id, agent, check_lease=False)) is not None:
+                return None, child_err
+            claimed = self.db.claim_task(task_id, agent=agent)
+            task_record = (self.db.get_task(task_id) or {}) if claimed else {}
+        if not claimed:
+            return None, f"Could not claim task {task_id} for {agent}"
+        return task_record, None
+
+    def _resolve_task_exec_meta(
+        self, task_record: Mapping[str, Any], task_id: str, archetype: Optional[str], model_id: Optional[str]
+    ) -> Tuple[str, str, Optional[str]]:
+        db_arch = task_record.get("archetype")
+        use_arg_arch = bool((archetype or "").strip())
+        arch = (archetype or "").strip() if use_arg_arch else (str(db_arch or "").strip() or "diff_synthesizer")
+        task_title = str(task_record.get("title") or "").translate({0: None, 10: None, 13: None}).strip() or f"Task {task_id}"
+        if (not use_arg_arch and db_arch is not None and _invalid_meta("ok", db_arch)) or _invalid_meta("ok", arch):
+            raise ValueError("Invalid or control-character archetype")
+        effective_model = self.db.resolve_task_model(arch, explicit_model=model_id)
+        return arch, task_title, effective_model
+
+    def _prepare_task_exec_dir(self, task_id: str) -> Tuple[Path, Optional[Path], str, str]:
+        if not self.worktree_mgr:
+            return self.db.rig_dir.parent, None, "", ""
+        with self.worktree_mgr._lock:
+            clean_id, _ = self.worktree_mgr._resolve_worktree_target(task_id)
+            if repo_op := _in_progress_git_op(_git_dir(self.worktree_mgr.repo_root)):
+                raise RuntimeError(f"Repository at {self.worktree_mgr.repo_root} has in-progress git operation: {repo_op}")
+            target_branch = get_active_branch(self.worktree_mgr.repo_root)
+            bad_branch = (
+                not target_branch or target_branch != target_branch.strip()
+                or target_branch.upper() == "HEAD" or target_branch.startswith("-")
+                or target_branch == f"task/{clean_id}"
+                or _symbolic_head(self.worktree_mgr.repo_root) != f"refs/heads/{target_branch}"
+            )
+            if bad_branch:
+                raise RuntimeError(f"Invalid or detached target branch: {target_branch!r}")
+            worktree_path = self.worktree_mgr.create_worktree(task_id)
+        return worktree_path, worktree_path, clean_id, target_branch
+
+    def _stage_and_collect_worktree_paths(
+        self, worktree_path: Path, task_id: str, agent: str, target_branch: str, clean_id: str
+    ) -> Tuple[Optional[List[str]], Optional[str]]:
+        expected_ref = f"refs/heads/task/{clean_id}"
+        if not self.worktree_mgr._is_valid_worktree(worktree_path):
+            raise RuntimeError(f"Worktree '{worktree_path}' is not a valid git worktree")
+        if (lease_err := self._pre_merge_error(task_id, agent)) is not None:
+            return None, lease_err
+        if _symbolic_head(worktree_path) != expected_ref:
+            raise RuntimeError(f"Worktree '{worktree_path}' is not on {expected_ref}")
+        if wt_op := _in_progress_git_op(_git_dir(worktree_path)):
+            raise RuntimeError(f"Worktree '{worktree_path}' has in-progress git operation: {wt_op}")
+        subprocess.run(
+            ["git", "add", "--all", "--", ":(exclude).stigmerig", ":(exclude).stigmerig/**", ":(exclude).worktrees", ":(exclude).worktrees/**", ":(exclude)*.db-wal", ":(exclude)*.db-shm"],
+            cwd=str(worktree_path), capture_output=True, check=True,
+        )
+        cached_proc = subprocess.run(["git", "diff", "--cached", "--name-only"], cwd=str(worktree_path), capture_output=True, text=True, check=True)
+        committed_proc = subprocess.run(["git", "diff", "--name-only", f"refs/heads/{target_branch}...{expected_ref}"], cwd=str(self.worktree_mgr.repo_root), capture_output=True, text=True, check=True)
+        touched = sorted({line.strip() for out in (cached_proc.stdout, committed_proc.stdout) for line in out.splitlines() if line.strip()})
+        return touched, None
+
+    def _check_intentional_friction_gate(
+        self, task_id: str, task_record: Mapping[str, Any], touched_paths: Sequence[str], agent: str, ctx: Mapping[str, Any]
+    ) -> Optional[str]:
+        with self._db_lock:
+            triggered = self.db._matches_intentional_friction(task_record, touched_paths)
+        if not triggered:
+            return None
+        friction_err: Optional[str] = None
+        if ctx["allow_self_approval"]:
+            friction_err = f"Self-approval forbidden by intentional friction gate on task '{task_id}'."
+        elif not ctx["evidence_paths"]:
+            friction_err = f"Intentional friction gate requires non-empty SHA-256 evidence on task '{task_id}'."
+        else:
+            try:
+                self.db._validate_and_hash_evidence(ctx["evidence_paths"])
+            except Exception as ev_exc:
+                friction_err = str(ev_exc)
+        if friction_err is not None:
+            with self._db_lock:
+                self.db.fail_task(task_id, agent=agent, reason=friction_err)
+        return friction_err
+
+    def _audit_test_diff_warnings(
+        self, task_id: str, agent: str, arch: str, worktree_path: Path, target_branch: str, clean_id: str
+    ) -> None:
+        expected_ref = f"refs/heads/task/{clean_id}"
+        cached_u0_proc = subprocess.run(
+            ["git", "diff", "--cached", "-U0", "--", ".", *_WORKTREE_EXCLUDE_PATHSPECS],
+            cwd=str(worktree_path), capture_output=True, text=True, check=False,
+        )
+        cached_u0 = cached_u0_proc.stdout if cached_u0_proc.returncode == 0 else ""
+        branch_u0 = _run_worktree_git_diff(self.worktree_mgr.repo_root, ("-U0",), f"refs/heads/{target_branch}...{expected_ref}") or ""
+        vacuous = sorted(set(_detect_tautological_test_additions(cached_u0)) | set(_detect_tautological_test_additions(branch_u0)))
+        if vacuous:
+            print(f"Warning: task '{task_id}' ({arch}) added tautological test assertions in: {', '.join(vacuous)}", file=sys.stderr)
+            with self._db_lock:
+                self.db.log_audit(task_id=task_id, action="vacuous_test_warn", agent=agent, verification_status="warn", payload=json.dumps({"archetype": arch, "test_files": vacuous}))
+        if arch.strip().lower() != "unit_tester":
+            flagged = sorted(set(_detect_test_assertion_deletions(cached_u0)) | set(_detect_test_assertion_deletions(branch_u0)))
+            if flagged:
+                print(f"Warning: task '{task_id}' ({arch}) modified or removed test assertions in: {', '.join(flagged)}", file=sys.stderr)
+                with self._db_lock:
+                    self.db.log_audit(task_id=task_id, action="scope_hygiene_warn", agent=agent, verification_status="warn", payload=json.dumps({"archetype": arch, "test_files": flagged}))
+
+    def _run_test_path_gates(
+        self, task_id: str, agent: str, worktree_path: Path, ctx: Mapping[str, Any], touched_paths: Sequence[str]
+    ) -> Optional[str]:
+        if not any(_is_test_path(p) for p in touched_paths):
+            return None
+        arch, target_branch, clean_id, task_record = ctx["arch"], ctx["target_branch"], ctx["clean_id"], ctx["task_record"]
+        with self._db_lock:
+            is_locked = self.db.is_test_lock_active(task_record)
+            locked = (
+                self.db.resolve_locked_test_paths(touched_paths, base_ref=f"refs/heads/{target_branch}", repo_root=self.worktree_mgr.repo_root)
+                if is_locked and arch.strip().lower() != "unit_tester"
+                else []
+            )
+        if locked:
+            lock_err = f"Test-lock gate blocked non-unit_tester task '{task_id}' ({arch}) from modifying test files: {', '.join(locked)}"
+            with self._db_lock:
+                self.db.log_audit(task_id=task_id, action="test_lock_blocked", agent=agent, verification_status="fail", payload=json.dumps({"archetype": arch, "test_files": locked}))
+                self.db.fail_task(task_id, agent=agent, reason=lock_err)
+            return lock_err
+        self._audit_test_diff_warnings(task_id, agent, arch, worktree_path, target_branch, clean_id)
+        return None
+
+    def _commit_and_merge_worktree(
+        self, worktree_path: Path, target_branch: str, clean_id: str, meta: Tuple[Any, ...]
+    ) -> Tuple[Optional[Dict[str, int]], Optional[Tuple[bool, str]]]:
+        expected_ref = f"refs/heads/task/{clean_id}"
+        task_id = meta[0]
+        diff_proc = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=str(worktree_path), capture_output=True)
+        if diff_proc.returncode not in (0, 1):
+            diff_proc.check_returncode()
+        if diff_proc.returncode == 0:
+            rev_proc = subprocess.run(["git", "rev-list", "--count", f"refs/heads/{target_branch}..{expected_ref}"], cwd=str(self.worktree_mgr.repo_root), capture_output=True, text=True, check=True)
+            if int(rev_proc.stdout.strip()) <= 0:
+                self.worktree_mgr.remove_worktree(task_id, delete_branch=True)
+                return None, None
+        else:
+            self._commit_staged_worktree(worktree_path, meta)
+        metrics = _collect_worktree_diff_metrics(self.worktree_mgr.repo_root, target_branch, expected_ref)
+        return metrics, self.worktree_mgr.merge_worktree(task_id, target_branch=target_branch)
+
+    def _finalize_worktree_changes(
+        self, task_id: str, agent: str, worktree_path: Path, ctx: Mapping[str, Any]
+    ) -> Tuple[Optional[List[str]], Optional[Dict[str, int]], Optional[str]]:
+        with self.worktree_mgr._lock:
+            touched, stage_err = self._stage_and_collect_worktree_paths(worktree_path, task_id, agent, ctx["target_branch"], ctx["clean_id"])
+            if stage_err is not None or touched is None:
+                return None, None, stage_err
+            if (fric_err := self._check_intentional_friction_gate(task_id, ctx["task_record"], touched, agent, ctx)) is not None:
+                return touched, None, fric_err
+            if (test_err := self._run_test_path_gates(task_id, agent, worktree_path, ctx, touched)) is not None:
+                return touched, None, test_err
+            if (health_err := self._enforce_worktree_code_health(task_id, agent, worktree_path, ctx["target_branch"], ctx["task_record"], ctx["check_code_health"], health_waiver=ctx["health_waiver"])) is not None:
+                return touched, None, health_err
+            meta = (task_id, ctx["task_title"], ctx["arch"], agent, ctx["verifier"], ctx["effective_model"], self.swarm_name)
+            metrics, merge_outcome = self._commit_and_merge_worktree(worktree_path, ctx["target_branch"], ctx["clean_id"], meta)
+        if merge_outcome is not None and not merge_outcome[0]:
+            msg = f"Merge failed: {merge_outcome[1]}"
+            with self._db_lock:
+                self.db.fail_task(task_id, agent=agent, reason=msg)
+            return touched, metrics, msg
+        return touched, metrics, None
+
+    def _handle_task_run_exception(self, task_id: str, agent: str, exc: Exception) -> Tuple[bool, str]:
+        err_msg = f"{exc}: {d}" if isinstance(exc, subprocess.CalledProcessError) and (d := _proc_detail(exc)) and d not in str(exc) else str(exc)
+        try:
+            with self._db_lock:
+                self.db.fail_task(task_id, agent=agent, reason=err_msg)
+        except Exception as db_exc:
+            return False, f"Task error: {err_msg} (fail_task error: {db_exc})"
+        return False, f"Task error: {err_msg}"
+
     def run_task_in_worktree(
         self,
         task_id: str,
@@ -573,217 +787,36 @@ class WaveRunner:
         **kwargs: Any,
     ) -> Tuple[bool, str]:
         """Execute a single task inside an isolated worktree."""
-        health_waiver = kwargs.pop("health_waiver", None)
-        if kwargs:
-            raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(kwargs))}")
-        if health_waiver is not None and allow_self_approval:
-            return False, "Health waivers are forbidden with allow_self_approval=True"
-        if not isinstance(task_id, str) or not TASK_ID_PATTERN.fullmatch(task_id):
-            return False, f"Invalid task_id: {task_id!r}"
-        if not isinstance(allow_self_approval, bool):
-            return False, "allow_self_approval must be a boolean"
-        if not isinstance(check_code_health, bool):
-            return False, "check_code_health must be a boolean"
-        if _invalid_meta(agent, verifier, archetype) or (
-            model_id is not None and (not isinstance(model_id, str) or not model_id.strip() or _invalid_meta("ok", model_id))
-        ):
-            return False, "Invalid or control-character metadata in agent, verifier, archetype, or model_id"
-        if not allow_self_approval:
-            clean_verifier = str(verifier).strip() if verifier is not None else ""
-            if not clean_verifier or _is_self_approval(agent, clean_verifier):
-                return False, "Independent verifier required unless allow_self_approval is True"
-
-        with self._db_lock:
-            if (child_err := self._pre_merge_error(task_id, agent, check_lease=False)) is not None:
-                return False, child_err
-            claimed = self.db.claim_task(task_id, agent=agent)
-            task_record = (self.db.get_task(task_id) or {}) if claimed else {}
-        if not claimed:
-            return False, f"Could not claim task {task_id} for {agent}"
-
-        db_arch = task_record.get("archetype")
-        use_arg_arch = bool((archetype or "").strip())
-        arch = (archetype or "").strip() if use_arg_arch else (str(db_arch or "").strip() or "diff_synthesizer")
-        task_title = str(task_record.get("title") or "").translate({0: None, 10: None, 13: None}).strip() or f"Task {task_id}"
-
-        worktree_path: Optional[Path] = None
-        touched_paths: List[str] = []
+        health_waiver, flag_err = self._validate_worktree_task_flags(task_id, allow_self_approval, check_code_health, kwargs)
+        if flag_err is not None:
+            return False, flag_err
+        if (actor_err := self._validate_worktree_task_actors(agent, verifier, archetype, model_id, allow_self_approval)) is not None:
+            return False, actor_err
+        task_record, claim_err = self._claim_task_for_worktree(task_id, agent)
+        if claim_err is not None or task_record is None:
+            return False, claim_err or f"Could not claim task {task_id} for {agent}"
         try:
-            if (not use_arg_arch and db_arch is not None and _invalid_meta("ok", db_arch)) or _invalid_meta("ok", arch):
-                raise ValueError("Invalid or control-character archetype")
-            effective_model = self.db.resolve_task_model(arch, explicit_model=model_id)
-            if self.worktree_mgr:
-                with self.worktree_mgr._lock:
-                    clean_id, _ = self.worktree_mgr._resolve_worktree_target(task_id)
-                    if repo_op := _in_progress_git_op(_git_dir(self.worktree_mgr.repo_root)):
-                        raise RuntimeError(f"Repository at {self.worktree_mgr.repo_root} has in-progress git operation: {repo_op}")
-                    target_branch = get_active_branch(self.worktree_mgr.repo_root)
-                    if not target_branch or target_branch != target_branch.strip() or target_branch.upper() == "HEAD" or target_branch.startswith("-") or target_branch == f"task/{clean_id}" or _symbolic_head(self.worktree_mgr.repo_root) != f"refs/heads/{target_branch}":
-                        raise RuntimeError(f"Invalid or detached target branch: {target_branch!r}")
-                    worktree_path = self.worktree_mgr.create_worktree(task_id)
-                exec_dir = worktree_path
-            else:
-                exec_dir = self.db.rig_dir.parent
-
-            success = action_fn(exec_dir)
-            if not success:
+            arch, task_title, effective_model = self._resolve_task_exec_meta(task_record, task_id, archetype, model_id)
+            exec_dir, worktree_path, clean_id, target_branch = self._prepare_task_exec_dir(task_id)
+            if not action_fn(exec_dir):
                 with self._db_lock:
                     self.db.fail_task(task_id, agent=agent, reason="Action function returned False")
                 return False, f"Task {task_id} execution failed"
-
+            touched_paths: List[str] = []
             captured_diff_metrics: Optional[Dict[str, int]] = None
             if self.worktree_mgr and worktree_path:
-                expected_ref = f"refs/heads/task/{clean_id}"
-                merge_outcome: Optional[Tuple[bool, str]] = None
-                with self.worktree_mgr._lock:
-                    if not self.worktree_mgr._is_valid_worktree(worktree_path):
-                        raise RuntimeError(f"Worktree '{worktree_path}' is not a valid git worktree")
-                    if (lease_err := self._pre_merge_error(task_id, agent)) is not None:
-                        return False, lease_err
-                    if _symbolic_head(worktree_path) != expected_ref:
-                        raise RuntimeError(f"Worktree '{worktree_path}' is not on {expected_ref}")
-                    if wt_op := _in_progress_git_op(_git_dir(worktree_path)):
-                        raise RuntimeError(f"Worktree '{worktree_path}' has in-progress git operation: {wt_op}")
-                    subprocess.run(
-                        ["git", "add", "--all", "--", ":(exclude).stigmerig", ":(exclude).stigmerig/**", ":(exclude).worktrees", ":(exclude).worktrees/**", ":(exclude)*.db-wal", ":(exclude)*.db-shm"],
-                        cwd=str(worktree_path),
-                        capture_output=True,
-                        check=True,
-                    )
-                    cached_proc = subprocess.run(
-                        ["git", "diff", "--cached", "--name-only"],
-                        cwd=str(worktree_path),
-                        capture_output=True,
-                        text=True,
-                        check=True,
-                    )
-                    committed_proc = subprocess.run(
-                        ["git", "diff", "--name-only", f"refs/heads/{target_branch}...{expected_ref}"],
-                        cwd=str(self.worktree_mgr.repo_root),
-                        capture_output=True,
-                        text=True,
-                        check=True,
-                    )
-                    touched_paths = sorted({
-                        line.strip()
-                        for out in (cached_proc.stdout, committed_proc.stdout)
-                        for line in out.splitlines()
-                        if line.strip()
-                    })
-                    with self._db_lock:
-                        friction_triggered = self.db._matches_intentional_friction(task_record, touched_paths)
-                    if friction_triggered:
-                        friction_err: Optional[str] = None
-                        if allow_self_approval:
-                            friction_err = f"Self-approval forbidden by intentional friction gate on task '{task_id}'."
-                        elif not evidence_paths:
-                            friction_err = f"Intentional friction gate requires non-empty SHA-256 evidence on task '{task_id}'."
-                        else:
-                            try:
-                                self.db._validate_and_hash_evidence(evidence_paths)
-                            except Exception as ev_exc:
-                                friction_err = str(ev_exc)
-                        if friction_err is not None:
-                            with self._db_lock:
-                                self.db.fail_task(task_id, agent=agent, reason=friction_err)
-                            return False, friction_err
-                    if any(_is_test_path(p) for p in touched_paths):
-                        with self._db_lock:
-                            is_locked = self.db.is_test_lock_active(task_record)
-                            locked = (
-                                self.db.resolve_locked_test_paths(
-                                    touched_paths,
-                                    base_ref=f"refs/heads/{target_branch}",
-                                    repo_root=self.worktree_mgr.repo_root,
-                                )
-                                if is_locked and arch.strip().lower() != "unit_tester"
-                                else []
-                            )
-                        if locked:
-                            lock_err = (
-                                f"Test-lock gate blocked non-unit_tester task '{task_id}' ({arch}) "
-                                f"from modifying test files: {', '.join(locked)}"
-                            )
-                            with self._db_lock:
-                                self.db.log_audit(
-                                    task_id=task_id,
-                                    action="test_lock_blocked",
-                                    agent=agent,
-                                    verification_status="fail",
-                                    payload=json.dumps({"archetype": arch, "test_files": locked}),
-                                )
-                                self.db.fail_task(task_id, agent=agent, reason=lock_err)
-                            return False, lock_err
-                        cached_u0_proc = subprocess.run(
-                            ["git", "diff", "--cached", "-U0", "--", ".", *_WORKTREE_EXCLUDE_PATHSPECS],
-                            cwd=str(worktree_path),
-                            capture_output=True,
-                            text=True,
-                            check=False,
-                        )
-                        cached_u0 = cached_u0_proc.stdout if cached_u0_proc.returncode == 0 else ""
-                        branch_u0 = _run_worktree_git_diff(
-                            self.worktree_mgr.repo_root,
-                            ("-U0",),
-                            f"refs/heads/{target_branch}...{expected_ref}",
-                        ) or ""
-                        vacuous_tests = sorted(
-                            set(_detect_tautological_test_additions(cached_u0))
-                            | set(_detect_tautological_test_additions(branch_u0))
-                        )
-                        if vacuous_tests:
-                            print(
-                                f"Warning: task '{task_id}' ({arch}) added tautological test assertions in: {', '.join(vacuous_tests)}",
-                                file=sys.stderr,
-                            )
-                            with self._db_lock:
-                                self.db.log_audit(
-                                    task_id=task_id,
-                                    action="vacuous_test_warn",
-                                    agent=agent,
-                                    verification_status="warn",
-                                    payload=json.dumps({"archetype": arch, "test_files": vacuous_tests}),
-                                )
-                        if arch.strip().lower() != "unit_tester":
-                            flagged_tests = sorted(
-                                set(_detect_test_assertion_deletions(cached_u0))
-                                | set(_detect_test_assertion_deletions(branch_u0))
-                            )
-                            if flagged_tests:
-                                print(
-                                    f"Warning: task '{task_id}' ({arch}) modified or removed test assertions in: {', '.join(flagged_tests)}",
-                                    file=sys.stderr,
-                                )
-                                with self._db_lock:
-                                    self.db.log_audit(
-                                        task_id=task_id,
-                                        action="scope_hygiene_warn",
-                                        agent=agent,
-                                        verification_status="warn",
-                                        payload=json.dumps({"archetype": arch, "test_files": flagged_tests}),
-                                    )
-                    if (health_err := self._enforce_worktree_code_health(task_id, agent, worktree_path, target_branch, task_record, check_code_health, health_waiver=health_waiver)) is not None:
-                        return False, health_err
-                    diff_proc = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=str(worktree_path), capture_output=True)
-                    if diff_proc.returncode not in (0, 1):
-                        diff_proc.check_returncode()
-                    if diff_proc.returncode == 0:
-                        rev_proc = subprocess.run(["git", "rev-list", "--count", f"refs/heads/{target_branch}..{expected_ref}"], cwd=str(self.worktree_mgr.repo_root), capture_output=True, text=True, check=True)
-                        if int(rev_proc.stdout.strip()) > 0:
-                            captured_diff_metrics = _collect_worktree_diff_metrics(self.worktree_mgr.repo_root, target_branch, expected_ref)
-                            merge_outcome = self.worktree_mgr.merge_worktree(task_id, target_branch=target_branch)
-                        else:
-                            self.worktree_mgr.remove_worktree(task_id, delete_branch=True)
-                    else:
-                        self._commit_staged_worktree(worktree_path, (task_id, task_title, arch, agent, verifier, effective_model, self.swarm_name))
-                        captured_diff_metrics = _collect_worktree_diff_metrics(self.worktree_mgr.repo_root, target_branch, expected_ref)
-                        merge_outcome = self.worktree_mgr.merge_worktree(task_id, target_branch=target_branch)
-                if merge_outcome is not None and not merge_outcome[0]:
-                    with self._db_lock:
-                        self.db.fail_task(task_id, agent=agent, reason=f"Merge failed: {merge_outcome[1]}")
-                    return False, f"Merge failed: {merge_outcome[1]}"
-
-            waiver_fu = [str(health_waiver["payback_title"])] if isinstance(health_waiver, dict) and health_waiver.get("payback_title") else None
+                ctx = {
+                    "arch": arch, "task_title": task_title, "effective_model": effective_model,
+                    "verifier": verifier, "allow_self_approval": allow_self_approval,
+                    "evidence_paths": evidence_paths, "check_code_health": check_code_health,
+                    "health_waiver": health_waiver, "task_record": task_record,
+                    "clean_id": clean_id, "target_branch": target_branch,
+                }
+                touched_opt, captured_diff_metrics, fin_err = self._finalize_worktree_changes(task_id, agent, worktree_path, ctx)
+                if fin_err is not None:
+                    return False, fin_err
+                touched_paths = touched_opt or []
+            waiver_fu = [str(health_waiver["payback_title"])] if isinstance(health_waiver, Mapping) and health_waiver.get("payback_title") else None
             with self._db_lock:
                 return self.db.complete_task(
                     task_id=task_id, agent=agent, verifier=verifier, allow_self_approval=allow_self_approval,
@@ -791,13 +824,7 @@ class WaveRunner:
                     diff_metrics=captured_diff_metrics, archetype=arch, follow_ups=waiver_fu,
                 )
         except Exception as exc:
-            err_msg = f"{exc}: {d}" if isinstance(exc, subprocess.CalledProcessError) and (d := _proc_detail(exc)) and d not in str(exc) else str(exc)
-            try:
-                with self._db_lock:
-                    self.db.fail_task(task_id, agent=agent, reason=err_msg)
-            except Exception as db_exc:
-                return False, f"Task error: {err_msg} (fail_task error: {db_exc})"
-            return False, f"Task error: {err_msg}"
+            return self._handle_task_run_exception(task_id, agent, exc)
 
     def _check_waived_worktree_health(
         self, task_id: str, agent: str, worktree_path: Path, target_branch: str, waiver: Optional[Dict[str, Any]]

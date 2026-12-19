@@ -30,13 +30,31 @@ from stigmerig.topology import (
 from stigmerig.wave import WaveRunner, WorktreeManager
 
 
+_BARE_GIT_TMPL_DIR: tempfile.TemporaryDirectory[str] | None = None
+_BARE_GIT_TMPL_PATH: Path | None = None
+
+
+def _get_bare_git_template() -> Path:
+    global _BARE_GIT_TMPL_DIR, _BARE_GIT_TMPL_PATH
+    if _BARE_GIT_TMPL_PATH is None or not _BARE_GIT_TMPL_PATH.exists():
+        _BARE_GIT_TMPL_DIR = tempfile.TemporaryDirectory()
+        tmpl = Path(_BARE_GIT_TMPL_DIR.name) / "bare_git"
+        tmpl.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-b", "main"], cwd=str(tmpl), check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(tmpl), check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(tmpl), check=True, capture_output=True)
+        _BARE_GIT_TMPL_PATH = tmpl
+    return _BARE_GIT_TMPL_PATH
+
+
 def _git_init_commit(repo_dir: Path, files: dict[str, str], message: str = "init") -> None:
     """Create a hermetic git repo commit for diff ratchet and WaveRunner tests."""
-    repo_dir.mkdir(parents=True, exist_ok=True)
     if not (repo_dir / ".git").exists():
-        subprocess.run(["git", "init", "-b", "main"], cwd=str(repo_dir), check=True, capture_output=True)
-        subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(repo_dir), check=True, capture_output=True)
-        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo_dir), check=True, capture_output=True)
+        tmpl = _get_bare_git_template()
+        if repo_dir.exists():
+            shutil.copytree(tmpl / ".git", repo_dir / ".git", symlinks=True)
+        else:
+            shutil.copytree(tmpl, repo_dir, symlinks=True)
     for rel, body in files.items():
         fpath = repo_dir / rel
         fpath.parent.mkdir(parents=True, exist_ok=True)
