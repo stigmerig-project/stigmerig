@@ -53,7 +53,7 @@ Declare: `[skill: stigmerig-sprint-batch | engine: stigmerig | mode: stigmergic-
 
 ### Stage 3: Separation of Duties & Diff-Shrink Rework
 - Implementers acquire CAS leases (`stigmerig task claim --id <id> --agent <agent>`).
-- Never self-approve tasks; route verification to independent verifiers or leaf subagents using the active harness's native delegation primitive with explicit file paths and output schemas.
+- Never self-approve tasks. Route verification to independent verifiers or leaf subagents using native delegation with explicit file paths and output schemas.
 - Apply targeted edits with unique surrounding context anchors so non-adjacent patch hunks never collide or match ambiguous lines.
 - Use `--lock-tests` during builder waves so test files stay immutable after `unit_tester` lands failing tests.
 - **Diff-Shrink Rework Rule:** Cap rework at 2 rounds (`3` total dispatches). Pass only failing criteria, stderr, and diffs. Escalate after round 2 via `stigmerig task fail`. Include a brief plain-language summary of the blocker and needed decision.
@@ -62,8 +62,9 @@ Declare: `[skill: stigmerig-sprint-batch | engine: stigmerig | mode: stigmergic-
 Before committing on the current target branch:
 1. Run `stigmerig gate --staged --json` as the default single-process pre-commit check (or `secrets scan --staged`, `traps scan`, and `health diff` individually when granular output is needed).
 2. Verify behavior across non-linear state transitions (mid-flight resets, rapid mode toggles, and runtime theme switches) alongside happy-path checks.
-3. Transition via `stigmerig task review` + `stigmerig task approve` (or `stigmerig task done --verifier <v> --evidence <path>`), passing repeatable `--follow-up "<title>"` flags for non-blocking `DEFER` items.
-4. Commit modified task files cleanly (`git add <explicit-paths> && git commit -m "<type>(<id>): <summary>"`).
+3. Transition via `stigmerig task review` + `stigmerig task approve` (or `stigmerig task done --verifier <v> --evidence <path>`). Pass `--rework-rounds <n>` to record review rework loops, `--friction "<note>"` on every gate failure, and repeatable `--follow-up "<title>"` flags for non-blocking `DEFER` items.
+4. Save failing Red-First test output under `<rig_dir>/evidence/<TASK-ID>-red.txt` before editing production code.
+5. Commit modified task files cleanly (`git add <explicit-paths> && git commit -m "<type>(<id>): <summary>"`).
 
 ### Stage 5: Wave Retro, Swarm Traps, & Plan Archiving
 1. Run `stigmerig telemetry metrics --json` after each wave to inspect `dmv_alert` (`verify_only_ratio <= 0.30`), `review_bottleneck_alert`, `oversized_diff_tasks`, and auto-harvested blocker traps in `traps.json`.

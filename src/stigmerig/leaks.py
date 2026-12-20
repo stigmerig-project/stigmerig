@@ -193,10 +193,11 @@ def _walk_scannable_files(
     pruned_dirs: set[str],
     sentinel_files: set[str],
     ignore_files: set[str],
-) -> tuple[list[Path], list[dict[str, str]]]:
+    max_files: Optional[int] = None,
+) -> tuple[list[Path], list[dict[str, str]], bool]:
     """Walk root tree recursively while pruning ignored, link/junction, or sentinel directories."""
     if _is_link_or_junction(root) or _dir_has_sentinel(root, sentinel_files):
-        return [], []
+        return [], [], False
     files: list[Path] = []
     warnings: list[dict[str, str]] = []
     for cur_dir, dirs, filenames in os.walk(root):
@@ -219,7 +220,9 @@ def _walk_scannable_files(
                 continue
             if _is_scannable_file(fpath, ignore_files):
                 files.append(fpath)
-    return files, warnings
+                if max_files is not None and len(files) > max_files:
+                    return files, warnings, True
+    return files, warnings, False
 
 
 def _filter_explicit_paths(
@@ -239,7 +242,7 @@ def _filter_explicit_paths(
         if not target.exists() or _is_link_or_junction(target) or _has_ancestor_sentinel(target, root, sentinel_files):
             continue
         if target.is_dir():
-            sub_files, sub_warns = _walk_scannable_files(target, pruned_dirs, sentinel_files, ignore_files)
+            sub_files, sub_warns, _ = _walk_scannable_files(target, pruned_dirs, sentinel_files, ignore_files)
             for item in sub_files:
                 if item not in seen:
                     seen.add(item)
@@ -342,6 +345,15 @@ def scan_git_history_for_secrets(
     return findings
 
 
+def _validate_max_files_limit(raw_limit: Any) -> Optional[int]:
+    """Validate optional --max-files limit; reject booleans and non-positive integers."""
+    if raw_limit is None:
+        return None
+    if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit <= 0:
+        raise ValueError("--max-files must be a positive integer")
+    return raw_limit
+
+
 def run_secret_scan(root: str | Path, **options: Any) -> dict[str, Any]:
     """Execute configurable secret scan across paths, staged files, or git history."""
     root_path = Path(root).resolve()
@@ -352,6 +364,9 @@ def run_secret_scan(root: str | Path, **options: Any) -> dict[str, Any]:
     paths = options.get("paths")
     staged_only = bool(options.get("staged_only", False))
     git_history = int(options.get("git_history", 0))
+    allow_large_root = bool(options.get("allow_large_root", False))
+    max_files = _validate_max_files_limit(options.get("max_files"))
+    walk_cap = None if allow_large_root else max_files
 
     raw_targets: Sequence[str | Path] | None = paths
     if staged_only:
@@ -360,7 +375,16 @@ def run_secret_scan(root: str | Path, **options: Any) -> dict[str, Any]:
     if raw_targets is not None:
         files, warnings = _filter_explicit_paths(root_path, raw_targets, pruned, sentinels, ignores)
     else:
-        files, warnings = _walk_scannable_files(root_path, pruned, sentinels, ignores)
+        files, warnings, exceeded = _walk_scannable_files(root_path, pruned, sentinels, ignores, max_files=walk_cap)
+        if exceeded:
+            return {
+                "ok": False,
+                "aborted_reason": "max_files_exceeded",
+                "scanned_files": len(files),
+                "max_files": max_files,
+                "findings": [],
+                "warnings": [],
+            }
 
     findings: list[dict[str, Any]] = []
     use_entropy = bool(options.get("entropy", False))
@@ -396,7 +420,7 @@ def scan_secrets_in_paths(
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Scan workspace or repository paths for secret and credential leaks."""
-    _ALLOWED = {"ignore_files", "extra_patterns", "entropy"}
+    _ALLOWED = {"ignore_files", "extra_patterns", "entropy", "max_files", "allow_large_root"}
     unexpected = set(kwargs) - _ALLOWED
     if unexpected:
         raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(unexpected))}")
@@ -410,6 +434,8 @@ def scan_secrets_in_paths(
         ignore_files=kwargs.get("ignore_files", ()),
         extra_patterns=kwargs.get("extra_patterns", ()),
         entropy=bool(kwargs.get("entropy", False)),
+        max_files=kwargs.get("max_files"),
+        allow_large_root=bool(kwargs.get("allow_large_root", False)),
     )
 
 
@@ -418,11 +444,13 @@ def add_secrets_parser(subparsers: Any) -> argparse.ArgumentParser:
     p_sec = subparsers.add_parser("secrets", help="Scan files and staged diffs for credential leaks")
     sec_sub = p_sec.add_subparsers(dest="subcommand", required=True)
     p_scan = sec_sub.add_parser("scan", help="Scan directory, staged files, or explicit paths")
-    p_scan.add_argument("--root", default=".", help="Repository or directory root to scan")
+    p_scan.add_argument("--root", default=None, help="Repository or directory root (defaults to --rig-dir parent when explicit)")
     p_scan.add_argument("--staged", action="store_true", help="Scan only git staged files")
     p_scan.add_argument("--paths", nargs="+", default=None, help="Explicit file or directory paths")
     p_scan.add_argument("--git-history", type=int, default=0, help="Scan last N commits in git history")
     p_scan.add_argument("--entropy", action="store_true", default=False, help="Enable opt-in Shannon-entropy DLP scanning")
+    p_scan.add_argument("--max-files", type=int, default=10000, dest="max_files", help="Abort directory walk if scannable files exceed limit")
+    p_scan.add_argument("--allow-large-root", action="store_true", default=False, dest="allow_large_root", help="Bypass --max-files guard")
     p_scan.add_argument("--json", action="store_true", help="Emit structured JSON output")
     return p_sec
 
@@ -435,7 +463,8 @@ def _print_secrets_text(res: dict[str, Any]) -> None:
         loc = f":{item['line']}" if "line" in item else ""
         print(f"[FAIL] {item['description']} found in {item['path']}{loc}")
     status = "PASS" if res["ok"] else "FAIL"
-    print(f"[{status}] Scanned {res['scanned_files']} file(s), {len(res['findings'])} finding(s).")
+    reason = f" ({res['aborted_reason']})" if res.get("aborted_reason") else ""
+    print(f"[{status}]{reason} Scanned {res['scanned_files']} file(s), {len(res['findings'])} finding(s).")
 
 
 def _load_leaks_rig_defaults(args: argparse.Namespace, root_path: Path) -> dict[str, Any]:
@@ -457,12 +486,30 @@ def _load_leaks_rig_defaults(args: argparse.Namespace, root_path: Path) -> dict[
     }
 
 
+def _resolve_secrets_root(args: argparse.Namespace) -> Path:
+    """Resolve secrets scan root; re-root only when --root is omitted and --rig-dir is explicit."""
+    raw_root = getattr(args, "root", None)
+    if raw_root is not None:
+        return Path(raw_root).resolve()
+    explicit_rig = getattr(args, "rig_dir", None)
+    if explicit_rig:
+        from stigmerig.db import resolve_rig_dir
+
+        return resolve_rig_dir(explicit_rig).parent.resolve()
+    return Path(".").resolve()
+
+
 def run_secrets_command(args: argparse.Namespace) -> int:
     """Validate flags and run `stigmerig secrets scan`."""
     if getattr(args, "git_history", 0) < 0:
         print("[ERROR] --git-history must be >= 0", file=sys.stderr)
         return 1
-    root_path = Path(args.root).resolve()
+    try:
+        max_files = _validate_max_files_limit(getattr(args, "max_files", 10000))
+    except ValueError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+    root_path = _resolve_secrets_root(args)
     if not root_path.exists():
         print(f"[ERROR] Scan root does not exist: {root_path}", file=sys.stderr)
         return 1
@@ -477,6 +524,8 @@ def run_secrets_command(args: argparse.Namespace) -> int:
         ignore_files=defaults["ignore_files"],
         extra_patterns=defaults["extra_patterns"],
         entropy=bool(getattr(args, "entropy", False)),
+        max_files=max_files,
+        allow_large_root=bool(getattr(args, "allow_large_root", False)),
     )
     if getattr(args, "json", False):
         print(json.dumps(res, indent=2))

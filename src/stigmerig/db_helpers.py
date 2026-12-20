@@ -796,13 +796,9 @@ _CODEOWNERS_CANDIDATES: Tuple[str, ...] = ("CODEOWNERS", ".github/CODEOWNERS", "
 
 def _is_reparse_link(path: Path) -> bool:
     """Return True when path is a POSIX symlink or Windows reparse junction."""
-    if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
-        return True
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    return stat.S_ISLNK(st.st_mode) or (getattr(st, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS)
+    from stigmerig.safe_io import is_reparse_or_junction
+
+    return is_reparse_or_junction(path)
 
 
 _MAX_TELEMETRY_FILE_BYTES: int = 1_048_576
@@ -817,30 +813,16 @@ def _read_regular_nonlink_text(
     errors: str = "strict",
 ) -> Optional[str]:
     """Read a regular non-symlink file within max_bytes without following symlinks."""
+    from stigmerig.safe_io import read_regular_nonlink_text
+
     if rig_dir is not None and _is_reparse_link(rig_dir):
         return None
     if _is_reparse_link(path) or not path.is_file():
         return None
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(str(path), flags)
-    except OSError:
+        return read_regular_nonlink_text(path, max_bytes=max_bytes, errors=errors)
+    except (ValueError, OSError):
         return None
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_size > max_bytes:
-            return None
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            raw = fh.read(max_bytes + 1)
-        if len(raw) > max_bytes:
-            return None
-        return raw.decode("utf-8", errors=errors)
-    except (OSError, UnicodeDecodeError):
-        return None
-    finally:
-        if fd >= 0:
-            os.close(fd)
 
 
 def _check_safe_policy_file(path: Path, label: str) -> None:

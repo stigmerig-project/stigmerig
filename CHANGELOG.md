@@ -3,6 +3,25 @@
 All notable public changes to StigmeRig are documented in this file.
 This project uses Semantic Versioning and keeps zero runtime dependencies (`dependencies = []`).
 
+## [0.6.1] - 2026-12-20
+
+### Added
+
+- **Scoped Scan Roots & `--max-files` Guard (`leaks.py`, `health.py`):** Defaulted unscoped scans to the rig's parent root instead of sweeping unrelated workspace directories, and added a `--max-files` cap to bound scan duration.
+- **Shared Safe I/O & Terminal Sanitizers (`safe_io.py`, `term_sanitize.py`):** Extracted reusable regular non-link JSON readers and terminal/markdown sanitization helpers across CLI, policy, gate, and doctor paths.
+- **Rework Telemetry (`db.py`, `telemetry.py`, `cli.py`):** Added `rework_rounds` tracking on task completions and telemetry rollups.
+- **Release Readiness Check (`doctor.py`, `cli.py`):** Added `doctor --release-check` to detect editable package version drift, manifest release-pin mismatch, and expired task leases.
+- **AppSec Pre-Review Traps (`stigmerig.traps.json`):** Added `TRAP-STIG-001` through `TRAP-STIG-003` to catch recurring security and quoting defects before review.
+
+### Changed
+
+- **Upstream Sprint Batch Skill (`stigmerig-sprint-batch/SKILL.md`):** Hardened with Red-First TDD evidence gates, two-speed pytest execution, scoped secrets scans, and pre-review trap checks.
+
+### Security
+
+- Hardened regular non-link JSON I/O with `O_NOFOLLOW | O_NONBLOCK`, `os.fstat`, Windows reparse-point checks, and `RecursionError` guards (`safe_io.py`).
+- Hardened terminal and markdown sanitizers against OSC/CSI/C1/BiDi control sequences and enforced shell-safe `--rig-dir` quoting (`term_sanitize.py`).
+
 ## [0.6.0] - 2026-12-19
 
 ### Added

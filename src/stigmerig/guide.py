@@ -17,8 +17,8 @@ GUIDE_TOPICS: Dict[str, Dict[str, Any]] = {
     },
     "doctor": {
         "summary": "Run 4-chunk health triage (read-only unless --fix without --dry-run).",
-        "commands": ["stigmerig doctor", "stigmerig doctor --compact", "stigmerig doctor --guided", "stigmerig doctor --guided --json", "stigmerig doctor --fix-preview", "stigmerig doctor --fix --dry-run", "stigmerig doctor --check-skills --json", "stigmerig doctor --check-skills --strict --json", "stigmerig doctor --markdown", "stigmerig doctor --markdown --strict --output <file>", "stigmerig doctor --json", "stigmerig doctor --strict"],
-        "flags": ["--rig-dir", "--json", "--compact", "--guided", "--fix-preview", "--fix", "--dry-run", "--check-skills", "--markdown", "--strict", "--output"],
+        "commands": ["stigmerig doctor", "stigmerig doctor --compact", "stigmerig doctor --guided", "stigmerig doctor --guided --json", "stigmerig doctor --release-check --json", "stigmerig doctor --fix-preview", "stigmerig doctor --fix --dry-run", "stigmerig doctor --check-skills --json", "stigmerig doctor --check-skills --strict --json", "stigmerig doctor --markdown", "stigmerig doctor --markdown --strict --output <file>", "stigmerig doctor --json", "stigmerig doctor --strict"],
+        "flags": ["--rig-dir", "--json", "--compact", "--guided", "--release-check", "--fix-preview", "--fix", "--dry-run", "--check-skills", "--markdown", "--strict", "--output"],
         "exit_codes": {"0": "Healthy (or warnings without --strict)", "1": "Critical defect, warning with --strict, skipped --fix action, or post-fix critical", "2": "Unsafe --fix state blocked"},
         "json_keys": ["schema_version", "ok", "exit_code", "dry_run", "status", "before_status", "after_status", "elapsed_ms", "state_and_audit", "policy_and_hygiene", "queue_and_leases", "verdict", "read_only", "total_fixes", "steps", "mode", "truncated_steps", "cards", "cowan_summary", "next_command", "skills", "blocked_reason", "applied", "skipped"],
     },
@@ -39,7 +39,7 @@ GUIDE_TOPICS: Dict[str, Dict[str, Any]] = {
     "task": {
         "summary": "Create, list, claim, review, approve, or close tasks.",
         "commands": ["stigmerig task create", "stigmerig task list", "stigmerig task claim", "stigmerig task review", "stigmerig task approve", "stigmerig task done", "stigmerig task fail"],
-        "flags": ["--id", "--title", "--archetype", "--team", "--agent", "--verifier", "--ttl", "--summary", "--tradeoff", "--closure-reason", "--gate-receipt", "--evidence", "--follow-up", "--friction", "--tokens-in", "--tokens-out", "--cost-usd", "--duration-ms", "--reason", "--json"],
+        "flags": ["--id", "--title", "--archetype", "--team", "--agent", "--verifier", "--ttl", "--summary", "--tradeoff", "--closure-reason", "--gate-receipt", "--evidence", "--follow-up", "--friction", "--rework-rounds", "--tokens-in", "--tokens-out", "--cost-usd", "--duration-ms", "--reason", "--json"],
         "exit_codes": {"0": "Transition committed", "1": "Lease, backpressure, self-approval, or friction error"},
         "json_keys": ["id", "status", "version", "next_workflow_step"],
     },
@@ -86,9 +86,9 @@ GUIDE_TOPICS: Dict[str, Dict[str, Any]] = {
         "json_keys": ["ok", "cycles", "violations", "max_fan_in"],
     },
     "secrets": {
-        "summary": "Scan tree, staged files, or history for secrets.",
+        "summary": "Scan tree, staged files, or history for secrets (defaults --root to explicit --rig-dir parent).",
         "commands": ["stigmerig secrets scan --staged --json", "stigmerig secrets scan --git-history 5", "stigmerig secrets scan --entropy --json"],
-        "flags": ["--root", "--staged", "--paths", "--git-history", "--entropy", "--json"],
+        "flags": ["--root", "--staged", "--paths", "--git-history", "--entropy", "--max-files", "--allow-large-root", "--json"],
         "exit_codes": {"0": "No leaks detected", "1": "Secret pattern matched"},
         "json_keys": ["ok", "scanned_files", "findings", "warnings"],
     },

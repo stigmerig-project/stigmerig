@@ -367,44 +367,17 @@ _MAX_RIG_JSON_BYTES: int = 2 * 1024 * 1024
 
 
 def _is_rig_link_local(path: Path) -> bool:
-    import stat
+    from stigmerig.safe_io import is_reparse_or_junction
 
-    if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
-        return True
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    link_tags = (
-        getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
-        getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
-    )
-    return stat.S_ISLNK(st.st_mode) or (getattr(st, "st_reparse_tag", 0) in link_tags)
+    return is_reparse_or_junction(path)
 
 
 def _read_rig_json_nonlink(rig_json: Path) -> str:
-    import stat
+    from stigmerig.safe_io import read_regular_nonlink_text
 
     if _is_rig_link_local(rig_json):
         raise ValueError(f"Refusing symlink or junction for rig.json: {rig_json}")
-    st_l = os.lstat(rig_json)
-    if not stat.S_ISREG(st_l.st_mode) or stat.S_ISLNK(st_l.st_mode):
-        raise ValueError(f"rig.json is not a regular file: {rig_json}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    fd = os.open(str(rig_json), flags)
-    try:
-        st_f = os.fstat(fd)
-        if not stat.S_ISREG(st_f.st_mode) or stat.S_ISLNK(st_f.st_mode) or st_f.st_size > _MAX_RIG_JSON_BYTES:
-            raise ValueError(f"Invalid or oversized rig.json: {rig_json}")
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            raw_bytes = fh.read(_MAX_RIG_JSON_BYTES + 1)
-        if len(raw_bytes) > _MAX_RIG_JSON_BYTES:
-            raise ValueError(f"Oversized rig.json: {rig_json}")
-        return raw_bytes.decode("utf-8")
-    finally:
-        if fd >= 0:
-            os.close(fd)
+    return read_regular_nonlink_text(rig_json, max_bytes=_MAX_RIG_JSON_BYTES, errors="strict")
 
 
 def load_rig_config(rig_dir: Optional[Path | str] = None) -> Dict[str, Any]:

@@ -85,6 +85,191 @@
         "negative": "result = dynamic_dispatch(payload)  # type: ignore[no-any-return]"
       },
       "promoted_at": "2026-11-16"
+    },
+    {
+      "trap_id": "TRAP-APP-001",
+      "domain": "appsec-hygiene",
+      "title": "Subprocess Shell Execution Sink",
+      "trigger_pattern": "\\bsubprocess\\.[A-Za-z_]+\\([^)\\n]*\\bshell\\s*=\\s*True\\b",
+      "forbidden_claim_or_action": "Invoking subprocess helpers with shell=True, enabling shell metacharacter injection.",
+      "remediation_atom": "Pass an argument list with shell=False to subprocess calls per bandit B602.",
+      "source_trace": "stigmerig:starter-pack:appsec",
+      "source_traces": [
+        "stigmerig:starter-pack:appsec"
+      ],
+      "occurrences": 1,
+      "status": "promoted",
+      "match_mode": "line",
+      "target_globs": [
+        "**/*.py",
+        "**/*.pyi",
+        "!tests/**",
+        "!**/tests/**",
+        "!**/__tests__/**",
+        "!**/test_*.py",
+        "!**/*_test.*",
+        "!**/*.test.*",
+        "!**/*.spec.*",
+        "!src/stigmerig/traps_packs.py"
+      ],
+      "fixtures": {
+        "positive": "subprocess.run(cmd, shell=True, check=True)",
+        "negative": "subprocess.run(['ls', '-la'], shell=False, check=True)"
+      },
+      "promoted_at": "2026-12-20"
+    },
+    {
+      "trap_id": "TRAP-APP-002",
+      "domain": "appsec-hygiene",
+      "title": "Dynamic SQL Execute Sink",
+      "trigger_pattern": "\\.execute\\(\\s*(?:f['\"]|['\"][^'\"\\n]*['\"]\\s*(?:\\+|%|\\.format\\())",
+      "forbidden_claim_or_action": "Interpolating untrusted variables into SQL execute() via f-strings, %, +, or .format().",
+      "remediation_atom": "Use parameterized SQL placeholders (?, %s) in execute() per bandit B608.",
+      "source_trace": "stigmerig:starter-pack:appsec",
+      "source_traces": [
+        "stigmerig:starter-pack:appsec"
+      ],
+      "occurrences": 1,
+      "status": "candidate",
+      "match_mode": "line",
+      "target_globs": [
+        "**/*.py",
+        "**/*.pyi",
+        "!tests/**",
+        "!**/tests/**",
+        "!**/__tests__/**",
+        "!**/test_*.py",
+        "!**/*_test.*",
+        "!**/*.test.*",
+        "!**/*.spec.*"
+      ],
+      "fixtures": {
+        "positive": "cur.execute(f'SELECT * FROM users WHERE id = {uid}')",
+        "negative": "cur.execute('SELECT * FROM users WHERE id = ?', (uid,))"
+      }
+    },
+    {
+      "trap_id": "TRAP-APP-003",
+      "domain": "appsec-hygiene",
+      "title": "Wildcard Network Bind Address",
+      "trigger_pattern": "['\"]0\\.0\\.0\\.0['\"]",
+      "forbidden_claim_or_action": "Binding local servers to 0.0.0.0 instead of loopback 127.0.0.1.",
+      "remediation_atom": "Bind local services to 127.0.0.1 unless explicitly required behind container ingress per bandit B104.",
+      "source_trace": "stigmerig:starter-pack:appsec",
+      "source_traces": [
+        "stigmerig:starter-pack:appsec"
+      ],
+      "occurrences": 1,
+      "status": "promoted",
+      "match_mode": "line",
+      "target_globs": [
+        "**/*.py",
+        "**/*.ts",
+        "**/*.js",
+        "**/*.go",
+        "**/*.rs",
+        "**/*.yaml",
+        "**/*.yml",
+        "!tests/**",
+        "!**/tests/**",
+        "!**/__tests__/**",
+        "!**/test_*.py",
+        "!**/*_test.*",
+        "!**/*.test.*",
+        "!**/*.spec.*"
+      ],
+      "fixtures": {
+        "positive": "server.listen(port=8080, host='0.0.0.0')",
+        "negative": "server.listen(port=8080, host='127.0.0.1')"
+      },
+      "promoted_at": "2026-12-20"
+    },
+    {
+      "trap_id": "TRAP-APP-004",
+      "domain": "appsec-hygiene",
+      "title": "DOM HTML Injection Sink",
+      "trigger_pattern": "\\.(?:innerHTML\\s*=|outerHTML\\s*=|insertAdjacentHTML\\s*\\()",
+      "forbidden_claim_or_action": "Assigning raw strings directly to innerHTML, outerHTML, or insertAdjacentHTML without sanitization.",
+      "remediation_atom": "Assign textContent or sanitize markup via DOMPurify before DOM HTML insertion per eslint-plugin-no-unsanitized.",
+      "source_trace": "stigmerig:starter-pack:appsec",
+      "source_traces": [
+        "stigmerig:starter-pack:appsec"
+      ],
+      "occurrences": 1,
+      "status": "promoted",
+      "match_mode": "line",
+      "target_globs": [
+        "**/*.js",
+        "**/*.jsx",
+        "**/*.ts",
+        "**/*.tsx",
+        "**/*.mjs",
+        "**/*.cjs",
+        "**/*.svelte",
+        "**/*.vue",
+        "!tests/**",
+        "!**/tests/**",
+        "!**/__tests__/**",
+        "!**/test_*.py",
+        "!**/*_test.*",
+        "!**/*.test.*",
+        "!**/*.spec.*"
+      ],
+      "fixtures": {
+        "positive": "el.innerHTML = userInput;",
+        "negative": "el.textContent = userInput;"
+      },
+      "promoted_at": "2026-12-20"
+    },
+    {
+      "trap_id": "TRAP-STIG-003",
+      "domain": "appsec-hygiene",
+      "title": "Unquoted --rig-dir CLI Hint Interpolation",
+      "trigger_pattern": "f[\"'][^\"']*--rig-dir\\s+\\{(?!quote)",
+      "forbidden_claim_or_action": "Interpolating rig_dir directly into a --rig-dir CLI hint f-string without quote_rig_dir_flag().",
+      "remediation_atom": "Wrap rig_dir with quote_rig_dir_flag(rig_dir) from stigmerig.term_sanitize.",
+      "source_trace": "RETRO-cycles47-54",
+      "source_traces": [
+        "RETRO-cycles47-54"
+      ],
+      "occurrences": 1,
+      "status": "promoted",
+      "match_mode": "line",
+      "target_globs": [
+        "src/stigmerig/**/*.py",
+        "!tests/**",
+        "!**/test_*.py"
+      ],
+      "fixtures": {
+        "positive": "msg = f\"stigmerig --rig-dir {rig_dir} doctor\"",
+        "negative": "msg = f\"stigmerig --rig-dir {quote_rig_dir_flag(rig_dir)} doctor\""
+      },
+      "promoted_at": "2026-12-20"
+    },
+    {
+      "trap_id": "TRAP-STIG-004",
+      "domain": "appsec-hygiene",
+      "title": "Raw read_text on rig.json or traps.json",
+      "trigger_pattern": "\\(\\s*(?:rig_dir\\s*/\\s*[\"']rig\\.json[\"']|traps_path)\\s*\\)\\.read_text\\(",
+      "forbidden_claim_or_action": "Reading rig.json or traps.json directly via Path.read_text() without non-link and size guards.",
+      "remediation_atom": "Route rig.json and traps.json reads through the safe_io JSON loader.",
+      "source_trace": "RETRO-cycles47-54",
+      "source_traces": [
+        "RETRO-cycles47-54"
+      ],
+      "occurrences": 1,
+      "status": "promoted",
+      "promoted_at": "2026-12-20",
+      "match_mode": "line",
+      "target_globs": [
+        "src/stigmerig/**/*.py",
+        "!tests/**",
+        "!**/test_*.py"
+      ],
+      "fixtures": {
+        "positive": "raw = (rig_dir / \"rig.json\").read_text(encoding=\"utf-8\")",
+        "negative": "cfg = read_regular_nonlink_json(rig_dir / \"rig.json\")"
+      }
     }
   ]
 }

@@ -763,6 +763,17 @@ class TelemetryExporter:
             or t["id"] in completed_ev
         }
 
+    @staticmethod
+    def _compute_rework_round_stats(leaf_tasks: Sequence[Dict[str, Any]]) -> Tuple[set[str], int]:
+        ids: set[str] = set()
+        total = 0
+        for task in leaf_tasks:
+            rounds = int(task.get("rework_rounds") or 0)
+            if rounds > 0:
+                ids.add(str(task.get("id")))
+                total += rounds
+        return ids, total
+
     def _compute_review_and_rework(
         self,
         leaf_tasks: Sequence[Dict[str, Any]],
@@ -783,13 +794,15 @@ class TelemetryExporter:
         wait_pairs = self._collect_review_wait_pairs(review_ts, completed_ts, created_ts)
         review_wait_ratio = round(sum(r for r, _ in wait_pairs) / sum(t for _, t in wait_pairs), 4) if wait_pairs else 0.0
         review_cap = rig_cfg["max_pending_review"] if rig_cfg.get("max_pending_review") is not None else 3
-        rework_tasks = len({tid for tid, a in claimants.items() if len(a) >= 2} | blocked_ids | force_ids)
+        rework_round_ids, rework_rounds_total = self._compute_rework_round_stats(leaf_tasks)
+        rework_tasks = len({tid for tid, a in claimants.items() if len(a) >= 2} | blocked_ids | force_ids | rework_round_ids)
         return {
             "verify_only_count": verify_only_count, "verify_only_ratio": verify_only_ratio,
             "self_overrides": self_overrides, "verified_ids": verified_ids, "over_ids": over_ids,
             "pending_review": pending_review, "review_wait_ratio": review_wait_ratio,
             "review_bottleneck_alert": bool(pending_review >= review_cap or review_wait_ratio > 0.40),
             "rework_tasks": rework_tasks,
+            "rework_rounds_total": rework_rounds_total,
             "ceremony_ratio": round((verify_only_count + self_overrides) / total_tasks, 4) if total_tasks > 0 else 0.0,
             "rework_rate": round(rework_tasks / total_tasks, 4) if total_tasks > 0 else 0.0,
         }
@@ -816,6 +829,7 @@ class TelemetryExporter:
             "verify_only_tasks": rr["verify_only_count"], "verify_only_ratio": rr["verify_only_ratio"],
             "dmv_alert": rr["verify_only_ratio"] > 0.30, "self_execution_overrides": rr["self_overrides"],
             "ceremony_ratio": rr["ceremony_ratio"], **ratios, "rework_tasks": rr["rework_tasks"], "rework_rate": rr["rework_rate"],
+            "rework_rounds_total": rr["rework_rounds_total"],
             "waiting_human_tasks": _count_waiting_human_tasks(leaf_tasks), "pushback_override_rate": _query_pushback_override_rate(self.db),
             "pending_review_tasks": rr["pending_review"], "review_wait_ratio": rr["review_wait_ratio"],
             "review_bottleneck_alert": rr["review_bottleneck_alert"],

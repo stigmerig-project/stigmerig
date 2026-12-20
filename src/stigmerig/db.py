@@ -647,6 +647,8 @@ class StigmeRigDB:
             conn.execute("ALTER TABLE tasks ADD COLUMN archetype TEXT DEFAULT 'diff_synthesizer';")
         if "team" not in cols:
             conn.execute("ALTER TABLE tasks ADD COLUMN team TEXT NOT NULL DEFAULT 'default';")
+        if "rework_rounds" not in cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN rework_rounds INTEGER NOT NULL DEFAULT 0;")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS task_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1135,6 +1137,8 @@ class StigmeRigDB:
         if "team" not in cols:
             conn.execute("ALTER TABLE tasks ADD COLUMN team TEXT NOT NULL DEFAULT 'default';")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_team_status ON tasks(team, status);")
+        if "rework_rounds" not in cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN rework_rounds INTEGER NOT NULL DEFAULT 0;")
 
     def _load_claim_cfg_for_team(self, task: Mapping[str, Any]) -> Dict[str, Any]:
         self._enforce_allowed_team(str(task.get("team") or "default"))
@@ -1484,7 +1488,10 @@ Add task details and acceptance criteria here.
     ) -> List[Dict[str, Any]]:
         """Validate evidence paths against workspace boundaries and return SHA-256 metadata."""
         if isinstance(evidence_paths, (str, bytes, bytearray, Path)) or not isinstance(evidence_paths, Sequence):
-            raise ValueError("evidence_paths must be a sequence of paths, not a bare string/bytes")
+            raise ValueError(
+                "evidence_paths must be a sequence of paths (for example: evidence_paths=['path/to/evidence.md']), "
+                "not a bare string, bytes, or Path"
+            )
         if not evidence_paths:
             raise ValueError("evidence_paths must not be empty")
         rig_resolved = self.rig_dir.resolve()
@@ -1898,30 +1905,36 @@ Add task details and acceptance criteria here.
         self._record_closure_receipt(task, "done", opts["receipt"], payload, parsed["norm_touched"])
         return payload
 
+    @staticmethod
+    def _validate_rework_rounds(extra: Mapping[str, Any]) -> int:
+        unexpected = set(extra) - {"rework_rounds"}
+        if unexpected:
+            raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(unexpected))}")
+        raw = extra.get("rework_rounds", 0)
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+            raise ValueError("rework_rounds must be a non-negative integer")
+        return raw
+
     def complete_task(
-        self,
-        task_id: str,
-        agent: str,
-        verifier: Optional[str] = None,
-        allow_self_approval: bool = False,
-        session_id: Optional[str] = None,
+        self, task_id: str, agent: str, verifier: Optional[str] = None,
+        allow_self_approval: bool = False, session_id: Optional[str] = None,
         evidence_paths: Optional[Sequence[str | Path]] = None,
         touched_paths: Optional[Sequence[str | Path]] = None,
-        model_id: Optional[str] = None,
-        follow_ups: Optional[Sequence[str]] = None,
+        model_id: Optional[str] = None, follow_ups: Optional[Sequence[str]] = None,
         follow_up_ids_out: Optional[List[str]] = None,
-        diff_metrics: Optional[Mapping[str, Any]] = None,
-        archetype: Optional[str] = None,
-        check_code_health: bool = False,
-        receipt: Optional[ClosureReceipt] = None,
+        diff_metrics: Optional[Mapping[str, Any]] = None, archetype: Optional[str] = None,
+        check_code_health: bool = False, receipt: Optional[ClosureReceipt] = None,
+        **extra: Any,
     ) -> Tuple[bool, str]:
         """Mark task as done enforcing anti-self-approval and intentional friction when required."""
+        rework_rounds = self._validate_rework_rounds(extra)
         opts: Dict[str, Any] = {
             "allow_self_approval": allow_self_approval, "session_id": session_id,
             "evidence_paths": evidence_paths, "touched_paths": touched_paths,
             "model_id": model_id, "follow_ups": follow_ups, "follow_up_ids_out": follow_up_ids_out,
             "diff_metrics": diff_metrics, "archetype": archetype,
             "check_code_health": check_code_health, "receipt": receipt,
+            "rework_rounds": rework_rounds,
         }
         parsed = self._validate_complete_inputs(task_id, agent, verifier, opts)
         self._ensure_queue_ready()
@@ -1932,16 +1945,18 @@ Add task details and acceptance criteria here.
             return early or (False, f"Task {task_id} not found")
         evidence_records = self._enforce_complete_gates(task, agent, parsed["verifier"], parsed, opts)
         event_payload = self._build_complete_payload(task, agent, parsed, evidence_records, opts)
+        if rework_rounds > 0:
+            event_payload["rework_rounds"] = rework_rounds
         version = task.get("version", 0)
         return self._commit_completion_and_follow_ups(
             task=task,
             cas_sql=(
-                "UPDATE tasks SET status = 'done', lease_until = NULL, version = version + 1, "
+                "UPDATE tasks SET status = 'done', lease_until = NULL, rework_rounds = ?, version = version + 1, "
                 "updated_at = ? WHERE id = ? AND status = 'working' AND claimed_by = ? "
                 "AND version = ? AND (lease_until IS NULL OR lease_until >= ?)"
                 + self._NO_OPEN_CHILDREN_SQL
             ),
-            cas_params=(now, task_id, agent, version, now),
+            cas_params=(rework_rounds, now, task_id, agent, version, now),
             cas_fail_msg=f"Concurrent modification detected or lease lost on task '{task_id}' (expected version {version})",
             event_agent=agent,
             audit_agent=agent.replace("\r", " ").replace("\n", " "),

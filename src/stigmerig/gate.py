@@ -911,12 +911,9 @@ def _suggest_gate_fix_command(report: Mapping[str, Any]) -> str:
 
 
 def _clean_gate_line(text: Any) -> str:
-    import re
+    from stigmerig.term_sanitize import sanitize_cowan_text
 
-    no_osc = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", str(text or ""))
-    no_csi = re.sub(r"(?:\x1b\[|\x9b)[0-9;?]*[ -/]*[@-~]", "", no_osc)
-    no_bidi = re.sub(r"[\u202a-\u202e\u2066-\u2069]", "", no_csi)
-    return re.sub(r"[\r\n\t\x00-\x1f\x7f-\x9f]+", " ", no_bidi).strip()
+    return sanitize_cowan_text(text)
 
 
 def format_gate_blocked_cowan(report: Mapping[str, Any]) -> str:

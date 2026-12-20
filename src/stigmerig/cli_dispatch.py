@@ -563,6 +563,7 @@ _DOCTOR_BOOL_FLAGS: dict[str, str] = {
     "--fix": "fix",
     "--dry-run": "dry_run",
     "--check-skills": "check_skills",
+    "--release-check": "release_check",
     "--markdown": "markdown",
     "--strict": "strict",
 }
@@ -738,6 +739,7 @@ def _register_inline_stateless_parser(cmd: str, subparsers: Any) -> bool:
         p_doc.add_argument("--fix", action="store_true", default=False, dest="fix")
         p_doc.add_argument("--dry-run", action="store_true", default=False, dest="dry_run")
         p_doc.add_argument("--check-skills", action="store_true", default=False, dest="check_skills")
+        p_doc.add_argument("--release-check", action="store_true", default=False, dest="release_check")
         p_doc.add_argument("--markdown", action="store_true", default=False)
         p_doc.add_argument("--strict", action="store_true", default=False)
         p_doc.add_argument("--output", default=None)
@@ -1149,6 +1151,7 @@ def _run_task_done(args: argparse.Namespace, rig: Any, helpers: Mapping[str, Any
         diff_metrics=done_metrics,
         check_code_health=bool(getattr(args, "check_code_health", False)),
         receipt=receipt,
+        rework_rounds=int(getattr(args, "rework_rounds", 0)),
     )
     if not ok:
         print(f"[ERROR] Failed to complete task {args.id}: {msg}", file=sys.stderr)

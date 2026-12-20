@@ -30,8 +30,8 @@ StigmeRig runs locally on the Python 3.10+ standard library so multiple AI codin
 Install StigmeRig from GitHub with `pip` or `uv`:
 
 ```bash
-pip install "git+https://github.com/stigmerig-project/stigmerig.git@v0.6.0"
-uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v0.6.0"
+pip install "git+https://github.com/stigmerig-project/stigmerig.git@v0.6.1"
+uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v0.6.1"
 stigmerig --help
 ```
 
@@ -95,9 +95,18 @@ StigmeRig enforces operational security and concurrency invariants across all wo
 - **Coupled Queue-Audit Transactions**: Single-connection `ATTACH DATABASE` writes roll back `queue.db` and `audit.db` together on runtime exceptions. SQLite WAL mode keeps multi-file commits atomic per file during `SIGKILL` crashes or power loss.
 - **Cooperative Trust Boundary**: CLI flags such as `--agent` and `--verifier` enforce workflow separation across cooperative local agents.
 
-## v0.6.0 Release Notes
+## v0.6.1 Release Notes
 
-Post-`v0.5.0` work is now released as `v0.6.0` with zero external runtime dependencies (`dependencies = []`). See [CHANGELOG.md](CHANGELOG.md), [docs/SOLO_TO_ENTERPRISE.md](docs/SOLO_TO_ENTERPRISE.md), and [docs/CI_SIGNED_WITNESS_RECIPE.md](docs/CI_SIGNED_WITNESS_RECIPE.md):
+Patch release `v0.6.1` hardens scanning, I/O safety, rework telemetry, and release verification with zero external runtime dependencies (`dependencies = []`). See [CHANGELOG.md](CHANGELOG.md):
+
+- **Scoped Scan Roots & `--max-files`**: Defaults `secrets scan` and `health` scans to the rig's parent root with a `--max-files` cap.
+- **Shared `safe_io.py` & `term_sanitize.py`**: Centralizes non-link regular JSON I/O (`O_NOFOLLOW | O_NONBLOCK`, `os.fstat`, Windows reparse-point checks, `RecursionError` guard) and OSC/CSI/C1/BiDi sanitization.
+- **Rework Telemetry & `doctor --release-check`**: Adds `rework_rounds` tracking and `doctor --release-check` for editable version drift, README/manifest parity, expired leases, `gh` auth, and skill stamp drift.
+- **AppSec Pre-Review Traps**: Adds `TRAP-STIG-001` through `TRAP-STIG-003` and hardens the bundled `stigmerig-sprint-batch` skill.
+
+### v0.6.0 Highlights
+
+Post-`v0.5.0` work was released as `v0.6.0` with zero external runtime dependencies (`dependencies = []`). See [CHANGELOG.md](CHANGELOG.md), [docs/SOLO_TO_ENTERPRISE.md](docs/SOLO_TO_ENTERPRISE.md), and [docs/CI_SIGNED_WITNESS_RECIPE.md](docs/CI_SIGNED_WITNESS_RECIPE.md):
 
 - **Federated Witness Posture & `--min-repos`**: `press --federate --snapshot` attaches allowlisted `witness_status` and strict-boolean `anchor_signed` per repo, deduplicates `safe_path`/`repo_id`, and supports `--min-repos` (with `--snapshot --strict`).
 - **Guided Doctor & Blocked-Gate Fix Hints**: Read-only `stigmerig doctor --guided` emits `<= 4` Cowan repair cards (`--output` blocked, zero disk writes). Blocked `gate` and `policy check` plain-text outputs include single-line `Fix:` remediation lines.

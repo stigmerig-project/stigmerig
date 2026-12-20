@@ -106,14 +106,17 @@ def _check_state_and_audit(rig_dir: Path, q_probe: Dict[str, Any]) -> Dict[str, 
     audit_symlink_blocked = _is_reparse_link(rig_dir) or _is_reparse_link(apath)
     q_exists, a_exists = bool(q_probe["exists"]), (False if audit_symlink_blocked else apath.is_file())
     wal_ok = bool(q_probe["wal_mode"])
+    from stigmerig.term_sanitize import quote_rig_dir_flag
+
+    quoted_rig = quote_rig_dir_flag(rig_dir)
     if q_probe["symlink_blocked"]:
-        issues.append({"level": "FAIL", "code": "queue_symlink_blocked", "msg": "queue.db or rig dir is a symlink/junction", "fix": f"stigmerig --rig-dir {rig_dir} doctor"})
+        issues.append({"level": "FAIL", "code": "queue_symlink_blocked", "msg": "queue.db or rig dir is a symlink/junction", "fix": f"stigmerig --rig-dir {quoted_rig} doctor"})
     elif not q_exists:
-        issues.append({"level": "FAIL", "code": "missing_queue_db", "msg": "queue.db missing", "fix": f"stigmerig --rig-dir {rig_dir} init"})
+        issues.append({"level": "FAIL", "code": "missing_queue_db", "msg": "queue.db missing", "fix": f"stigmerig --rig-dir {quoted_rig} init"})
 
     audit_info: Dict[str, Any] = {"ok": False, "entries": 0, "merkle_root": ""}
     if audit_symlink_blocked:
-        issues.append({"level": "FAIL", "code": "audit_symlink_blocked", "msg": "audit.db or rig dir is a symlink/junction", "fix": f"stigmerig --rig-dir {rig_dir} doctor"})
+        issues.append({"level": "FAIL", "code": "audit_symlink_blocked", "msg": "audit.db or rig dir is a symlink/junction", "fix": f"stigmerig --rig-dir {quoted_rig} doctor"})
     elif a_exists:
         if is_audit_chain_monkeypatched():
             from stigmerig.db import StigmeRigDB
@@ -128,10 +131,10 @@ def _check_state_and_audit(rig_dir: Path, q_probe: Dict[str, Any]) -> Dict[str, 
             code = "audit_symlink_blocked" if msg_str == "audit.db or rig dir is a symlink/junction" else "audit_chain_broken"
             if code == "audit_symlink_blocked":
                 a_exists = False
-            fix = f"stigmerig --rig-dir {rig_dir} doctor" if code == "audit_symlink_blocked" else f"stigmerig --rig-dir {rig_dir} audit verify --json"
+            fix = f"stigmerig --rig-dir {quoted_rig} doctor" if code == "audit_symlink_blocked" else f"stigmerig --rig-dir {quoted_rig} audit verify --json"
             issues.append({"level": "FAIL", "code": code, "msg": msg_str, "fix": fix})
     else:
-        issues.append({"level": "FAIL", "code": "missing_audit_db", "msg": "audit.db missing", "fix": f"stigmerig --rig-dir {rig_dir} init"})
+        issues.append({"level": "FAIL", "code": "missing_audit_db", "msg": "audit.db missing", "fix": f"stigmerig --rig-dir {quoted_rig} init"})
 
     status = "FAIL" if any(i["level"] == "FAIL" for i in issues) else ("WARN" if not wal_ok else "PASS")
     return {
@@ -154,8 +157,11 @@ def _eval_doctor_budget_state(
 ) -> str:
     if not (budgets_ok and (rig_dir / "queue.db").is_file()):
         return "unconfigured"
+    from stigmerig.term_sanitize import quote_rig_dir_flag
+
+    quoted_rig = quote_rig_dir_flag(rig_dir)
     if q_probe is not None and q_probe.get("db_error"):
-        issues.append({"level": "FAIL", "code": "budget_db_error", "msg": f"Budget status unavailable: {q_probe['db_error']}", "fix": f"stigmerig --rig-dir {rig_dir} doctor"})
+        issues.append({"level": "FAIL", "code": "budget_db_error", "msg": f"Budget status unavailable: {q_probe['db_error']}", "fix": f"stigmerig --rig-dir {quoted_rig} doctor"})
         return "error"
     from stigmerig.db_helpers import load_budget_envelope
     from stigmerig.rules import evaluate_budget_envelope
@@ -168,12 +174,12 @@ def _eval_doctor_budget_state(
         cost = float(q_probe["cost_usd"]) if q_probe is not None else 0.0
         state = str(evaluate_budget_envelope(tokens, cost, envelope).status or "unconfigured")
     except (sqlite3.DatabaseError, OSError, ValueError) as exc:
-        issues.append({"level": "FAIL", "code": "budget_db_error", "msg": f"Budget status unavailable: {type(exc).__name__}", "fix": f"stigmerig --rig-dir {rig_dir} doctor"})
+        issues.append({"level": "FAIL", "code": "budget_db_error", "msg": f"Budget status unavailable: {type(exc).__name__}", "fix": f"stigmerig --rig-dir {quoted_rig} doctor"})
         return "error"
     if state == "halt":
-        issues.append({"level": "FAIL", "code": "budget_halt", "msg": "Budget ceiling reached (halt)", "fix": f"stigmerig --rig-dir {rig_dir} telemetry budget --json"})
+        issues.append({"level": "FAIL", "code": "budget_halt", "msg": "Budget ceiling reached (halt)", "fix": f"stigmerig --rig-dir {quoted_rig} telemetry budget --json"})
     elif state == "downgrade":
-        issues.append({"level": "WARN", "code": "budget_downgrade", "msg": "Budget warning threshold reached", "fix": f"stigmerig --rig-dir {rig_dir} telemetry budget --json"})
+        issues.append({"level": "WARN", "code": "budget_downgrade", "msg": "Budget warning threshold reached", "fix": f"stigmerig --rig-dir {quoted_rig} telemetry budget --json"})
     return state
 
 
@@ -183,21 +189,24 @@ def _check_policy_and_hygiene(rig_dir: Path, q_probe: Optional[Dict[str, Any]] =
 
     res = validate_rig_policy(rig_dir, include_escalation=False)
     issues: List[Dict[str, str]] = []
+    from stigmerig.term_sanitize import quote_rig_dir_flag
+
+    quoted_rig = quote_rig_dir_flag(rig_dir)
     if not res["rig_json"]:
         first_code = (res["issues"] or [{}])[0].get("code", "invalid_rig_json")
         if first_code == "missing_rig_json":
-            issues.append({"level": "WARN", "code": "missing_rig_json", "msg": "rig.json missing (using solo defaults)", "fix": f"stigmerig --rig-dir {rig_dir} init --profile solo"})
+            issues.append({"level": "WARN", "code": "missing_rig_json", "msg": "rig.json missing (using solo defaults)", "fix": f"stigmerig --rig-dir {quoted_rig} init --profile solo"})
             return {"status": "WARN", "rig_json": False, "teams_configured": False, "budgets_configured": False, "budget_status": "unconfigured", "mcp_rbac_configured": False, "traps_configured": False, "issues": issues}
-        issues.append({"level": "FAIL", "code": first_code, "msg": (res["issues"] or [{}])[0].get("message", "Invalid rig.json"), "fix": f"stigmerig --rig-dir {rig_dir} policy check --json"})
+        issues.append({"level": "FAIL", "code": first_code, "msg": (res["issues"] or [{}])[0].get("message", "Invalid rig.json"), "fix": f"stigmerig --rig-dir {quoted_rig} policy check --json"})
         return {"status": "FAIL", "rig_json": False, "teams_configured": False, "budgets_configured": False, "budget_status": "unconfigured", "mcp_rbac_configured": False, "traps_configured": False, "issues": issues}
 
     for item in res["issues"]:
-        issues.append({"level": item["level"], "code": item["code"], "msg": item["message"], "fix": f"stigmerig --rig-dir {rig_dir} policy check --json"})
+        issues.append({"level": item["level"], "code": item["code"], "msg": item["message"], "fix": f"stigmerig --rig-dir {quoted_rig} policy check --json"})
     s = res["summary"]
     budget_state = _eval_doctor_budget_state(rig_dir, bool(s["budgets_configured"]), issues, q_probe)
     traps_ok = bool(s["traps_configured"])
     if not traps_ok:
-        issues.append({"level": "WARN", "code": "no_traps", "msg": "No trap registry configured", "fix": f"stigmerig --rig-dir {rig_dir} traps seed --pack python"})
+        issues.append({"level": "WARN", "code": "no_traps", "msg": "No trap registry configured", "fix": f"stigmerig --rig-dir {quoted_rig} traps seed --pack python"})
     status = "FAIL" if any(i["level"] == "FAIL" for i in issues) else ("WARN" if issues else "PASS")
     return {
         "status": status,
@@ -213,15 +222,18 @@ def _check_policy_and_hygiene(rig_dir: Path, q_probe: Optional[Dict[str, Any]] =
 
 def _check_queue_and_leases(rig_dir: Path, q_probe: Dict[str, Any]) -> Dict[str, Any]:
     """Chunk 3: active WIP, expired leases, pending review, and friction count."""
+    from stigmerig.term_sanitize import quote_rig_dir_flag
+
+    quoted_rig = quote_rig_dir_flag(rig_dir)
     issues: List[Dict[str, str]] = []
     if q_probe.get("db_error"):
-        issues.append({"level": "FAIL", "code": "queue_db_error", "msg": f"queue.db read failed: {q_probe['db_error']}", "fix": f"stigmerig --rig-dir {rig_dir} doctor"})
+        issues.append({"level": "FAIL", "code": "queue_db_error", "msg": f"queue.db read failed: {q_probe['db_error']}", "fix": f"stigmerig --rig-dir {quoted_rig} doctor"})
     active_wip = int(q_probe["active_wip"])
     pending_review = int(q_probe["pending_review"])
     expired_leases = int(q_probe["expired_leases"])
     friction_count = _count_friction_lines_safe(rig_dir)
     if expired_leases > 0:
-        issues.append({"level": "WARN", "code": "expired_leases", "msg": f"{expired_leases} expired working lease(s)", "fix": f"stigmerig --rig-dir {rig_dir} task list --status working"})
+        issues.append({"level": "WARN", "code": "expired_leases", "msg": f"{expired_leases} expired working lease(s)", "fix": f"stigmerig --rig-dir {quoted_rig} task list --status working"})
     status = "FAIL" if any(i["level"] == "FAIL" for i in issues) else ("WARN" if issues else "PASS")
     return {
         "status": status,
@@ -447,7 +459,7 @@ def _redact_md_paths(text: str) -> str:
     import re
     from stigmerig.db_helpers import _escape_md_cell
 
-    cleaned = re.sub(r"(--rig-dir\s+)\S+", r"\1<rig_dir>", str(text or ""))
+    cleaned = re.sub(r"(--rig-dir\s+)(?:'(?:[^']|'\\''|'\"'\"')*'|\"[^\"]*\"|\S+)", r"\1<rig_dir>", str(text or ""))
     cleaned = re.sub(r"(?:[A-Za-z]:\\|\\\\)[^\s`\"'|]+", "<redacted_path>", cleaned)
     cleaned = re.sub(r"(?<![A-Za-z0-9_:])/(?:[^\s`\"'|]+)", "<redacted_path>", cleaned)
     cleaned = re.sub(r"(?:~?/\.config|secrets/|\.env[^\s`\"'|]*)", "<redacted_path>", cleaned, flags=re.IGNORECASE)
@@ -681,4 +693,136 @@ def format_doctor_markdown(report: Dict[str, Any]) -> str:
         lines.extend(["", "### Remediation", ""])
         for iss in ordered:
             lines.append(f"- **[{iss['level']}]** `{iss['code']}`: {_redact_md_paths(iss['msg'])} -> `{_redact_md_paths(iss['fix'])}`")
+    return "\n".join(lines)
+
+
+def _read_release_text_safe(path: Path) -> Optional[str]:
+    from stigmerig.safe_io import read_regular_nonlink_text
+
+    if not path.is_file():
+        return None
+    try:
+        return read_regular_nonlink_text(path, max_bytes=2 * 1024 * 1024, errors="strict")
+    except ValueError:
+        return None
+
+
+def _check_release_editable_version(repo_root: Path) -> Dict[str, str]:
+    import importlib.metadata
+    import re
+
+    expected = ""
+    pyproj_txt = _read_release_text_safe(repo_root / "pyproject.toml")
+    if pyproj_txt:
+        m = re.search(r'(?m)^version\s*=\s*["\']([^"\']+)["\']', pyproj_txt)
+        expected = m.group(1) if m else ""
+    if not expected:
+        init_txt = _read_release_text_safe(repo_root / "src" / "stigmerig" / "__init__.py")
+        if init_txt:
+            m = re.search(r'(?m)^__version__\s*=\s*["\']([^"\']+)["\']', init_txt)
+            expected = m.group(1) if m else ""
+    try:
+        installed = importlib.metadata.version("stigmerig")
+    except importlib.metadata.PackageNotFoundError:
+        return {"id": "editable_version_parity", "status": "warn", "detail": "stigmerig package metadata not installed"}
+    if expected and installed != expected:
+        return {"id": "editable_version_parity", "status": "fail", "detail": f"installed={installed} != repo={expected}"}
+    return {"id": "editable_version_parity", "status": "ok", "detail": f"version={installed}"}
+
+
+def _check_release_readme_pin(repo_root: Path) -> Dict[str, str]:
+    import re
+
+    pyproj_txt = _read_release_text_safe(repo_root / "pyproject.toml")
+    readme_txt = _read_release_text_safe(repo_root / "README.md")
+    if pyproj_txt is None or readme_txt is None:
+        return {"id": "readme_pin_parity", "status": "warn", "detail": "pyproject.toml or README.md absent or unsafe"}
+    m_ver = re.search(r'(?m)^version\s*=\s*["\']([^"\']+)["\']', pyproj_txt)
+    expected = m_ver.group(1) if m_ver else ""
+    pins = re.findall(r"git\+https://github\.com/[^\s\"')`]+@v(\d+\.\d+\.\d+)", readme_txt)
+    bad = [p for p in pins if expected and p != expected]
+    if bad:
+        return {"id": "readme_pin_parity", "status": "fail", "detail": f"README pins {bad} != {expected}"}
+    return {"id": "readme_pin_parity", "status": "ok", "detail": f"pins={pins or ['none']}"}
+
+
+def _check_release_expired_leases(rig_dir: Path) -> Dict[str, str]:
+    import contextlib
+    from datetime import datetime, timezone
+    from stigmerig.db_helpers import open_sqlite_readonly
+
+    qpath = rig_dir / "queue.db"
+    if not qpath.is_file():
+        return {"id": "expired_leases", "status": "ok", "detail": "queue.db absent"}
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        with contextlib.closing(open_sqlite_readonly(qpath, rig_dir=rig_dir)) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM tasks WHERE status='working' AND lease_until IS NOT NULL AND lease_until < ?",
+                (now_iso,),
+            ).fetchone()
+        cnt = int(row[0]) if row else 0
+    except (sqlite3.DatabaseError, OSError, ValueError) as exc:
+        return {"id": "expired_leases", "status": "warn", "detail": f"queue read error: {type(exc).__name__}"}
+    return {"id": "expired_leases", "status": "warn" if cnt > 0 else "ok", "detail": f"expired={cnt}"}
+
+
+def _check_release_gh_auth() -> Dict[str, str]:
+    import subprocess
+
+    try:
+        proc = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True, timeout=2, check=False)
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired) as exc:
+        return {"id": "gh_auth", "status": "warn", "detail": f"gh check unavailable: {type(exc).__name__}"}
+    if proc.returncode != 0:
+        return {"id": "gh_auth", "status": "warn", "detail": "gh not authenticated"}
+    return {"id": "gh_auth", "status": "ok", "detail": "gh authenticated"}
+
+
+def run_doctor_release_check(rig_dir: Path) -> Dict[str, Any]:
+    """Run fast read-only release parity checks with lazy sqlite3/metadata imports."""
+    import time
+
+    t0 = time.perf_counter()
+    if not rig_dir.is_dir():
+        return {
+            "schema_version": "1.0",
+            "ok": False,
+            "mode": "release_check",
+            "checks": [{"id": "rig_dir", "status": "fail", "detail": f"Missing rig dir: {rig_dir}"}],
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+    repo_root = rig_dir.parent
+    checks = [
+        _check_release_editable_version(repo_root),
+        _check_release_readme_pin(repo_root),
+        _check_release_expired_leases(rig_dir),
+        _check_release_gh_auth(),
+    ]
+    from stigmerig.skills_installer import check_installed_skills
+
+    try:
+        sk = check_installed_skills(repo_root)
+        drift = int(sk.get("version_drift_count", 0))
+        checks.append({"id": "skill_stamp_drift", "status": "warn" if drift > 0 else "ok", "detail": f"drift={drift}"})
+    except Exception as exc:
+        checks.append({"id": "skill_stamp_drift", "status": "warn", "detail": f"skipped: {type(exc).__name__}"})
+    ok = not any(c["status"] == "fail" for c in checks)
+    return {
+        "schema_version": "1.0",
+        "ok": ok,
+        "mode": "release_check",
+        "checks": checks,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
+def format_doctor_release_check_text(result: Dict[str, Any]) -> str:
+    """Render concise Cowan-friendly text summary for doctor --release-check."""
+    from stigmerig.term_sanitize import sanitize_cowan_text
+
+    status = "PASS" if result.get("ok") else "FAIL"
+    lines = [f"DOCTOR RELEASE-CHECK [{status}] ({result.get('elapsed_ms', 0)}ms)"]
+    for chk in result.get("checks") or ():
+        lines.append(f"  [{chk['status'].upper()}] {chk['id']}: {sanitize_cowan_text(chk['detail'])}")
     return "\n".join(lines)

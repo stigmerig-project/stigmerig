@@ -877,41 +877,13 @@ def _add_task_done_parser(task_sub: Any) -> None:
     )
     p_tdone.add_argument("--session-id", default=None, help="Optional session or run identifier")
     p_tdone.add_argument("--model", default=None, help="Optional foundation model identifier (falls back to STIGMERIG_MODEL)")
-    p_tdone.add_argument(
-        "--evidence",
-        action="append",
-        default=None,
-        dest="evidence",
-        help="Repeatable path to evidence artifact to hash-bind on completion",
-    )
-    p_tdone.add_argument(
-        "--follow-up",
-        action="append",
-        default=None,
-        dest="follow_ups",
-        help="Repeatable follow-up task title to spawn on completion",
-    )
+    p_tdone.add_argument("--evidence", action="append", default=None, dest="evidence", help="Repeatable path to evidence artifact to hash-bind on completion")
+    p_tdone.add_argument("--follow-up", action="append", default=None, dest="follow_ups", help="Repeatable follow-up task title to spawn on completion")
     p_tdone.add_argument("--diffstat", default=None, help="Optional diffstat, numstat, or key-value diff metrics summary")
-    p_tdone.add_argument(
-        "--touched",
-        action="append",
-        default=None,
-        dest="touched_paths",
-        help="Repeatable modified path for friction and test-lock checks",
-    )
-    p_tdone.add_argument(
-        "--check-code-health",
-        action="store_true",
-        default=False,
-        help="Enforce monotonic code-health diff ratchet",
-    )
-    p_tdone.add_argument(
-        "--friction",
-        action="append",
-        default=None,
-        dest="friction_notes",
-        help="Repeatable post-ship tooling or workflow friction note",
-    )
+    p_tdone.add_argument("--touched", action="append", default=None, dest="touched_paths", help="Repeatable modified path for friction and test-lock checks")
+    p_tdone.add_argument("--check-code-health", action="store_true", default=False, help="Enforce monotonic code-health diff ratchet")
+    p_tdone.add_argument("--friction", action="append", default=None, dest="friction_notes", help="Repeatable post-ship tooling or workflow friction note")
+    p_tdone.add_argument("--rework-rounds", type=int, default=0, dest="rework_rounds", help="Optional non-negative count of review rework loops for rework_rate telemetry")
     p_tdone.add_argument("--compact", action="store_true", default=False, help="Emit single-line compact JSON output")
     p_tdone.add_argument("--health-waiver", default=None, help=argparse.SUPPRESS)
     p_tdone.add_argument("--waiver-reason", default=None, help=argparse.SUPPRESS)
@@ -1069,6 +1041,7 @@ def _add_doctor_parser(subparsers: Any) -> Any:
     p_doc.add_argument("--fix", action="store_true", default=False, dest="fix", help="Apply safe allowlisted idempotent remediations (fail closed on unsafe states)")
     p_doc.add_argument("--dry-run", action="store_true", default=False, dest="dry_run", help="Preview --fix actions without modifying disk")
     p_doc.add_argument("--check-skills", action="store_true", default=False, dest="check_skills", help="Include read-only installed skill drift and version check")
+    p_doc.add_argument("--release-check", action="store_true", default=False, dest="release_check", help="Run read-only release parity, pin, lease, and gh auth checks")
     p_doc.add_argument("--markdown", action="store_true", default=False, help="Emit redacted 4-chunk GitHub/PR-ready Markdown triage report")
     p_doc.add_argument("--strict", action="store_true", default=False, help="Exit 1 on warnings as well as critical issues")
     p_doc.add_argument("--output", default=None, help="Output file path (prints to stdout if omitted)")
@@ -1120,9 +1093,30 @@ def _validate_doctor_fix_flags(do_fix: bool, dry_run: bool, fix_preview: bool, a
         raise ValueError("--fix cannot be combined with --fix-preview, --compact, --markdown, or --output")
 
 
+def _handle_doctor_release_check(args: argparse.Namespace) -> int:
+    from stigmerig.doctor import format_doctor_release_check_text, run_doctor_release_check
+
+    if any((
+        bool(getattr(args, "compact", False)),
+        bool(getattr(args, "markdown", False)),
+        bool(getattr(args, "guided", False)),
+        bool(getattr(args, "fix_preview", False)),
+        bool(getattr(args, "fix", False)),
+        bool(getattr(args, "dry_run", False)),
+        bool(getattr(args, "check_skills", False)),
+        getattr(args, "output", None) is not None,
+    )):
+        raise ValueError("--release-check cannot be combined with other doctor mode flags or --output")
+    res = run_doctor_release_check(_resolve_rig_dir_light(args.rig_dir))
+    print(json.dumps(res, indent=2) if bool(getattr(args, "json", False)) else format_doctor_release_check_text(res))
+    return 0 if res["ok"] else 1
+
+
 def _run_doctor_cli(args: argparse.Namespace) -> int:
     from stigmerig.doctor import format_doctor_fix_text, run_rig_doctor, run_rig_doctor_fix
 
+    if bool(getattr(args, "release_check", False)):
+        return _handle_doctor_release_check(args)
     as_json, as_compact = bool(getattr(args, "json", False)), bool(getattr(args, "compact", False))
     fix_preview, do_fix = bool(getattr(args, "fix_preview", False)), bool(getattr(args, "fix", False))
     dry_run, as_markdown = bool(getattr(args, "dry_run", False)), bool(getattr(args, "markdown", False))

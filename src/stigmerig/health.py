@@ -654,7 +654,7 @@ def add_health_parser(subparsers: Any) -> argparse.ArgumentParser:
 def _add_diff_subparser(sub: Any) -> None:
     """Add `health diff` subparser arguments."""
     p = sub.add_parser("diff", help="Audit monotonic code health over git diff")
-    p.add_argument("--root", default=".", help="Git repository root")
+    p.add_argument("--root", default=None, help="Git repository root (defaults to --rig-dir parent when explicit)")
     p.add_argument("--base", default="HEAD", help="Base git ref (default: HEAD)")
     p.add_argument("--target", default=None, help="Optional target git ref")
     p.add_argument("--max-loc", type=int, default=60)
@@ -667,7 +667,7 @@ def _add_diff_subparser(sub: Any) -> None:
 def _add_scan_subparser(sub: Any) -> None:
     """Add `health scan` subparser arguments."""
     p = sub.add_parser("scan", help="Scan files or directory for code health ceilings and clones")
-    p.add_argument("--root", default=".", help="File or directory to scan")
+    p.add_argument("--root", default=None, help="File or directory to scan (defaults to --rig-dir parent when explicit)")
     p.add_argument("--max-loc", type=int, default=60)
     p.add_argument("--max-cc", type=int, default=15)
     p.add_argument("--max-params", type=int, default=6)
@@ -679,7 +679,7 @@ def _add_scan_subparser(sub: Any) -> None:
 def _add_topology_subparser(sub: Any) -> None:
     """Add `health topology` subparser arguments."""
     p = sub.add_parser("topology", help="Analyze polyglot dependency cycles, fan-in, and Gini balance")
-    p.add_argument("--root", default=".", help="Directory to analyze")
+    p.add_argument("--root", default=None, help="Directory to analyze (defaults to --rig-dir parent when explicit)")
     p.add_argument("--fail-on-cycles", action="store_true")
     p.add_argument("--max-fan-in", type=int, default=None)
     p.add_argument("--include-lazy-imports", action="store_true")
@@ -738,10 +738,18 @@ def _single_file_blocked(file_path: Path, base_root: Path, opts: dict[str, Any])
 
 
 def _resolve_health_root(args: argparse.Namespace) -> Path:
-    """Resolve health target root, falling back to sub-rig workspace when CWD misses."""
-    raw = Path(args.root)
+    """Resolve health target root; re-root only on explicit --rig-dir when --root is omitted."""
+    raw_arg = getattr(args, "root", None)
+    if raw_arg is None:
+        explicit_rig = getattr(args, "rig_dir", None)
+        if explicit_rig:
+            from stigmerig.traps import resolve_rig_dir
+
+            return resolve_rig_dir(explicit_rig).parent.resolve()
+        return Path(".").resolve()
+    raw = Path(raw_arg)
     if not raw.is_absolute() and not raw.exists():
-        explicit = getattr(args, "rig_dir", None) or os.environ.get("STIGMERIG_ROOT")
+        explicit = getattr(args, "rig_dir", None)
         if explicit:
             from stigmerig.traps import resolve_rig_dir
 

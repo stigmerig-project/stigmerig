@@ -257,19 +257,19 @@ def test_doctor_compact_and_json_mutually_exclusive(
 def test_fast_parse_doctor_flags() -> None:
     """_fast_parse_doctor cleanly parses --compact, --json, and --strict and rejects unknowns."""
     assert _fast_parse_doctor(None, []) == SimpleNamespace(
-        command="doctor", rig_dir=None, output=None, json=False, compact=False, fix_preview=False, guided=False, fix=False, dry_run=False, check_skills=False, markdown=False, strict=False
+        command="doctor", rig_dir=None, output=None, json=False, compact=False, fix_preview=False, guided=False, fix=False, dry_run=False, check_skills=False, release_check=False, markdown=False, strict=False
     )
     assert _fast_parse_doctor("/tmp/rig", ["--compact"]) == SimpleNamespace(
-        command="doctor", rig_dir="/tmp/rig", output=None, json=False, compact=True, fix_preview=False, guided=False, fix=False, dry_run=False, check_skills=False, markdown=False, strict=False
+        command="doctor", rig_dir="/tmp/rig", output=None, json=False, compact=True, fix_preview=False, guided=False, fix=False, dry_run=False, check_skills=False, release_check=False, markdown=False, strict=False
     )
     assert _fast_parse_doctor(None, ["--json", "--strict"]) == SimpleNamespace(
-        command="doctor", rig_dir=None, output=None, json=True, compact=False, fix_preview=False, guided=False, fix=False, dry_run=False, check_skills=False, markdown=False, strict=True
+        command="doctor", rig_dir=None, output=None, json=True, compact=False, fix_preview=False, guided=False, fix=False, dry_run=False, check_skills=False, release_check=False, markdown=False, strict=True
     )
     assert _fast_parse_doctor(None, ["--compact", "--strict"]) == SimpleNamespace(
-        command="doctor", rig_dir=None, output=None, json=False, compact=True, fix_preview=False, guided=False, fix=False, dry_run=False, check_skills=False, markdown=False, strict=True
+        command="doctor", rig_dir=None, output=None, json=False, compact=True, fix_preview=False, guided=False, fix=False, dry_run=False, check_skills=False, release_check=False, markdown=False, strict=True
     )
     assert try_fast_stateless_argv(["--rig-dir", "/tmp/rig", "doctor", "--compact", "--strict"]) == SimpleNamespace(
-        command="doctor", rig_dir="/tmp/rig", output=None, json=False, compact=True, fix_preview=False, guided=False, fix=False, dry_run=False, check_skills=False, markdown=False, strict=True
+        command="doctor", rig_dir="/tmp/rig", output=None, json=False, compact=True, fix_preview=False, guided=False, fix=False, dry_run=False, check_skills=False, release_check=False, markdown=False, strict=True
     )
     assert _fast_parse_doctor(None, ["--unknown-flag"]) is None
     assert _fast_parse_doctor(None, ["positional"]) is None
