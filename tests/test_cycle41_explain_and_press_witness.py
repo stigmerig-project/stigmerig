@@ -51,7 +51,7 @@ def test_doctor_issue_codes_resolve_via_explain_policy_code() -> None:
     """All 15 newly added doctor.py issue codes resolve cleanly and appear in list_policy_explanations."""
     catalog = list_policy_explanations()
     assert catalog["ok"] is True
-    assert catalog["count"] == 39
+    assert catalog["count"] == 41
     listed_codes = {item["code"] for item in catalog["codes"]}
     for code, expected_severity in NEW_DOCTOR_CODES:
         assert code in listed_codes

@@ -7,6 +7,7 @@ Start with zero configuration as a solo developer. Add team, budget, security, a
 - Initialize a local rig: `stigmerig init` (or `stigmerig init --profile solo`).
 - Keep `rig.json` minimal with no tenant locks and no budget halts.
 - Run `stigmerig doctor --compact` (or `--guided`, `--fix-preview`, `--fix --dry-run`, `--check-skills`, `--markdown`) to check databases and skills.
+- Run `stigmerig doctor --release-check --json` (`<400 ms`) to check editable version parity, version targets, expired leases, `gh` auth, and skill stamps.
 - Use `stigmerig doctor --guided` for read-only plain-English repair cards (`--output` blocked, zero disk writes). Blocked `gate` and `policy check` plain-text outputs also include single-line `Fix:` remediation hints.
 - Apply allowlisted idempotent fixes safely with `stigmerig doctor --fix` after previewing changes.
 - Re-stamp drifted unmodified skills with `stigmerig install --pack all --sync` (preview drift via `--check`).
@@ -19,6 +20,8 @@ Start with zero configuration as a solo developer. Add team, budget, security, a
 - This enables `enforce_code_health: true`, `max_pending_review: 3`, and `allowed_teams: ["default"]`.
 - Tag work by namespace with `stigmerig task create --team platform` and filter via `stigmerig task list --team platform`.
 - Track provider-agnostic spend with `--tokens-in`, `--tokens-out`, and `--cost-usd` on `task review`, `approve`, or `done`.
+- Verify failing Red-First TDD receipts across languages with `stigmerig gate --verify-red <receipt> --runner auto|pytest|go|cargo|vitest`.
+- Add an opt-in `versioning` block in `rig.json` to run `stigmerig version check|next|bump`. Bumps default to dry-run and hold `major` or `1.0.0` jumps for human approval.
 
 ## Stage 3: Enterprise Multi-Team Fleet
 

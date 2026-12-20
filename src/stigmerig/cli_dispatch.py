@@ -120,6 +120,7 @@ FAST_STATELESS_COMMANDS: frozenset[str] = frozenset({
     "ui",
     "policy",
     "doctor",
+    "version",
 })
 
 
@@ -173,9 +174,11 @@ def register_extra_subcommands(subparsers: Any) -> None:
     """Extension hook for Phase 2+ subcommands registered lazily."""
     from stigmerig.gate import add_gate_parser
     from stigmerig.policy import add_policy_parser
+    from stigmerig.versioning import add_version_parser
 
     add_gate_parser(subparsers)
     add_policy_parser(subparsers)
+    add_version_parser(subparsers)
     add_escalation_parser(subparsers)
     p_push = subparsers.add_parser("pushback", help="Run deterministic preflight pushback tripwires")
     push_sub = p_push.add_subparsers(dest="subcommand", required=True)
@@ -283,25 +286,25 @@ def _fast_parse_refocus(rig_dir: Optional[str], tokens: Sequence[str]) -> Option
 
 
 def try_fast_stateless_argv(raw_argv: Sequence[str]) -> Optional[SimpleNamespace]:
-    """Parse common guide and traps scan invocations without importing argparse."""
+    """Parse common stateless invocations without importing argparse."""
     parsed = _parse_rig_dir_prefix(raw_argv)
     if parsed is None:
         return None
     rig_dir, rest = parsed
     if not rest:
         return None
-    if rest[0] == "guide":
-        return _fast_parse_guide(rig_dir, rest[1:])
-    if rest[0] == "gate":
-        return _fast_parse_gate(rig_dir, rest[1:])
-    if rest[0] == "ui":
-        return _fast_parse_ui(rig_dir, rest[1:])
-    if rest[0] == "refocus":
-        return _fast_parse_refocus(rig_dir, rest[1:])
-    if rest[0] == "policy":
-        return _fast_parse_policy(rig_dir, rest[1:])
-    if rest[0] == "doctor":
-        return _fast_parse_doctor(rig_dir, rest[1:])
+    top_dispatch = {
+        "guide": _fast_parse_guide,
+        "gate": _fast_parse_gate,
+        "ui": _fast_parse_ui,
+        "refocus": _fast_parse_refocus,
+        "policy": _fast_parse_policy,
+        "doctor": _fast_parse_doctor,
+        "version": _fast_parse_version,
+    }
+    fn = top_dispatch.get(rest[0])
+    if fn is not None:
+        return fn(rig_dir, rest[1:])
     if len(rest) >= 2 and rest[0] == "telemetry" and rest[1] == "bundle":
         return _fast_parse_telemetry_bundle(rig_dir, rest[2:])
     if len(rest) >= 2 and rest[0] == "traps" and rest[1] == "scan":
@@ -569,6 +572,249 @@ _DOCTOR_BOOL_FLAGS: dict[str, str] = {
 }
 
 
+def _consume_version_flag(tail: Sequence[str], idx: int, vals: dict[str, Any], allowed: dict[str, Optional[frozenset[str]]]) -> Optional[int]:
+    tok = tail[idx]
+    if "=" in tok:
+        flag, val = tok.split("=", 1)
+        nxt = idx + 1
+    else:
+        if idx + 1 >= len(tail) or tail[idx + 1].startswith("-"):
+            return None
+        flag, val = tok, tail[idx + 1]
+        nxt = idx + 2
+    if flag not in allowed:
+        return None
+    choices = allowed[flag]
+    if choices is not None and val not in choices:
+        return None
+    vals[flag.lstrip("-").replace("-", "_")] = val
+    return nxt
+
+
+def _fast_parse_version(rig_dir: Optional[str], tail: Sequence[str]) -> Optional[SimpleNamespace]:
+    from stigmerig.versioning import BUMP_LEVELS, PRE_LABELS
+
+    if not tail or tail[0] not in ("check", "next", "bump"):
+        return None
+    sub, i = tail[0], 1
+    if sub == "check":
+        as_json = False
+        for tok in tail[1:]:
+            if tok != "--json":
+                return None
+            as_json = True
+        return SimpleNamespace(command="version", subcommand="check", rig_dir=rig_dir, json=as_json)
+    vals: dict[str, Any] = {"level": "auto", "pre": "rc", "json": False}
+    bools = {"--json": "json"}
+    allowed: dict[str, Optional[frozenset[str]]] = {"--level": BUMP_LEVELS, "--pre": PRE_LABELS}
+    if sub == "bump":
+        vals.update({"dry_run": False, "apply": False, "confirm_major": False, "task": None})
+        bools.update({"--dry-run": "dry_run", "--apply": "apply", "--confirm-major": "confirm_major"})
+        allowed["--task"] = None
+    while i < len(tail):
+        tok = tail[i]
+        if tok in bools:
+            vals[bools[tok]] = True
+            i += 1
+            continue
+        nxt = _consume_version_flag(tail, i, vals, allowed)
+        if nxt is None:
+            return None
+        i = nxt
+    return SimpleNamespace(command="version", subcommand=sub, rig_dir=rig_dir, **vals)
+
+
+def _emit_version_payload(payload: Mapping[str, Any], lines: Sequence[str], as_json: bool) -> None:
+    from stigmerig.versioning import format_version_cowan_text
+
+    print(json.dumps(payload, indent=2) if as_json else format_version_cowan_text(lines))
+
+
+def _load_version_context(raw_rig: Path) -> tuple[Path, Any]:
+    from stigmerig.safe_io import has_ancestor_reparse_link, is_reparse_or_junction, read_regular_nonlink_json
+    from stigmerig.versioning import VersioningConfig, load_versioning_config
+
+    rig_json = raw_rig / "rig.json"
+    if has_ancestor_reparse_link(rig_json) or is_reparse_or_junction(rig_json):
+        raise ValueError("Symlink or junction blocked for rig.json")
+    for sdir in (raw_rig, raw_rig.parent):
+        if (sdir / "DO_NOT_READ_UNLESS_REQUESTED.md").exists():
+            raise ValueError("Sentinel directory blocked for rig.json")
+    if not rig_json.is_file():
+        return raw_rig.resolve().parent, VersioningConfig()
+    raw = read_regular_nonlink_json(rig_json)
+    cfg = load_versioning_config(raw)
+    return raw_rig.resolve().parent, (cfg if cfg is not None else VersioningConfig())
+
+
+def _handle_version_check(args: Any, ws_root: Path, cfg: Any) -> int:
+    from stigmerig.versioning import check_version_targets
+
+    rep = check_version_targets(ws_root, cfg)
+    targets = [{"path": m.path, "format": m.format, "versions": list(m.versions), "ok": m.ok, "issue": m.issue} for m in rep.targets]
+    payload = {"ok": rep.ok, "version": rep.version, "targets": targets, "changelog_ok": rep.changelog_ok, "issues": list(rep.issues)}
+    lines = [f"VERSION CHECK [{'PASS' if rep.ok else 'FAIL'}] version={rep.version or 'none'} targets={len(targets)}"]
+    for issue in rep.issues[:3]:
+        lines.append(f"  - {issue}")
+    _emit_version_payload(payload, lines, bool(getattr(args, "json", False)))
+    return 0 if rep.ok else 1
+
+
+def _compute_version_plan(args: Any, ws_root: Path, cfg: Any, current_str: str) -> tuple[Any, Optional[str]]:
+    from stigmerig.versioning import classify_commits, compute_next_version, discover_last_tag, parse_version, read_commits_since
+
+    cur = parse_version(current_str, cfg.scheme)
+    level = str(getattr(args, "level", "auto"))
+    pre = str(getattr(args, "pre", "rc"))
+    if level == "auto":
+        last_tag = discover_last_tag(ws_root, cfg)
+        commits = read_commits_since(ws_root, last_tag)
+        plan = compute_next_version(cur, classify_commits(commits), cfg, pre_label=pre)
+    else:
+        last_tag = None
+        plan = compute_next_version(cur, level, cfg, pre_label=pre)
+    return plan, last_tag
+
+
+def _handle_version_next(args: Any, ws_root: Path, cfg: Any) -> int:
+    from stigmerig.versioning import check_version_targets
+
+    rep = check_version_targets(ws_root, cfg)
+    if not rep.version:
+        raise ValueError("Cannot determine current version: targets missing or drifted")
+    plan, last_tag = _compute_version_plan(args, ws_root, cfg, rep.version)
+    payload = {
+        "ok": True, "current": plan.current_version, "next": plan.next_version,
+        "level": plan.level, "reason": plan.reason, "human_required": plan.human_required,
+        "last_tag": last_tag,
+    }
+    lines = [f"VERSION NEXT current={plan.current_version} next={plan.next_version or 'none'} level={plan.level}", f"  reason: {plan.reason}"]
+    if plan.human_required:
+        lines.append("  hold: human confirmation required (--confirm-major)")
+    _emit_version_payload(payload, lines, bool(getattr(args, "json", False)))
+    return 0
+
+
+def _bump_result_payload(plan: Any, *, dry_run: bool, applied: bool, changes: list[dict[str, str]], blocked: Optional[str]) -> dict[str, Any]:
+    return {
+        "ok": blocked is None, "dry_run": dry_run, "applied": applied,
+        "current": plan.current_version, "next": plan.next_version, "level": plan.level,
+        "human_required": plan.human_required, "changes": changes, "blocked_reason": blocked,
+    }
+
+
+def _resolve_audit_task_id(raw_task: Optional[str], next_version: str) -> str:
+    from stigmerig.db_helpers import TASK_ID_PATTERN
+
+    if raw_task is not None:
+        if not isinstance(raw_task, str) or not TASK_ID_PATTERN.fullmatch(raw_task):
+            raise ValueError(f"Invalid --task ID: {raw_task!r}")
+        return raw_task
+    cand = f"VERSION-{next_version}"
+    if TASK_ID_PATTERN.fullmatch(cand):
+        return cand
+    import hashlib
+
+    return f"VERSION-{hashlib.sha256(next_version.encode('utf-8')).hexdigest()[:12]}"
+
+
+def _apply_bump_with_audit(raw_rig: Path, args: Any, plan: Any, staged: list[Any], cfg: Any) -> None:
+    from stigmerig.db import StigmeRigDB
+    from stigmerig.versioning import apply_staged_changes
+
+    task_id = _resolve_audit_task_id(getattr(args, "task", None), plan.next_version)
+    db = StigmeRigDB(rig_dir=raw_rig)
+    audit_payload = json.dumps({
+        "old": plan.current_version, "new": plan.next_version, "level": plan.level,
+        "reason": plan.reason, "confirm_major": bool(getattr(args, "confirm_major", False)),
+        "targets": [s.rel_path for s in staged],
+    })
+    apply_staged_changes(staged, on_commit=lambda: db.log_audit(task_id, "version_bumped", "cli", "verified", audit_payload))
+
+
+def _bump_error_label(exc: BaseException) -> str:
+    from stigmerig.versioning import DriftError, RollbackError
+
+    if isinstance(exc, DriftError):
+        return "DRIFT"
+    if isinstance(exc, RollbackError):
+        return "ROLLBACK-FAILED"
+    return "ROLLBACK"
+
+
+def _bump_precheck_error(do_dry: bool, do_apply: bool, raw_rig: Path) -> Optional[str]:
+    if do_dry and do_apply:
+        return "--dry-run cannot be combined with --apply"
+    if do_apply:
+        from stigmerig.safe_io import has_ancestor_reparse_link, is_reparse_or_junction
+
+        adb = raw_rig / "audit.db"
+        if has_ancestor_reparse_link(adb) or is_reparse_or_junction(adb) or not adb.is_file():
+            return "audit.db missing or unsafe; run stigmerig init"
+    return None
+
+
+def _bump_policy_block(args: Any, ws_root: Path, cfg: Any, plan: Any) -> Optional[str]:
+    from stigmerig.versioning import check_changelog_entry
+
+    if plan.human_required and not bool(getattr(args, "confirm_major", False)):
+        return "human hold"
+    if cfg.require_changelog_entry and not check_changelog_entry(ws_root, cfg, plan.next_version):
+        return "missing changelog entry"
+    return None
+
+
+def _handle_version_bump(args: Any, raw_rig: Path, ws_root: Path, cfg: Any) -> int:
+    from stigmerig.versioning import check_version_targets, stage_version_bump
+
+    do_dry, do_apply, as_json = bool(getattr(args, "dry_run", False)), bool(getattr(args, "apply", False)), bool(getattr(args, "json", False))
+    if (pre_err := _bump_precheck_error(do_dry, do_apply, raw_rig)) is not None:
+        _emit_version_payload({"ok": False, "error": pre_err}, [f"[ERROR] {pre_err}"], as_json)
+        return 2
+    rep = check_version_targets(ws_root, cfg)
+    if not rep.version:
+        _emit_version_payload({"ok": False, "dry_run": not do_apply, "applied": False, "current": None, "next": None, "level": "none", "human_required": False, "changes": [], "blocked_reason": "target drift"}, ["VERSION BUMP [BLOCKED] target drift"], as_json)
+        return 1
+    plan, _ = _compute_version_plan(args, ws_root, cfg, rep.version)
+    if not plan.next_version:
+        _emit_version_payload(_bump_result_payload(plan, dry_run=not do_apply, applied=False, changes=[], blocked="nothing to release"), ["VERSION BUMP [BLOCKED] nothing to release"], as_json)
+        return 1
+    if do_apply and (blk := _bump_policy_block(args, ws_root, cfg, plan)) is not None:
+        _emit_version_payload(_bump_result_payload(plan, dry_run=False, applied=False, changes=[], blocked=blk), [f"VERSION BUMP [BLOCKED] {blk}"], as_json)
+        return 1
+    staged = stage_version_bump(ws_root, cfg, plan.next_version)
+    changes = [{"path": s.rel_path, "from": plan.current_version, "to": plan.next_version} for s in staged]
+    if not do_apply:
+        _emit_version_payload(_bump_result_payload(plan, dry_run=True, applied=False, changes=changes, blocked=None), [f"VERSION BUMP [DRY-RUN] {plan.current_version} -> {plan.next_version} ({len(changes)} files)"], as_json)
+        return 0
+    try:
+        _resolve_audit_task_id(getattr(args, "task", None), plan.next_version)
+        _apply_bump_with_audit(raw_rig, args, plan, staged, cfg)
+    except Exception as exc:
+        _emit_version_payload(_bump_result_payload(plan, dry_run=False, applied=False, changes=changes, blocked=str(exc)), [f"VERSION BUMP [{_bump_error_label(exc)}] {exc}"], as_json)
+        return 1
+    _emit_version_payload(_bump_result_payload(plan, dry_run=False, applied=True, changes=changes, blocked=None), [f"VERSION BUMP [APPLIED] {plan.current_version} -> {plan.next_version} ({len(changes)} files)"], as_json)
+    return 0
+
+
+def run_version_command(args: Any, raw_rig: Path) -> int:
+    """Execute `stigmerig version check|next|bump` without touching DB unless bump --apply."""
+    as_json = bool(getattr(args, "json", False))
+    try:
+        ws_root, cfg = _load_version_context(raw_rig)
+        sub = getattr(args, "subcommand", None)
+        if sub == "check":
+            return _handle_version_check(args, ws_root, cfg)
+        if sub == "next":
+            return _handle_version_next(args, ws_root, cfg)
+        if sub == "bump":
+            return _handle_version_bump(args, raw_rig, ws_root, cfg)
+        raise ValueError(f"Unknown version subcommand: {sub!r}")
+    except ValueError as exc:
+        _emit_version_payload({"ok": False, "error": str(exc)}, [f"[ERROR] {exc}"], as_json)
+        return 2
+
+
 def _fast_parse_doctor(rig_dir: Optional[str], tail: Sequence[str]) -> Optional[SimpleNamespace]:
     flags = {attr: False for attr in _DOCTOR_BOOL_FLAGS.values()}
     output: Optional[str] = None
@@ -616,6 +862,7 @@ def _fast_parse_gate(rig_dir: Optional[str], tail: Sequence[str]) -> Optional[Si
     opts: dict[str, Any] = {
         "changed": False, "staged": False, "full": False, "json": False,
         "compact": False, "progress": False, "entropy": False, "policy_check": False,
+        "verify_red": None, "runner": "auto",
         "task": None, "rig_dir": rig_dir, "command": "gate",
     }
     flag_map = {
@@ -800,6 +1047,10 @@ def build_single_stateless_parser(cmd: str) -> Any:
         from stigmerig.policy import add_policy_parser
 
         add_policy_parser(subparsers)
+    elif cmd == "version":
+        from stigmerig.versioning import add_version_parser
+
+        add_version_parser(subparsers)
     return parser
 
 

@@ -42,8 +42,8 @@ def _init_rig(tmp_path: Path, name: str, *, with_traps: bool = True) -> Path:
 def test_policy_explain_all_20_codes_and_case_whitespace_insensitivity(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """All 39 _POLICY_EXPLANATIONS codes return valid metadata and accept case/whitespace variants."""
-    assert len(_POLICY_EXPLANATIONS) == 39
+    """All 41 _POLICY_EXPLANATIONS codes return valid metadata and accept case/whitespace variants."""
+    assert len(_POLICY_EXPLANATIONS) == 41
 
     for code in _POLICY_EXPLANATIONS:
         direct = explain_policy_code(code)

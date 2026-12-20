@@ -707,14 +707,17 @@ def _read_release_text_safe(path: Path) -> Optional[str]:
         return None
 
 
-def _check_release_editable_version(repo_root: Path) -> Dict[str, str]:
+_RELEASE_UNSET: Any = object()
+
+
+def _check_release_editable_version(repo_root: Path, pyproj_txt: Any = _RELEASE_UNSET) -> Dict[str, str]:
     import importlib.metadata
     import re
 
     expected = ""
-    pyproj_txt = _read_release_text_safe(repo_root / "pyproject.toml")
-    if pyproj_txt:
-        m = re.search(r'(?m)^version\s*=\s*["\']([^"\']+)["\']', pyproj_txt)
+    raw_pyproj = _read_release_text_safe(repo_root / "pyproject.toml") if pyproj_txt is _RELEASE_UNSET else pyproj_txt
+    if raw_pyproj:
+        m = re.search(r'(?m)^version\s*=\s*["\']([^"\']+)["\']', raw_pyproj)
         expected = m.group(1) if m else ""
     if not expected:
         init_txt = _read_release_text_safe(repo_root / "src" / "stigmerig" / "__init__.py")
@@ -730,14 +733,42 @@ def _check_release_editable_version(repo_root: Path) -> Dict[str, str]:
     return {"id": "editable_version_parity", "status": "ok", "detail": f"version={installed}"}
 
 
-def _check_release_readme_pin(repo_root: Path) -> Dict[str, str]:
+def _check_release_versioning_delegate(rig_dir: Path, repo_root: Path) -> Optional[Dict[str, str]]:
+    from stigmerig.safe_io import has_ancestor_reparse_link, is_reparse_or_junction, read_regular_nonlink_json
+
+    rig_json = rig_dir / "rig.json"
+    if has_ancestor_reparse_link(rig_json) or is_reparse_or_junction(rig_json):
+        return {"id": "readme_pin_parity", "status": "fail", "detail": "rig.json symlink/junction blocked"}
+    if not rig_json.is_file():
+        return None
+    try:
+        raw = read_regular_nonlink_json(rig_json)
+    except ValueError as exc:
+        return {"id": "readme_pin_parity", "status": "fail", "detail": f"rig.json unsafe: {exc}"}
+    if raw.get("versioning") is None:
+        return None
+    from stigmerig.versioning import check_version_targets, load_versioning_config
+
+    try:
+        cfg = load_versioning_config(raw)
+        if cfg is None:
+            return None
+        rep = check_version_targets(repo_root, cfg)
+    except ValueError as exc:
+        return {"id": "readme_pin_parity", "status": "fail", "detail": str(exc)}
+    if rep.ok:
+        return {"id": "readme_pin_parity", "status": "ok", "detail": f"version={rep.version} targets={len(rep.targets)}"}
+    return {"id": "readme_pin_parity", "status": "fail", "detail": "; ".join(rep.issues)[:120] or "target drift"}
+
+
+def _check_release_readme_pin(repo_root: Path, pyproj_txt: Any = _RELEASE_UNSET) -> Dict[str, str]:
     import re
 
-    pyproj_txt = _read_release_text_safe(repo_root / "pyproject.toml")
+    raw_pyproj = _read_release_text_safe(repo_root / "pyproject.toml") if pyproj_txt is _RELEASE_UNSET else pyproj_txt
     readme_txt = _read_release_text_safe(repo_root / "README.md")
-    if pyproj_txt is None or readme_txt is None:
+    if raw_pyproj is None or readme_txt is None:
         return {"id": "readme_pin_parity", "status": "warn", "detail": "pyproject.toml or README.md absent or unsafe"}
-    m_ver = re.search(r'(?m)^version\s*=\s*["\']([^"\']+)["\']', pyproj_txt)
+    m_ver = re.search(r'(?m)^version\s*=\s*["\']([^"\']+)["\']', raw_pyproj)
     expected = m_ver.group(1) if m_ver else ""
     pins = re.findall(r"git\+https://github\.com/[^\s\"')`]+@v(\d+\.\d+\.\d+)", readme_txt)
     bad = [p for p in pins if expected and p != expected]
@@ -771,7 +802,14 @@ def _check_release_gh_auth() -> Dict[str, str]:
     import subprocess
 
     try:
-        proc = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True, timeout=2, check=False)
+        proc = subprocess.run(
+            ["gh", "auth", "token"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+            check=False,
+        )
     except (FileNotFoundError, OSError, subprocess.TimeoutExpired) as exc:
         return {"id": "gh_auth", "status": "warn", "detail": f"gh check unavailable: {type(exc).__name__}"}
     if proc.returncode != 0:
@@ -780,7 +818,8 @@ def _check_release_gh_auth() -> Dict[str, str]:
 
 
 def run_doctor_release_check(rig_dir: Path) -> Dict[str, Any]:
-    """Run fast read-only release parity checks with lazy sqlite3/metadata imports."""
+    """Run fast read-only release parity checks with overlapped gh probe."""
+    import concurrent.futures
     import time
 
     t0 = time.perf_counter()
@@ -793,20 +832,24 @@ def run_doctor_release_check(rig_dir: Path) -> Dict[str, Any]:
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
     repo_root = rig_dir.parent
-    checks = [
-        _check_release_editable_version(repo_root),
-        _check_release_readme_pin(repo_root),
-        _check_release_expired_leases(rig_dir),
-        _check_release_gh_auth(),
-    ]
-    from stigmerig.skills_installer import check_installed_skills
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        gh_fut = pool.submit(_check_release_gh_auth)
+        pyproj_txt = _read_release_text_safe(repo_root / "pyproject.toml")
+        editable_chk = _check_release_editable_version(repo_root, pyproj_txt)
+        readme_chk = _check_release_versioning_delegate(rig_dir, repo_root)
+        if readme_chk is None:
+            readme_chk = _check_release_readme_pin(repo_root, pyproj_txt)
+        lease_chk = _check_release_expired_leases(rig_dir)
+        from stigmerig.skills_installer import check_installed_skills
 
-    try:
-        sk = check_installed_skills(repo_root)
-        drift = int(sk.get("version_drift_count", 0))
-        checks.append({"id": "skill_stamp_drift", "status": "warn" if drift > 0 else "ok", "detail": f"drift={drift}"})
-    except Exception as exc:
-        checks.append({"id": "skill_stamp_drift", "status": "warn", "detail": f"skipped: {type(exc).__name__}"})
+        try:
+            sk = check_installed_skills(repo_root)
+            drift = int(sk.get("version_drift_count", 0))
+            skill_chk = {"id": "skill_stamp_drift", "status": "warn" if drift > 0 else "ok", "detail": f"drift={drift}"}
+        except Exception as exc:
+            skill_chk = {"id": "skill_stamp_drift", "status": "warn", "detail": f"skipped: {type(exc).__name__}"}
+        gh_chk = gh_fut.result()
+    checks = [editable_chk, readme_chk, lease_chk, gh_chk, skill_chk]
     ok = not any(c["status"] == "fail" for c in checks)
     return {
         "schema_version": "1.0",

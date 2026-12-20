@@ -18,6 +18,9 @@ Each decision trades distributed complexity for deterministic local execution an
 - **Bounded Waves and Review Backpressure**: Waves cap concurrency at 5 tasks. Setting `max_pending_review` throttles new claims before review queues flood.
 - **Structured Altitude Oversight (`Needs You` & `Press`)**: Derives `Front Page -> Journal -> Post` digests from structured `ClosureReceipt` fields in SQLite instead of maintaining stateful persona threads.
 - **Deterministic Preflight Pushback (`stigmerig-pushback`)**: Evaluates dependency cycles, blast radius, 48-hour git churn, active task overlaps, and high-friction checkpoints before edits start.
+- **Deterministic Multi-File Versioning (`versioning.py`)**: Enforces SemVer or CalVer rules from `rig.json` using literal `{version}` templates instead of raw user regex. Stages changes in memory, verifies SHA-256 hashes before each write, and restores originals on failure.
+- **Polyglot Red-First Receipt Gates (`gate --verify-red`)**: Validates failing TDD outputs for `pytest`, `go`, `cargo`, and `vitest` before builders modify production code.
+- **Acyclic Storage Mixins (`db_schema.py`, `db_tasks.py`)**: Separates schema DDL and CRUD helpers from core CAS status transitions in `db.py` with zero lazy-import cycles.
 
 ### Adapt
 

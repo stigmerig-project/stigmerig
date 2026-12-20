@@ -30,8 +30,8 @@ StigmeRig runs locally on the Python 3.10+ standard library so multiple AI codin
 Install StigmeRig from GitHub with `pip` or `uv`:
 
 ```bash
-pip install "git+https://github.com/stigmerig-project/stigmerig.git@v0.6.1"
-uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v0.6.1"
+pip install "git+https://github.com/stigmerig-project/stigmerig.git@v0.8.0"
+uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v0.8.0"
 stigmerig --help
 ```
 
@@ -94,6 +94,24 @@ StigmeRig enforces operational security and concurrency invariants across all wo
 - **Forensic Worktree Retention**: When an action raises an exception, StigmeRig marks the task `blocked`. The runner retains the isolated worktree on disk for inspection.
 - **Coupled Queue-Audit Transactions**: Single-connection `ATTACH DATABASE` writes roll back `queue.db` and `audit.db` together on runtime exceptions. SQLite WAL mode keeps multi-file commits atomic per file during `SIGKILL` crashes or power loss.
 - **Cooperative Trust Boundary**: CLI flags such as `--agent` and `--verifier` enforce workflow separation across cooperative local agents.
+
+## v0.8.0 Release Notes
+
+Release `v0.8.0` adds opt-in deterministic versioning controls with zero runtime dependencies (`dependencies = []`). See [CHANGELOG.md](CHANGELOG.md):
+
+- **Deterministic Versioning Policy (`versioning.py`)**: Configures SemVer or CalVer (UTC clock) rules once inside `rig.json`. Supports Conventional Commits (`!:` subjects and `BREAKING CHANGE:` footers), `conservative`/`standard`/`explicit` pre-`1.0.0` policies, prerelease cycling, and PEP 440 rendering.
+- **Safe Multi-File Bump CLI (`stigmerig version`)**: Adds `check`, `next`, and dry-run-default `bump` (`--apply`, `--confirm-major`, `--task`) on the fast-stateless dispatch path. Uses literal `{version}` templates (no raw user regex) and holds major/`1.0.0` jumps for human confirmation.
+- **Atomic Rollback & Audit Ordering**: Re-verifies path containment, sentinel directories, and SHA-256 hashes before each write. Restores modified files on write or `audit.db` `version_bumped` failures with structured `DriftError` and `RollbackError` states.
+- **Policy Schema & Polyglot Doctor Delegation**: Validates `versioning` in `policy check` with lowercase codes `versioning_invalid_field` and `versioning_unsafe_target` (`41` explain codes). Delegates `readme_pin_parity` in `doctor --release-check` to `check_version_targets` without running git.
+
+### v0.7.0 Highlights
+
+Release `v0.7.0` improved storage modularity, test speed, and polyglot TDD validation with zero runtime dependencies (`dependencies = []`). See [CHANGELOG.md](CHANGELOG.md):
+
+- **Polyglot Red-First Receipt Validator (`gate --verify-red`)**: Validates failing TDD receipts across `pytest`, `go`, `cargo`, and `vitest` (`--runner auto|pytest|go|cargo|vitest`). Strips ANSI codes, blocks symlink/sentinel escapes, and caps text output to four Cowan lines.
+- **Storage Facade Decomposition (`db_schema.py`, `db_tasks.py`)**: Split `db.py` from `3,629` LOC to `1,935` LOC via acyclic mixins. Keeps core CAS status transitions co-located with coupled queue-audit transactions and zero lazy-import cycles.
+- **Worker-Safe Test Fixtures (`tests/conftest.py`)**: Added guarded per-worker `init_rig` template cloning and session-scoped git environment settings for parallel test runs.
+- **Sub-400 ms Release Check (`doctor --release-check`)**: Cut cold median runtime from `860.28 ms` to `169.15 ms` using one `pyproject.toml` read and an overlapped `gh auth token` probe.
 
 ## v0.6.1 Release Notes
 
@@ -533,6 +551,7 @@ Workflow, scanner, and review settings also live in `.stigmerig/rig.json`:
 - **`escalation_policy` & `policy.lock.json`**: Configure `approval_threshold`, `default_expires_days` (default `60`), `max_delegated_fan_in` (default `5`), `require_verified_principal`, `immutable_tags`, `immutable_globs`, `always_ask_globs`, and `team_members`. Pair with `.stigmerig/policy.lock.json` (`floor_sha256`) and repo `CODEOWNERS` for monotonic enterprise floors.
 - **`mcp.blocked_dirs`, `mcp.sentinel_files`, `mcp.allowed_tools`, `mcp.denied_tools`, `mcp.roles`, & `mcp.audit_rbac`**: Configure directory/sentinel containment, per-tool RBAC allowlists, and opt-in bounded aggregate deny/allow counters (`mcp_rbac_stats.json`).
 - **`budgets`**: Configure optional `max_tokens`, `max_usd`, and `warn_ratio` circuit-breaker ceilings evaluated by `telemetry budget [--strict] --json` and `doctor`.
+- **`versioning`**: Configure opt-in SemVer or CalVer rules, Conventional Commit bump policies, `require_human_for` stops, changelog checks, and literal `{version}` file targets.
 
 Query live CLI capabilities and active `rig.json` policy on demand without initializing databases:
 
@@ -542,6 +561,41 @@ stigmerig guide --topic task --json
 ```
 
 `stigmerig guide --tier L1` bounds output to `<= 300` tokens. Pass `--topic <group>` for flags, exit codes, and JSON keys.
+
+## Deterministic Versioning (`stigmerig version`)
+
+Add an optional `versioning` block to `.stigmerig/rig.json` to keep versions aligned across any codebase. Repositories without this block keep default behavior unchanged.
+
+```json
+{
+  "versioning": {
+    "scheme": "semver",
+    "tag_prefix": "v",
+    "bump_source": "conventional_commits",
+    "pre_1_0_policy": "conservative",
+    "require_human_for": ["major", "1.0.0"],
+    "require_changelog_entry": true,
+    "changelog_path": "CHANGELOG.md",
+    "targets": [
+      { "path": "pyproject.toml", "format": "toml", "table": "project", "key": "version", "render": "pep440" },
+      { "path": "src/pkg/__init__.py", "format": "template", "template": "__version__ = \"{version}\"" }
+    ]
+  }
+}
+```
+
+Run checks and preview bumps before writing files:
+
+```bash
+stigmerig version check --json
+stigmerig version next --json
+stigmerig version bump --dry-run --json
+stigmerig version bump --level minor --apply --task TASK-101 --json
+```
+
+- **Target Formats**: Supports table-scoped `toml` edits (Python `3.10+`, no `tomllib` write dependency), strict `json` top-level keys, and literal `{version}` `template` matches (max `200` chars).
+- **Auto-Detection**: When `targets` is omitted, checks `pyproject.toml`, `package.json`, `Cargo.toml` (skips `version.workspace = true`), and `VERSION`.
+- **Safety & Audit**: `bump` defaults to dry-run and holds `major`/`1.0.0` jumps unless `--confirm-major` is passed. `--apply` requires an initialized `audit.db`, logs `version_bumped`, and restores originals on failure.
 
 ## Agent Runtime Integration and Sub-Project Isolation
 

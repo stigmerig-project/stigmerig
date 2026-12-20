@@ -54,16 +54,16 @@ def _snapshot_tree(root: Path) -> dict[Path, tuple[int, str]]:
 def test_policy_explain_list_sorted_20_codes_and_zero_disk_io(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """`policy explain --list [--json]` emits 39 sorted codes, exact schema, exit 0, and zero disk I/O."""
+    """`policy explain --list [--json]` emits 41 sorted codes, exact schema, exit 0, and zero disk I/O."""
     direct = list_policy_explanations()
     assert direct["ok"] is True
     assert direct["exit_code"] == 0
-    assert direct["count"] == 39
-    assert len(direct["codes"]) == 39
+    assert direct["count"] == 41
+    assert len(direct["codes"]) == 41
 
     codes = [item["code"] for item in direct["codes"]]
     assert codes == sorted(codes)
-    assert len(set(codes)) == 39
+    assert len(set(codes)) == 41
     assert set(codes) == set(_POLICY_EXPLANATIONS.keys())
     for item in direct["codes"]:
         assert set(item.keys()) == {"code", "severity", "title"}
@@ -83,7 +83,7 @@ def test_policy_explain_list_sorted_20_codes_and_zero_disk_io(
     assert rc_text == 0
     cap_text = capsys.readouterr()
     assert cap_text.err == ""
-    assert "Policy Codes (39):" in cap_text.out
+    assert "Policy Codes (41):" in cap_text.out
     for item in direct["codes"]:
         assert f"[{item['severity']}] {item['code']}: {item['title']}" in cap_text.out
 

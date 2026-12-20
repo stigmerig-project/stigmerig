@@ -54,6 +54,7 @@ _EXTRA_TOP_KEYS: frozenset[str] = frozenset({
     "mcp",
     "require_distinct_model_family",
     "repo_id",
+    "versioning",
 })
 _SECTION_ALLOWED_KEYS: Mapping[str, frozenset[str]] = {
     "traps": frozenset({"registry_path"}),
@@ -64,6 +65,10 @@ _SECTION_ALLOWED_KEYS: Mapping[str, frozenset[str]] = {
     "mcp": frozenset({"blocked_dirs", "sentinel_files", "allowed_tools", "denied_tools", "roles", "audit_rbac"}),
     "budgets": frozenset({"max_tokens", "max_usd", "warn_ratio"}),
     "escalation_policy": _ESCALATION_SUBKEYS,
+    "versioning": frozenset({
+        "scheme", "tag_prefix", "bump_source", "pre_1_0_policy",
+        "require_human_for", "require_changelog_entry", "changelog_path", "targets",
+    }),
 }
 _VERIFY_ARCHETYPES: frozenset[str] = frozenset({"unit_tester", "prose_auditor", "policy_gatekeeper", "security_reviewer"})
 
@@ -165,7 +170,53 @@ def _budget_bounds_invalid(warn_val: float, max_tok: Any, max_usd: Any) -> bool:
     return not (0.0 < warn_val < 1.0) or bad_tok or bad_usd
 
 
+def _check_versioning_target(item: Any, idx: int, issues: List[Dict[str, str]]) -> None:
+    from stigmerig.versioning import _parse_single_target, is_unsafe_rel_path
+
+    fld = f"versioning.targets[{idx}]"
+    if not isinstance(item, dict):
+        _add_issue(issues, "FAIL", "versioning_invalid_field", fld, "Target entry must be a JSON object")
+        return
+    if is_unsafe_rel_path(item.get("path")):
+        _add_issue(issues, "FAIL", "versioning_unsafe_target", f"{fld}.path", "Target path must be repo-relative without '..'")
+        return
+    try:
+        _parse_single_target(item)
+    except ValueError as exc:
+        _add_issue(issues, "FAIL", "versioning_invalid_field", fld, str(exc))
+
+
+def _check_versioning_section(raw: Mapping[str, Any], issues: List[Dict[str, str]]) -> None:
+    if "versioning" not in raw or raw["versioning"] is None:
+        return
+    block = raw["versioning"]
+    if not isinstance(block, dict):
+        _add_issue(issues, "FAIL", "versioning_invalid_field", "versioning", "'versioning' must be a JSON object")
+        return
+    from stigmerig.versioning import is_unsafe_rel_path, load_versioning_config
+
+    if "changelog_path" in block and is_unsafe_rel_path(block.get("changelog_path")):
+        _add_issue(issues, "FAIL", "versioning_unsafe_target", "versioning.changelog_path", "changelog_path must be repo-relative without '..'")
+    targets = block.get("targets")
+    if targets is not None:
+        if not isinstance(targets, list):
+            _add_issue(issues, "FAIL", "versioning_invalid_field", "versioning.targets", "targets must be a JSON array")
+        else:
+            for idx, item in enumerate(targets[:20]):
+                _check_versioning_target(item, idx, issues)
+            for idx, item in enumerate(targets[20:100], start=20):
+                if isinstance(item, dict) and is_unsafe_rel_path(item.get("path")):
+                    _add_issue(issues, "FAIL", "versioning_unsafe_target", f"versioning.targets[{idx}].path", "Target path must be repo-relative without '..'")
+            if len(targets) > 20:
+                _add_issue(issues, "FAIL", "versioning_invalid_field", "versioning.targets", "At most 20 targets are allowed")
+    try:
+        load_versioning_config({"versioning": {k: v for k, v in block.items() if k not in ("targets", "changelog_path")}})
+    except ValueError as exc:
+        _add_issue(issues, "FAIL", "versioning_invalid_field", "versioning", str(exc))
+
+
 def _check_budgets_section(raw: Mapping[str, Any], issues: List[Dict[str, str]]) -> None:
+
     if "budgets" not in raw or raw["budgets"] is None:
         return
     b = raw["budgets"]
@@ -478,6 +529,7 @@ def _validate_raw_policy_dict(raw: Dict[str, Any], rig_dir: Path) -> List[Dict[s
     _check_mcp_section(raw, issues)
     _check_model_family_coherence(raw, issues)
     _check_escalation_section(raw, issues)
+    _check_versioning_section(raw, issues)
     return issues
 
 
@@ -833,6 +885,8 @@ _POLICY_EXPLANATIONS: Mapping[str, Mapping[str, str]] = {
     "skills_drift": {"title": "Skill content drift", "severity": "WARN", "explanation": "One or more installed skills differ from the bundled package files.", "fix_command": "stigmerig install --pack all --sync"},
     "skills_missing": {"title": "Bundled skills missing", "severity": "WARN", "explanation": "Zero bundled skills are installed for the detected client.", "fix_command": "stigmerig install --pack all --apply"},
     "skills_version_drift": {"title": "Skill version drift", "severity": "WARN", "explanation": "Installed skill stamps differ from the package version (flagged under --strict).", "fix_command": "stigmerig install --pack all --sync"},
+    "versioning_invalid_field": {"title": "Invalid versioning policy field", "severity": "FAIL", "explanation": "One or more fields under rig.json versioning violate schema, format, or template rules.", "fix_command": "stigmerig policy check --json"},
+    "versioning_unsafe_target": {"title": "Unsafe versioning path", "severity": "FAIL", "explanation": "A versioning target path or changelog_path is absolute, drive-qualified, or escapes the repository root.", "fix_command": "Use repo-relative paths without '..' under rig.json versioning."},
 }
 
 

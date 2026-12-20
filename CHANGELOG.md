@@ -3,6 +3,38 @@
 All notable public changes to StigmeRig are documented in this file.
 This project uses Semantic Versioning and keeps zero runtime dependencies (`dependencies = []`).
 
+## [0.8.0] - 2026-12-20
+
+### Added
+
+- **Deterministic Versioning Policy & Pure Core (`versioning.py`):** Added opt-in `rig.json` `versioning` policy supporting SemVer and CalVer (UTC clock), Conventional Commit classification (subject `!:` and `BREAKING CHANGE:` / `BREAKING-CHANGE:` footers), `conservative` / `standard` / `explicit` pre-`1.0.0` policies, prerelease cycling (`alpha`/`beta`/`rc`, PEP 440 rendering), auto-detection (`pyproject.toml`, `package.json`, `Cargo.toml`, `VERSION`), and literal `{version}` templates (no raw user regex).
+- **Safe Multi-File Bump CLI & Guide (`cli_dispatch.py`, `cli.py`, `guide.py`):** Added `stigmerig version check`, `next`, and dry-run-default `bump` (`--apply`, `--confirm-major`, `--task`) on the fast-stateless dispatch path without increasing `cli.py:main` complexity, with Cowan-capped (`<= 4` lines) text output, human hold on major/`1.0.0` jumps, `audit.db` `version_bumped` logging, and atomic rollback on failure.
+- **Policy Schema Validation (`policy.py`):** Added full `versioning` schema validation with lowercase explain codes `versioning_invalid_field` and `versioning_unsafe_target` (catalog count `39 -> 41`).
+- **Polyglot Doctor Delegation (`doctor.py`):** Delegated `readme_pin_parity` in `doctor --release-check` to `check_version_targets` when `versioning` is configured (zero git calls, preserving single `pyproject.toml` read when absent).
+
+### Security
+
+- Enforced per-write path containment, denied segments (`.git`, `.worktrees`, `.stigmerig`, `.env*`, NTFS ADS), ancestor symlink/junction and `DO_NOT_READ_UNLESS_REQUESTED.md` sentinel re-checks, strict TOML/JSON duplicate-key and CRLF/array-table guards, duplicate-target normcase rejection, structured `DriftError`/`RollbackError` reporting, pre-write `task_id` validation, and hardened git subprocess invocation (`--end-of-options`, `-z` NUL framing, env stripping, UTF-8 decoding, `10s` timeout).
+
+## [0.7.0] - 2026-12-20
+
+### Added
+
+- **Polyglot Red-First Receipt Validator (`gate.py`, `guide.py`):** Added `validate_red_receipt` and `gate --verify-red <file> --runner auto|pytest|go|cargo|vitest` with fail-closed validation across four runners, ANSI stripping, CRLF support, ancestor symlink/sentinel guards, and Cowan-capped (`<= 4` lines) quoted output.
+- **Worker-Safe Test Fixtures (`tests/conftest.py`):** Added session-scoped `git` environment tuning, guarded per-worker `init_rig` template cloning, and reusable `rig_template_dir` / `git_repo_template` fixtures.
+- **Delphi Roadmap (`docs/ROADMAP_V07_EXPERT_PANEL_2026-12-20.md`):** Recorded weighted 3-seat live `NVIDIA L4` expert panel consensus and `v0.8.0` deferrals.
+
+### Changed
+
+- **Storage Facade Decomposition (`db.py`, `db_schema.py`, `db_tasks.py`):** Reduced `db.py` from `3,629` LOC to `1,935` LOC via acyclic `_DBSchemaMixin` and `_DBTasksMixin` mixins preserving monkeypatch hooks, zero lazy-import cycles, and co-located CAS status transitions.
+- **Sub-400 ms Release Check (`doctor.py`):** Cut `doctor --release-check --json` cold median from `860.28 ms` to `169.15 ms` (`5.1x` faster) using a single `pyproject.toml` read and overlapped `gh auth token` probe with `DEVNULL` streams.
+- **Fast-Parser Parity (`cli_dispatch.py`):** Aligned `_fast_parse_gate` defaults with `add_gate_parser` for `--verify-red` and `--runner`.
+
+### Security
+
+- Hardened `validate_red_receipt` against module-name traversal, null bytes, symlink/junction escapes, sentinel directories, outside-`ws_root` reads, ReDoS regex backtracking, and ANSI/BiDi terminal injection.
+- Added `_RELEASE_UNSET` sentinel and `stdin=subprocess.DEVNULL` on the `doctor --release-check` GitHub auth probe, plus symlink/atomic-write guards on `_write_task_scaffold`.
+
 ## [0.6.1] - 2026-12-20
 
 ### Added

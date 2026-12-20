@@ -871,13 +871,157 @@ def run_gate_cached(
     return receipt
 
 
+_RED_RUNNER_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("go", (r"(?m)^---[ \t]+FAIL:[ \t]+\S+", r"(?m)^FAIL\t\S+")),
+    ("cargo", (r"(?m)^test[ \t]+\S+[ \t]+\.\.\.[ \t]+FAILED[ \t]*$", r"(?m)^test result:[ \t]+FAILED\.")),
+    ("vitest", (r"(?m)^[ \t]*FAIL[ \t]+\S+[ \t]+>", r"(?m)^[ \t]*Tests?[ \t]+[1-9]\d*[ \t]+failed\b")),
+    ("pytest", (r"(?m)^FAILED[ \t]+\S+", r"(?m)^=*[ \t]*(?<![-\d])[1-9]\d*[ \t]+failed(?:[ \t]+in[ \t]+|,|[ \t]*$)", r"(?m)^ERROR[ \t]+collecting[ \t]+")),
+)
+_PASS_ONLY_PATTERNS: tuple[str, ...] = (
+    r"(?m)^=*[ \t]*\d+[ \t]+passed\b",
+    r"(?m)^PASS[ \t]*$",
+    r"(?m)^ok[ \t]+\S+",
+    r"(?m)^test result:[ \t]+ok\.",
+    r"(?m)^[ \t]*Tests?[ \t]+\d+[ \t]+passed\b",
+)
+_ANSI_ESC_RE = r"\x1b\[[0-9;?]*[A-Za-z]"
+_PY_MOD_NAME_RE = r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*"
+_IMPORT_ERR_RE = r"(?:ModuleNotFoundError|ImportError):[ \t]+No module named ['\"]([^'\"]+)['\"]"
+_NONZERO_FAIL_WORD_RE = r"(?<![-\d])[1-9]\d*[ \t]+failed\b"
+
+
+def _has_sentinel_ancestor(path: Path) -> bool:
+    for parent in path.resolve().parents:
+        if (parent / "DO_NOT_READ_UNLESS_REQUESTED.md").exists():
+            return True
+    return False
+
+
+def _module_exists_under_root(ws_root: Path, mod_name: str) -> bool:
+    import re
+    from stigmerig.safe_io import is_reparse_or_junction
+
+    if not re.fullmatch(_PY_MOD_NAME_RE, mod_name):
+        return False
+    rel = Path(*mod_name.split("."))
+    for base in (ws_root / "src", ws_root):
+        try:
+            base_resolved = base.resolve()
+        except OSError:
+            continue
+        for cand in (base / f"{rel}.py", base / rel / "__init__.py"):
+            if is_reparse_or_junction(cand):
+                continue
+            try:
+                if cand.resolve().is_relative_to(base_resolved) and cand.is_file():
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def _detect_red_runner(text: str, runner: str) -> Optional[str]:
+    import re
+
+    wanted = runner.strip().lower()
+    if wanted != "auto":
+        for name, pats in _RED_RUNNER_PATTERNS:
+            if name == wanted:
+                return name if any(re.search(p, text) for p in pats) else None
+        return None
+    for name, pats in _RED_RUNNER_PATTERNS:
+        if any(re.search(p, text) for p in pats):
+            return name
+    return None
+
+
+def _find_existing_import_error(text: str, ws_root: Optional[Path]) -> Optional[str]:
+    import re
+
+    if ws_root is None:
+        return None
+    for match in re.finditer(_IMPORT_ERR_RE, text):
+        mod_name = match.group(1).strip()
+        if mod_name and _module_exists_under_root(ws_root, mod_name):
+            return mod_name
+    return None
+
+
+def _read_red_receipt_safe(target: Path, ws_root: Optional[Path]) -> Tuple[Optional[str], Optional[str]]:
+    from stigmerig.safe_io import has_ancestor_reparse_link, read_regular_nonlink_text
+
+    if has_ancestor_reparse_link(target):
+        return None, "receipt traverses a symlink or junction"
+    if _has_sentinel_ancestor(target):
+        return None, "receipt lies inside a sentinel-protected directory"
+    if ws_root is not None:
+        try:
+            if not target.resolve().is_relative_to(ws_root.resolve()):
+                return None, "receipt path escapes workspace root"
+        except OSError as exc:
+            return None, f"invalid receipt path: {type(exc).__name__}"
+    try:
+        raw = read_regular_nonlink_text(target, max_bytes=2 * 1024 * 1024, errors="strict")
+    except ValueError as exc:
+        return None, str(exc)
+    except OSError as exc:
+        return None, f"receipt unreadable: {type(exc).__name__}"
+    return raw, None
+
+
+def validate_red_receipt(
+    receipt_path: str | Path,
+    *,
+    runner: str = "auto",
+    ws_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Validate a Red-First failing test receipt across pytest, go, cargo, and vitest."""
+    import re
+    import shlex
+
+    target = Path(receipt_path)
+    norm_runner = str(runner or "auto").strip().lower()
+    hint = f"stigmerig gate --verify-red={shlex.quote(str(target))} --runner {shlex.quote(norm_runner)}"
+    if norm_runner not in ("auto", "pytest", "go", "cargo", "vitest"):
+        return {"ok": False, "valid_red": False, "runner": norm_runner, "path": str(target), "reason": f"unsupported runner: {norm_runner}", "next_command": hint}
+    raw_text, read_err = _read_red_receipt_safe(target, ws_root)
+    if read_err is not None or raw_text is None:
+        return {"ok": False, "valid_red": False, "runner": norm_runner, "path": str(target), "reason": read_err or "receipt unreadable", "next_command": hint}
+    text = re.sub(_ANSI_ESC_RE, "", raw_text.replace("\r\n", "\n").replace("\r", "\n"))
+    if not text.strip():
+        return {"ok": False, "valid_red": False, "runner": norm_runner, "path": str(target), "reason": "receipt is empty", "next_command": hint}
+    detected = _detect_red_runner(text, norm_runner)
+    if detected is None:
+        has_pass = any(re.search(p, text) for p in _PASS_ONLY_PATTERNS)
+        has_fail = bool(re.search(_NONZERO_FAIL_WORD_RE, text))
+        reason = "passing-only receipt (no failure found)" if (has_pass and not has_fail) else f"no {norm_runner} failure signature found"
+        return {"ok": False, "valid_red": False, "runner": norm_runner, "path": str(target), "reason": reason, "next_command": hint}
+    if bad_mod := _find_existing_import_error(text, ws_root):
+        return {"ok": False, "valid_red": False, "runner": detected, "path": str(target), "reason": f"ImportError targets existing module '{bad_mod}'", "next_command": hint}
+    return {"ok": True, "valid_red": True, "runner": detected, "path": str(target), "reason": "valid failing test receipt", "next_command": hint}
+
+
+def _format_red_receipt_cowan(result: Mapping[str, Any]) -> str:
+    """Render Cowan-capped (<=4 lines) Red-First verification summary with quoted hint."""
+    status = "PASS" if result.get("ok") else "FAIL"
+    lines = [
+        f"RED-RECEIPT [{status}] runner={_clean_gate_line(result.get('runner', 'auto'))}",
+        f"  Reason: {_clean_gate_line(result.get('reason', 'unknown'))}",
+    ]
+    if not result.get("ok"):
+        lines.append(f"  Fix: {_clean_gate_line(result.get('next_command', 'stigmerig gate --verify-red <file>'))}")
+    return "\n".join(lines[:4])
+
+
 def add_gate_parser(subparsers: Any) -> argparse.ArgumentParser:
     """Register `stigmerig gate` subcommand on the CLI parser."""
-    p_gate = subparsers.add_parser("gate", help="Run unified secrets, traps, health, and test-lock gate")
+    p_gate = subparsers.add_parser("gate", help="Run unified secrets, traps, health, test-lock, and Red-First receipt gate")
     grp = p_gate.add_mutually_exclusive_group()
     grp.add_argument("--changed", action="store_true", default=False, help="Check working-tree changed and untracked files (default)")
     grp.add_argument("--staged", action="store_true", default=False, help="Check git-staged files only")
     grp.add_argument("--full", action="store_true", default=False, help="Scan configured default_targets with warm cache")
+    grp.add_argument("--verify-red", default=None, dest="verify_red", help="Validate a Red-First failing test receipt file")
+    p_gate.add_argument("--runner", default="auto", choices=("auto", "pytest", "go", "cargo", "vitest"), help="Test runner format for --verify-red (default: auto)")
     p_gate.add_argument("--task", default=None, help="Optional task ID for test-lock and high-friction tag checks")
     p_gate.add_argument("--json", action="store_true", default=False, help="Emit structured JSON truth table")
     p_gate.add_argument("--compact", action="store_true", default=False, help="Emit single-line compact JSON (requires --json)")
@@ -903,11 +1047,15 @@ _GATE_FIX_HINTS: tuple[tuple[str, str], ...] = (
 
 
 def _suggest_gate_fix_command(report: Mapping[str, Any]) -> str:
+    import shlex
+
     gates = report.get("gates") or {}
     for key, cmd in _GATE_FIX_HINTS:
         if key in gates and not gates[key]:
             return cmd
-    return "stigmerig gate --changed --json"
+    mode = str(report.get("mode") or "changed")
+    flag = "--staged" if mode == "staged" else ("--full" if mode == "full" else "--changed")
+    return f"stigmerig gate {shlex.quote(flag)} --json"
 
 
 def _clean_gate_line(text: Any) -> str:
@@ -938,18 +1086,8 @@ def format_gate_blocked_cowan(report: Mapping[str, Any]) -> str:
 
 
 def _format_gate_text(report: Mapping[str, Any]) -> str:
-    """Render concise human-readable truth table for `stigmerig gate`."""
-    gates = report["gates"]
-    status = "PASS" if report["ok"] else "FAIL"
-    keys = ("secrets", "traps", "health_diff", "test_lock", "high_friction", "policy") if "policy" in gates else ("secrets", "traps", "health_diff", "test_lock", "high_friction")
-    cells = " | ".join(f"{k}={_gate_cell_status(gates, report, k)}" for k in keys)
-    lines = [f"GATE [{status}] mode={report['mode']} files={report['scanned_files']}", f"  {cells}"]
-    for v in report.get("violations", ())[:15]:
-        lines.append(f"  [{v.get('gate')}] {v.get('path')}:{v.get('line')} - {v.get('message')}")
-    lines.append(f"  Next: {report['next_action']}")
-    if not report["ok"]:
-        lines.append(f"  Fix: {_suggest_gate_fix_command(report)}")
-    return "\n".join(lines)
+    """Render Cowan-capped (<=4 lines) human-readable truth table for `stigmerig gate`."""
+    return format_gate_blocked_cowan(report)
 
 
 def run_gate_command(args: argparse.Namespace, rig_dir: Path) -> int:
@@ -960,6 +1098,15 @@ def run_gate_command(args: argparse.Namespace, rig_dir: Path) -> int:
     as_json = bool(getattr(args, "json", False))
     if as_compact and not as_json:
         raise ValueError("--compact requires --json")
+    verify_red = getattr(args, "verify_red", None)
+    if verify_red is not None:
+        ws_root = Path(rig_dir).resolve().parent
+        res = validate_red_receipt(verify_red, runner=str(getattr(args, "runner", "auto")), ws_root=ws_root)
+        if as_json:
+            print(json.dumps(res, separators=(",", ":")) if as_compact else json.dumps(res, indent=2))
+        else:
+            print(_format_red_receipt_cowan(res))
+        return 0 if res["ok"] else 1
     mode = "staged" if getattr(args, "staged", False) else ("full" if getattr(args, "full", False) else "changed")
     report = run_gate(
         rig_dir,

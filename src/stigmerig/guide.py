@@ -57,6 +57,13 @@ GUIDE_TOPICS: Dict[str, Dict[str, Any]] = {
         "exit_codes": {"0": "Board synchronized", "1": "Missing queue database"},
         "json_keys": [],
     },
+    "version": {
+        "summary": "Check parity, compute next version, and preview/apply multi-file bumps.",
+        "commands": ["stigmerig version check --json", "stigmerig version next --json", "stigmerig version bump --dry-run --json", "stigmerig version bump --level patch --apply --json"],
+        "flags": ["--rig-dir", "--level", "--pre", "--dry-run", "--apply", "--confirm-major", "--task", "--json"],
+        "exit_codes": {"0": "Parity ok, next computed, previewed, or applied", "1": "Drift, missing changelog, human hold, nothing to release, or rollback", "2": "Invalid config, unsafe path, flag conflict, or missing audit.db"},
+        "json_keys": ["ok", "version", "targets", "changelog_ok", "issues", "current", "next", "level", "reason", "human_required", "last_tag", "dry_run", "applied", "changes", "blocked_reason"],
+    },
     "telemetry": {
         "summary": "Export handoff diagrams, Anti-DMV metrics, RBAC stats, governance bundle, OTel spans, and bands.",
         "commands": ["stigmerig telemetry sequence", "stigmerig telemetry metrics --json", "stigmerig telemetry rbac --json", "stigmerig telemetry rbac --strict --json", "stigmerig telemetry bundle --json", "stigmerig telemetry bundle --manifest --json", "stigmerig telemetry bundle --verify-manifest <file> --json", "stigmerig telemetry bundle --verify-manifest <m> --min-entries <n> --json", "stigmerig telemetry bundle --verify-bundle <file> --json", "stigmerig telemetry bundle --verify-bundle <b> --min-entries <n> --json", "stigmerig telemetry bundle --verify-bundle <b> --verify-manifest <m> --json", "stigmerig telemetry bundle --verify-bundle <b> --verify-manifest <m> --min-entries <n> --json", "stigmerig telemetry bands --json", "stigmerig telemetry friction --json", "stigmerig telemetry budget --json", "stigmerig telemetry budget --strict --json", "stigmerig telemetry otel --include-governance"],
@@ -118,11 +125,17 @@ GUIDE_TOPICS: Dict[str, Dict[str, Any]] = {
         "json_keys": ["jsonrpc", "result", "error", "tools"],
     },
     "gate": {
-        "summary": "Run unified secrets, traps, health, and test-lock gate.",
-        "commands": ["stigmerig gate --changed --json", "stigmerig gate --staged --json", "stigmerig gate --full --json", "stigmerig gate --changed --progress --entropy --policy-check --json"],
-        "flags": ["--changed", "--staged", "--full", "--task", "--progress", "--entropy", "--policy-check", "--compact", "--json"],
-        "exit_codes": {"0": "All hard gates passed", "1": "Secret, trap, health, test-lock, or policy FAIL violation"},
-        "json_keys": ["ok", "mode", "scanned_files", "gates", "policy", "high_friction_matches", "violations", "next_action"],
+        "summary": "Run unified secrets, traps, health, test-lock, and polyglot Red-First receipt gate.",
+        "commands": [
+            "stigmerig gate --changed --json",
+            "stigmerig gate --staged --json",
+            "stigmerig gate --full --json",
+            "stigmerig gate --changed --progress --entropy --policy-check --json",
+            "stigmerig gate --verify-red <file> --runner auto --json",
+        ],
+        "flags": ["--changed", "--staged", "--full", "--task", "--progress", "--entropy", "--policy-check", "--verify-red", "--runner", "--compact", "--json"],
+        "exit_codes": {"0": "All hard gates or Red-First receipt passed", "1": "Secret, trap, health, test-lock, policy, or Red-First receipt FAIL violation"},
+        "json_keys": ["ok", "mode", "scanned_files", "gates", "policy", "high_friction_matches", "violations", "next_action", "valid_red", "runner", "path", "reason", "next_command"],
     },
     "policy": {
         "summary": "Validate, preview, explain, simulate, migrate, or safely apply rig.json policy profiles for CI.",

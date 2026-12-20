@@ -974,8 +974,20 @@ def _emit_rbac_summary(summary: Mapping[str, Any], as_json: bool, strict: bool =
     return 1 if (strict and int(summary.get("deny") or 0) > 0) else 0
 
 
+def _dispatch_policy_or_version(args: argparse.Namespace) -> int:
+    _validate_cli_args(args)
+    raw_rig = Path(args.rig_dir) if args.rig_dir else (Path(os.environ["STIGMERIG_ROOT"]) if os.environ.get("STIGMERIG_ROOT") else (Path.cwd() / ".stigmerig"))
+    if args.command == "version":
+        from stigmerig.cli_dispatch import run_version_command
+
+        return run_version_command(args, raw_rig)
+    from stigmerig.policy import run_policy_command
+
+    return run_policy_command(args, raw_rig)
+
+
 def _dispatch_stateless_extra(args: argparse.Namespace) -> Optional[int]:
-    """Execute install, mcp, ui, policy, rbac, and offline verify-bundle stateless commands."""
+    """Execute install, mcp, ui, policy, version, rbac, and offline verify-bundle stateless commands."""
     if args.command == "install":
         from stigmerig.skills_installer import run_install_command
 
@@ -989,12 +1001,8 @@ def _dispatch_stateless_extra(args: argparse.Namespace) -> Optional[int]:
         from stigmerig.ui_lifecycle import run_ui_command
 
         return run_ui_command(args)
-    if args.command == "policy":
-        from stigmerig.policy import run_policy_command
-
-        _validate_cli_args(args)
-        raw_rig = Path(args.rig_dir) if args.rig_dir else (Path(os.environ["STIGMERIG_ROOT"]) if os.environ.get("STIGMERIG_ROOT") else (Path.cwd() / ".stigmerig"))
-        return run_policy_command(args, raw_rig)
+    if args.command in ("policy", "version"):
+        return _dispatch_policy_or_version(args)
     if args.command == "telemetry" and getattr(args, "subcommand", None) == "bundle" and getattr(args, "verify_bundle", None) is not None:
         return _dispatch_verify_bundle_stateless(args)
     if args.command == "telemetry" and getattr(args, "subcommand", None) == "rbac":

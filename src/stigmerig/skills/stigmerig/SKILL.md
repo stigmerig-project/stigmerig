@@ -32,7 +32,7 @@ Never memorize flags or guess subcommand behavior. Query the live CLI for exact 
 - **L1 Overview (~250 tokens):**
   `stigmerig guide --tier L1`
 - **L2/L3 Topic Reference (flags, exit codes, JSON keys):**
-  `stigmerig guide --topic <init|guide|install|task|gate|audit|board|telemetry|worktree|traps|health|secrets|checkpoint|plan|ui|mcp|pushback|press|escalation>`
+  `stigmerig guide --topic <init|guide|install|task|gate|audit|board|telemetry|worktree|traps|health|secrets|checkpoint|plan|ui|mcp|pushback|press|escalation|doctor|policy|version>`
 - **Machine-Readable Policy & Contract:**
   `stigmerig guide --json`
 
@@ -41,7 +41,7 @@ Never memorize flags or guess subcommand behavior. Query the live CLI for exact 
 1. **Discover:** Run `stigmerig task list --status todo` (or `--status waiting_human`) for compact JSON. Pass `--raw` or `--json` for full records.
 2. **Preflight Pushback & Escalation Check:** Before risky changes or new subsystems, run `stigmerig pushback check --paths <path...> --json` and `stigmerig escalation check --scope <path> --json` (or `simulate` for dry-run).
 3. **Claim:** Run `stigmerig task claim --next --agent <agent>` for the top unblocked task. Pass `--id <id>` for a specific lease.
-4. **Verify Before Commit:** Run `stigmerig gate --changed --json` to check secrets, traps, health diff, and test locks in one pass.
+4. **Verify Before Commit:** Run `stigmerig gate --changed --json` to check secrets, traps, health diff, and test locks in one pass. Validate polyglot TDD receipts with `stigmerig gate --verify-red <file> --runner auto|pytest|go|cargo|vitest`.
 5. **Review & Approve (Separation of Duties):**
    - Submit work with `stigmerig task review --id <id> --agent <agent> --summary "<summary>" --evidence <path>`. Attach repeatable `--tradeoff "<item>"`, `--closure-reason <reason>`, and `--gate-receipt auto|<path>` when closing decisions.
    - Independent verifier closes with `stigmerig task approve --id <id> --verifier <verifier> --evidence <path>`.
@@ -54,4 +54,5 @@ Never memorize flags or guess subcommand behavior. Query the live CLI for exact 
 - **Throwaway Migration Skills:** Pair one-off migration rules with `stigmerig traps --baseline`. Delete the temporary skill once baseline hits `0`.
 - If `.stigmerig/overlays/<skill-name>.md` exists, read and apply its local rules on top of any `stigmerig-*` skill.
 - Manage client skill installs with `stigmerig install` (dry-run scan), `--apply`, `--check`, `--sync`, `--uninstall`, and opt-in `--with-ui-autostart`.
+- Check release parity with `stigmerig doctor --release-check --json`, and manage opt-in version rules with `stigmerig version check|next|bump` (dry-run default).
 - Ensure or check the local Kanban UI server with `stigmerig ui --ensure`, `stigmerig ui status --json`, or `stigmerig ui stop`.
