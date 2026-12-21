@@ -3,6 +3,24 @@
 All notable public changes to StigmeRig are documented in this file.
 This project uses Semantic Versioning and keeps zero runtime dependencies (`dependencies = []`).
 
+## [0.9.0] - 2026-12-20
+
+### Added
+
+- **Compact Default Output Budgets (`press.py`, `telemetry.py`, `guide.py`, `cli.py`, `cli_dispatch.py`):** Capped default JSON outputs under `8,192` bytes (`press --scope front_page` default `--limit 4` omitting markdown/posts unless opted in; `telemetry metrics` emitting `durations_summary` unless `--include-durations`; `guide --tier L1` returning summary topic list).
+- **MCP Least-Privilege & Compact 4-Tool Surface (`mcp_server.py`, `mcp_tools.py`, `mcp_guard.py`, `cli.py`, `cli_dispatch.py`):** Filtered `tools/list` via `evaluate_tool_access()` with `mcp.roles`, added `--surface full|compact` exposing 4 router tools on both `mcp_server.py` and `stigmerig mcp` fast/full CLI parsers, and logged RBAC denials to WORM `audit.db` (`mcp_rbac_deny` with UUID4 `denial_id`) alongside an atomic `mcp_rbac_stats.json` compatibility cache.
+- **CLI Ergonomics & Compound Submit (`cli.py`, `cli_dispatch.py`, `health.py`):** Grouped `--help` into 4 Cowan tiers, added `nist report` alias, accepted optional positional path on `health scan`, and added `task submit --id --gate-changed --evidence --format terse|json`.
+- **Test Velocity & Contract Canary (`canary.py`, `wave.py`, `tests/conftest.py`, `pyproject.toml`):** Registered `unit`, `sqlite`, and `git_io` pytest markers, added `run_cli_inproc`, batched `wave.py::_stage_and_collect_worktree_paths` into `git status --porcelain -z` plus `git diff --cached --numstat` (fail-closed), and added topology-aware `select_affected_tests()` with `fallback_reason` metadata.
+- **Core-4 Zero-Debt Request Dataclasses (`rules.py`, `db.py`, `db_helpers.py`, `plan.py`, `traps_engine.py`, `traps_cli.py`, `telemetry.py`, `wave.py`):** Introduced frozen `TaskCompletionRequest`, `ReviewSubmission`, `ApproveReviewRequest`, `TrapScanOptions`, and `WorktreeRunConfig` dataclasses with kwargs forwarding; achieved `0` Core-4 breaches across `1,680` units (`max_unit_cc: 15`) and `0` import cycles.
+- **Promoted Ratchet Traps (`.stigmerig/traps.json`):** Registered and promoted `TRAP-STIG-005` (raw `json.loads(...read_text())`) and promoted `TRAP-APP-002` (`13` verified traps, `0` violations across `56` files).
+
+### Security
+
+- **Unified Safe JSON I/O (`safe_io.py` + 19 modules):** Added `read_regular_nonlink_json_value()` accepting dict/list JSON with recursion/size/symlink guards, migrated all raw `json.loads(...read_text())` sites, and removed duplicate `_is_link_safe` from `mcp_server.py`.
+- **UI & Query Hardening (`ui_server.py`, `telemetry.py`, `db_schema.py`):** Eliminated all 4 `TRAP-APP-002` matches via static SQL query maps and validated `GENESIS_HASH` DDL concatenation; made `_check_csrf()` and `_check_sse_token()` fail closed when unset and required a loopback `Host` header.
+- **Expanded Secret Scanning (`leaks.py`):** Added 8 hex-escaped provider key patterns (`ASIA*`, `sk-ant-*`, `sk-proj-*`, `xox[baprs]-*`, `hf_*`, `glpat-*`, `npm_*`, `gsk_*`), UTF-16LE BOM decoding across pattern and entropy scans, and staged `.env*` blob scanning via `git show :path`.
+- **Self-Dogfooded Policy Lock (`.stigmerig/rig.json`, `.stigmerig/policy.floor.json`, `.stigmerig/policy.lock.json`):** Enabled `budgets`, `mcp.audit_rbac`, `mcp.roles`, expanded `high_friction_globs`, and exact SHA-256 `policy.lock.json` verification (`escalation_posture.status="locked"`).
+
 ## [0.8.0] - 2026-12-20
 
 ### Added

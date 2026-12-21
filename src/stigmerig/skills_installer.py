@@ -436,8 +436,10 @@ def _load_hook_json(path: Path, safe_root: Path) -> Dict[str, Any]:
     if not path.exists():
         return {}
     try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        from stigmerig.safe_io import read_regular_nonlink_json
+
+        parsed = read_regular_nonlink_json(path)
+    except (OSError, ValueError) as exc:
         raise ValueError(f"Malformed JSON in hook config {path}: {exc}") from exc
     if not isinstance(parsed, dict):
         raise ValueError(f"Hook config must be a JSON object: {path}")

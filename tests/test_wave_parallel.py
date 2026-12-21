@@ -142,8 +142,10 @@ def test_post_wave_retry_cli_and_telemetry_verification(rig_repo, tmp_path: Path
     w2 = runner.run_wave([{"task_id": f"TSK-M{i}", "agent": f"B{i}", "verifier": f"V{i}", "action": lambda wt, k=i: b2.wait() is not None and not (wt / f"bad_{k}.txt").exists() and (wt / f"m_{k}.txt").write_text(f"ok{k}\n", encoding="utf-8") > 0} for i in (1, 2, 3)], max_concurrency=3)
     assert all(ok for ok, _ in w2.values()) and _check_clean_git_state(repo, wt_mgr)
     m_json, m_md = (exp := TelemetryExporter(db)).export_metrics_json(), exp.generate_metrics_markdown()
+    m_full = exp.export_metrics_json(include_durations=True)
     gov, seq_file = m_json["governance_and_topology"], tmp_path / "seq.mmd"
-    assert len(m_json["durations"]) == 5 and all((d["total_seconds"] is None) == (d["task_id"] == "EPC-M") and (d["total_seconds"] or 0) >= 0 for d in m_json["durations"])
+    assert m_json["durations_summary"]["count"] == 5 and "durations" not in m_json
+    assert len(m_full["durations"]) == 5 and all((d["total_seconds"] is None) == (d["task_id"] == "EPC-M") and (d["total_seconds"] or 0) >= 0 for d in m_full["durations"])
     assert (gov["total_records"], gov["total_tasks"], gov["completed_tasks"], gov["verify_only_tasks"], gov["rework_tasks"], gov["rework_rate"]) == (5, 4, 4, 1, 3, 0.75)
     assert gov["blocked_reasons"]["by_reason"] == {"schema lock contention": 3} and len(gov["blocked_reasons"]["recurring_candidates"]) == 1
     assert "3 / 4 leaf tasks" in m_md and "### Recurring Blocker Traps" in m_md and "| `EPC-M` | 4 |" in m_md

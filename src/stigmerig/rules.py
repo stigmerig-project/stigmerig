@@ -82,6 +82,54 @@ class PushbackVerdict:
     recommended_action: str
 
 
+@dataclass(frozen=True)
+class TaskCompletionRequest:
+    """Typed request payload for StigmeRigDB.complete_task."""
+
+    task_id: str
+    agent: str
+    summary: Optional[str] = None
+    evidence_paths: Sequence[str] = ()
+    follow_ups: Sequence[str] = ()
+    friction: Optional[str] = None
+    rework_rounds: int = 0
+    tokens_in: Optional[int] = None
+    tokens_out: Optional[int] = None
+    cost_usd: Optional[float] = None
+    duration_ms: Optional[int] = None
+    closure_reason: Optional[str] = None
+    gate_receipt: Optional[Mapping[str, Any]] = None
+
+
+@dataclass(frozen=True)
+class ReviewSubmission:
+    """Typed request payload for StigmeRigDB.submit_for_review."""
+
+    task_id: str
+    agent: str
+    summary: str
+    evidence_paths: Sequence[str] = ()
+    tradeoff: Sequence[str] = ()
+    lock_tests: bool = False
+    model: Optional[str] = None
+    friction: Optional[str] = None
+    tokens_in: Optional[int] = None
+    tokens_out: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class ApproveReviewRequest:
+    """Typed request payload for StigmeRigDB.approve_review."""
+
+    task_id: str
+    verifier: str
+    note: Optional[str] = None
+    evidence_paths: Sequence[str] = ()
+    model: Optional[str] = None
+    approve_health_waiver: bool = False
+    friction: Optional[str] = None
+
+
 def normalize_principal(raw: str, default_kind: str = "human") -> str:
     """Normalize a principal identifier to <kind>:<id> (human, team, or agent)."""
     if default_kind not in _VALID_PRINCIPAL_KINDS:

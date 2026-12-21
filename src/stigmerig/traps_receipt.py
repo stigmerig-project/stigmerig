@@ -114,10 +114,12 @@ def _load_receipt_doc(receipt_path: Path | str) -> Tuple[Optional[Dict[str, Any]
     if _is_link_or_junction(target) or not target.is_file():
         return None, f"Receipt file not found or symlinked: {target}"
     try:
+        from stigmerig.safe_io import read_regular_nonlink_json
+
         if target.stat().st_size > MAX_FILE_SIZE:
             return None, f"Receipt exceeds maximum size of {MAX_FILE_SIZE} bytes"
-        doc = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, RecursionError, json.JSONDecodeError) as exc:
+        doc = read_regular_nonlink_json(target, max_bytes=MAX_FILE_SIZE)
+    except (OSError, ValueError, RecursionError) as exc:
         return None, f"Invalid JSON in receipt: {exc}"
     if not isinstance(doc, dict):
         return None, "Receipt root must be a JSON object"

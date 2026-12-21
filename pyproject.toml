@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stigmerig"
-version = "0.8.0"
+version = "0.9.0"
 description = "Sovereign, local-first multi-agent stigmergy coordination engine"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -56,4 +56,7 @@ testpaths = ["tests"]
 timeout = 120
 markers = [
     "serial: concurrency stress tests sensitive to high xdist worker contention (run with -n 2 or -n 0)",
+    "unit: fast pure-Python unit tests without SQLite or git subprocess I/O",
+    "sqlite: tests exercising local SQLite queue/audit databases",
+    "git_io: tests invoking git subprocesses or worktrees",
 ]

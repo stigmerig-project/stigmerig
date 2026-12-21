@@ -352,3 +352,202 @@ def test_v030_s2_02_custom_sentinel_files_always_union_defaults(tmp_path: Path) 
     _write_rig_json(root, {"mcp": {"sentinel_files": []}})
     cfg_empty = load_guard_config(root)
     assert cfg_empty.sentinel_files == DEFAULT_SENTINEL_FILES
+
+
+def _rpc_msg(method: str, req_id: int = 1, params: dict | None = None) -> str:
+    payload: dict = {"jsonrpc": "2.0", "id": req_id, "method": method}
+    if params is not None:
+        payload["params"] = params
+    return json.dumps(payload)
+
+
+def test_tools_list_unconfigured_returns_all_34(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unconfigured policy still exposes all 34 tools on tools/list."""
+    from stigmerig.mcp_server import handle_jsonrpc_message
+
+    root = tmp_path / "repo"
+    (root / ".stigmerig").mkdir(parents=True)
+    monkeypatch.delenv("STIGMERIG_MCP_ROLE", raising=False)
+    resp = handle_jsonrpc_message(_rpc_msg("tools/list"), load_guard_config(root), session_id="mcp-open")
+    assert resp is not None and len(resp["result"]["tools"]) == 34
+
+
+def test_tools_list_filtered_by_role_allow_and_deny(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """tools/list filters by STIGMERIG_MCP_ROLE, allowed_tools, and denied_tools."""
+    from stigmerig.mcp_server import handle_jsonrpc_message
+
+    root = tmp_path / "repo"
+    _write_rig_json(
+        root,
+        {
+            "mcp": {
+                "allowed_tools": ["stigmerig_guide", "stigmerig_task_list", "stigmerig_doctor"],
+                "denied_tools": ["stigmerig_doctor"],
+                "roles": {
+                    "readonly": ["stigmerig_guide", "stigmerig_doctor"],
+                    "builder": ["stigmerig_guide", "stigmerig_task_list"],
+                },
+            }
+        },
+    )
+    cfg = load_guard_config(root)
+    monkeypatch.delenv("STIGMERIG_MCP_ROLE", raising=False)
+    assert handle_jsonrpc_message(_rpc_msg("tools/list", 1), cfg, session_id="m1")["result"]["tools"] == []
+    monkeypatch.setenv("STIGMERIG_MCP_ROLE", "ghost")
+    assert handle_jsonrpc_message(_rpc_msg("tools/list", 2), cfg, session_id="m2")["result"]["tools"] == []
+    monkeypatch.setenv("STIGMERIG_MCP_ROLE", "readonly")
+    ro = handle_jsonrpc_message(_rpc_msg("tools/list", 3), cfg, session_id="m3")
+    assert [t["name"] for t in ro["result"]["tools"]] == ["stigmerig_guide"]
+
+
+def test_compact_surface_tools_list_filters_by_role(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """surface='compact' exposes 4 routers unfiltered and trims routers/actions by role."""
+    from stigmerig import mcp_server
+
+    open_root = tmp_path / "open_repo"
+    (open_root / ".stigmerig").mkdir(parents=True)
+    monkeypatch.delenv("STIGMERIG_MCP_ROLE", raising=False)
+    open_list = mcp_server.handle_jsonrpc_message(
+        _rpc_msg("tools/list", 1), load_guard_config(open_root), session_id="mc-open", surface="compact"
+    )
+    assert {t["name"] for t in open_list["result"]["tools"]} == {
+        "stigmerig_discover", "stigmerig_task", "stigmerig_gate", "stigmerig_oversight",
+    }
+
+    root = tmp_path / "repo"
+    _write_rig_json(root, {"mcp": {"roles": {"readonly": ["stigmerig_guide", "stigmerig_task_list"]}}})
+    monkeypatch.setenv("STIGMERIG_MCP_ROLE", "readonly")
+    resp = mcp_server.handle_jsonrpc_message(
+        _rpc_msg("tools/list", 2), load_guard_config(root), session_id="mc-ro", surface="compact"
+    )
+    by_name = {t["name"]: t for t in resp["result"]["tools"]}
+    assert set(by_name.keys()) == {"stigmerig_discover", "stigmerig_task"}
+    assert by_name["stigmerig_discover"]["inputSchema"]["properties"]["action"]["enum"] == ["guide"]
+    assert by_name["stigmerig_task"]["inputSchema"]["properties"]["action"]["enum"] == ["task_list"]
+
+
+def test_compact_surface_dispatch_rbac_and_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Compact surface dispatches permitted actions, denies unauthorized, and rejects invalid names."""
+    import io
+    import subprocess
+    from stigmerig import mcp_server
+
+    root = tmp_path / "repo"
+    _write_rig_json(root, {"mcp": {"roles": {"readonly": ["stigmerig_guide", "stigmerig_task_list"]}}})
+    cfg = load_guard_config(root)
+    monkeypatch.setenv("STIGMERIG_MCP_ROLE", "readonly")
+    called: list[list[str]] = []
+
+    def _fake_runner(argv, **kwargs):
+        called.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout='{"ok":true}', stderr="")
+
+    ok = mcp_server.handle_jsonrpc_message(
+        _rpc_msg("tools/call", 1, {"name": "stigmerig_discover", "arguments": {"action": "guide", "args": {"tier": "L1"}}}),
+        cfg, session_id="mc-1", runner=_fake_runner, surface="compact",
+    )
+    assert "result" in ok and called and "guide" in called[0]
+
+    deny = mcp_server.handle_jsonrpc_message(
+        _rpc_msg("tools/call", 2, {"name": "stigmerig_task", "arguments": {"action": "task_claim", "args": {"id": "TSK-1", "agent": "b1"}}}),
+        cfg, session_id="mc-2", runner=_fake_runner, surface="compact",
+    )
+    raw = mcp_server.handle_jsonrpc_message(
+        _rpc_msg("tools/call", 3, {"name": "stigmerig_guide", "arguments": {}}),
+        cfg, session_id="mc-3", runner=_fake_runner, surface="compact",
+    )
+    unk = mcp_server.handle_jsonrpc_message(
+        _rpc_msg("tools/call", 4, {"name": "stigmerig_discover", "arguments": {"action": "bogus"}}),
+        cfg, session_id="mc-4", runner=_fake_runner, surface="compact",
+    )
+    assert deny["error"]["code"] == -32001 and raw["error"]["code"] == -32602 and unk["error"]["code"] == -32602
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    assert mcp_server.main(["--root", str(root), "--surface", "compact"]) == 0
+
+
+def test_rbac_deny_logs_worm_audit_row_and_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """RBAC deny writes WORM audit_log row with UUID4 denial_id and updates stats cache atomically."""
+    import sqlite3
+    import uuid
+    from stigmerig.db import StigmeRigDB
+    from stigmerig.mcp_server import handle_jsonrpc_message
+
+    root = tmp_path / "audit_repo"
+    rig_dir = root / ".stigmerig"
+    db = StigmeRigDB(rig_dir=rig_dir)
+    db.init_rig(scaffold_icm=False)
+    _write_rig_json(root, {"mcp": {"audit_rbac": True, "roles": {"readonly": ["stigmerig_guide"]}}})
+    cfg = load_guard_config(root)
+    monkeypatch.setenv("STIGMERIG_MCP_ROLE", "readonly")
+
+    captured: list[str] = []
+    orig_log = StigmeRigDB.log_audit
+    monkeypatch.setattr(
+        StigmeRigDB,
+        "log_audit",
+        lambda self, task_id, action, agent, verification_status, payload="": (
+            captured.append(payload) if action == "mcp_rbac_deny" else None,
+            orig_log(self, task_id, action, agent, verification_status, payload),
+        )[1],
+    )
+    resp = handle_jsonrpc_message(
+        _rpc_msg("tools/call", 1, {"name": "stigmerig_task_claim", "arguments": {"id": "TSK-1", "agent": "b1"}}),
+        cfg, session_id="mcp-audit-deny",
+    )
+    assert resp is not None and resp["error"]["code"] == -32001
+    conn = sqlite3.connect(str(rig_dir / "audit.db"))
+    rows = conn.execute("SELECT task_id, action, verification_status FROM audit_log WHERE action = 'mcp_rbac_deny'").fetchall()
+    conn.close()
+    assert rows == [("MCP-RBAC", "mcp_rbac_deny", "denied")] and db.verify_audit_chain()[0] is True
+    assert json.loads((rig_dir / "mcp_rbac_stats.json").read_text(encoding="utf-8"))["deny"] == 1
+    parsed = json.loads(captured[0])
+    assert set(parsed.keys()) == {"denial_id", "tool", "role", "reason"} and uuid.UUID(parsed["denial_id"]).version == 4
+    assert parsed["tool"] == "stigmerig_task_claim" and parsed["role"] == "readonly"
+
+
+def test_rbac_deny_skips_uninitialized_and_sentinel_rigs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """RBAC deny skips WORM audit write when rig is uninitialized or sentinel-protected."""
+    import sqlite3
+    from stigmerig.db import StigmeRigDB
+    from stigmerig.mcp_server import handle_jsonrpc_message
+
+    monkeypatch.setenv("STIGMERIG_MCP_ROLE", "readonly")
+    call_msg = _rpc_msg("tools/call", 1, {"name": "stigmerig_task_claim", "arguments": {"id": "TSK-1", "agent": "b1"}})
+
+    uninit_root = tmp_path / "uninit_repo"
+    _write_rig_json(uninit_root, {"mcp": {"audit_rbac": True, "roles": {"readonly": ["stigmerig_guide"]}}})
+    r_uninit = handle_jsonrpc_message(call_msg, load_guard_config(uninit_root), session_id="mc-u")
+    assert r_uninit["error"]["code"] == -32001 and not (uninit_root / ".stigmerig" / "audit.db").exists()
+
+    sent_root = tmp_path / "sent_repo"
+    sent_rig = sent_root / ".stigmerig"
+    StigmeRigDB(rig_dir=sent_rig).init_rig(scaffold_icm=False)
+    _write_rig_json(sent_root, {"mcp": {"audit_rbac": True, "roles": {"readonly": ["stigmerig_guide"]}}})
+    (sent_root / "DO_NOT_READ_UNLESS_REQUESTED.md").write_text("stop", encoding="utf-8")
+    r_sent = handle_jsonrpc_message(call_msg, load_guard_config(sent_root), session_id="mc-s")
+    assert r_sent["error"]["code"] == -32001 and not (sent_rig / "mcp_rbac_stats.json").exists()
+    conn = sqlite3.connect(str(sent_rig / "audit.db"))
+    count = conn.execute("SELECT COUNT(*) FROM audit_log WHERE action = 'mcp_rbac_deny'").fetchone()[0]
+    conn.close()
+    assert count == 0
+
+
+def test_cli_surface_forwards_to_run_mcp_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """cli.main(['mcp', '--surface', 'compact']) forwards surface='compact' and rejects invalid values."""
+    from stigmerig import cli, mcp_server
+
+    captured: list[str] = []
+    monkeypatch.setattr(
+        mcp_server,
+        "run_mcp_command",
+        lambda args: (captured.append(str(getattr(args, "surface", None))), 0)[1],
+    )
+    assert cli.main(["mcp", "--root", str(tmp_path), "--surface", "compact"]) == 0
+    assert captured == ["compact"]
+    assert cli.main(["mcp", "--root", str(tmp_path)]) == 0
+    assert captured == ["compact", "full"]
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["mcp", "--root", str(tmp_path), "--surface", "bogus"])
+    assert exc.value.code == 2

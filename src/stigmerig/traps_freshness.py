@@ -387,7 +387,9 @@ def _resolve_freshness_config(
         rig_cfg = Path(rig_dir) / "rig.json"
         if rig_cfg.exists():
             try:
-                raw_rig = json.loads(rig_cfg.read_text(encoding="utf-8"))
+                from stigmerig.safe_io import read_regular_nonlink_json
+
+                raw_rig = read_regular_nonlink_json(rig_cfg)
             except (OSError, ValueError) as exc:
                 raise ValueError(f"Invalid rig configuration in {rig_cfg}: {exc}") from exc
             if not isinstance(raw_rig, dict):
@@ -404,7 +406,9 @@ def _resolve_freshness_config(
         t_path = Path(targets_json)
         if not t_path.exists():
             raise FileNotFoundError(f"Targets configuration file not found: {t_path}")
-        raw_targets = json.loads(t_path.read_text(encoding="utf-8"))
+        from stigmerig.safe_io import read_regular_nonlink_json
+
+        raw_targets = read_regular_nonlink_json(t_path)
         if not isinstance(raw_targets, dict):
             raise ValueError(f"Invalid targets configuration in {t_path}: expected JSON object")
         resolved_days, protected_globs = _apply_freshness_mapping(

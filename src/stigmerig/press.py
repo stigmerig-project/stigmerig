@@ -203,6 +203,34 @@ def apply_front_page_limit(digest: Mapping[str, Any], limit: Optional[int]) -> D
     return {**dict(digest), "journals": kept, "truncated_epics": truncated, "markdown": "\n\n".join(md_lines)}
 
 
+def compact_front_page_json(
+    digest: Mapping[str, Any],
+    *,
+    include_markdown: bool = False,
+    include_posts: bool = False,
+) -> Dict[str, Any]:
+    """Return a compact JSON copy of a front_page digest omitting markdown/posts by default."""
+    out = dict(digest)
+    if not include_markdown:
+        out.pop("markdown", None)
+    if not include_posts:
+        out.pop("unassigned_posts", None)
+    raw_journals = out.get("journals")
+    if isinstance(raw_journals, list):
+        compact_journals: list[Dict[str, Any]] = []
+        for entry in raw_journals:
+            if not isinstance(entry, Mapping):
+                continue
+            j_copy = dict(entry)
+            if not include_markdown:
+                j_copy.pop("markdown", None)
+            if not include_posts:
+                j_copy.pop("posts", None)
+            compact_journals.append(j_copy)
+        out["journals"] = compact_journals
+    return out
+
+
 def _extract_front_page_posture(telemetry_summary: Mapping[str, Any]) -> tuple[str, Dict[str, Any], Dict[str, Any]]:
     raw_b = telemetry_summary.get("budget_status")
     b_state = str(raw_b.get("status") or "unconfigured") if isinstance(raw_b, Mapping) else str(raw_b or "unconfigured")

@@ -132,3 +132,17 @@ def git_repo_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
     subprocess.run(["git", "add", "README.md"], cwd=str(repo_dir), check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "Initial commit"], cwd=str(repo_dir), check=True, capture_output=True)
     return repo_dir
+
+
+@pytest.fixture
+def run_cli_inproc(capsys: pytest.CaptureFixture[str]):
+    """Invoke stigmerig.cli.main in-process and return (exit_code, stdout, stderr)."""
+    from stigmerig import cli
+
+    def _run(argv: list[str]) -> tuple[int, str, str]:
+        capsys.readouterr()
+        rc = cli.main(argv)
+        captured = capsys.readouterr()
+        return rc, captured.out, captured.err
+
+    return _run

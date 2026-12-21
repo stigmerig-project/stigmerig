@@ -69,7 +69,9 @@ def load_scan_cache(
     if _is_link(c_path) or not c_path.is_file():
         return {}
     try:
-        raw = json.loads(c_path.read_text(encoding="utf-8"))
+        from stigmerig.safe_io import read_regular_nonlink_json
+
+        raw = read_regular_nonlink_json(c_path)
     except (OSError, ValueError):
         return {}
     if not isinstance(raw, dict):
@@ -147,7 +149,9 @@ def load_gate_scan_cache(
     if _is_link(c_path) or _is_link(c_path.parent) or not c_path.is_file():
         return {}
     try:
-        raw = json.loads(c_path.read_text(encoding="utf-8"))
+        from stigmerig.safe_io import read_regular_nonlink_json
+
+        raw = read_regular_nonlink_json(c_path)
     except (OSError, ValueError):
         return {}
     if not isinstance(raw, dict):

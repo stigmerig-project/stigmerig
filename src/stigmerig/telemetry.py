@@ -344,11 +344,21 @@ class TelemetryExporter:
     def __init__(self, db: StigmeRigDB):
         self.db = db
 
+    _TASK_EVENT_QUERIES: Dict[tuple[bool, str], str] = {
+        (False, "COALESCE(id, event_id)"): "SELECT * FROM task_events ORDER BY COALESCE(id, event_id) ASC",
+        (True, "COALESCE(id, event_id)"): "SELECT * FROM task_events WHERE TRIM(task_id, ' \t\n\r\f\v') = ? ORDER BY COALESCE(id, event_id) ASC",
+        (False, "id"): "SELECT * FROM task_events ORDER BY id ASC",
+        (True, "id"): "SELECT * FROM task_events WHERE TRIM(task_id, ' \t\n\r\f\v') = ? ORDER BY id ASC",
+        (False, "event_id"): "SELECT * FROM task_events ORDER BY event_id ASC",
+        (True, "event_id"): "SELECT * FROM task_events WHERE TRIM(task_id, ' \t\n\r\f\v') = ? ORDER BY event_id ASC",
+        (False, "rowid"): "SELECT * FROM task_events ORDER BY rowid ASC",
+        (True, "rowid"): "SELECT * FROM task_events WHERE TRIM(task_id, ' \t\n\r\f\v') = ? ORDER BY rowid ASC",
+    }
+
     def _fetch_task_event_rows(self, task_id: Optional[str]) -> List[Dict[str, Any]]:
         if not self.db.queue_db_path.is_file():
             return []
         params: List[Any] = [task_id] if task_id is not None else []
-        where_clause = " WHERE TRIM(task_id, ' \t\n\r\f\v') = ?" if task_id is not None else ""
         with self.db.get_queue_conn() as conn:
             cur = conn.cursor()
             cur.execute("PRAGMA table_info(task_events)")
@@ -356,7 +366,7 @@ class TelemetryExporter:
             if not cols or "task_id" not in cols:
                 return []
             order_col = "COALESCE(id, event_id)" if {"id", "event_id"} <= cols else ("id" if "id" in cols else ("event_id" if "event_id" in cols else "rowid"))
-            cur.execute(f"SELECT * FROM task_events{where_clause} ORDER BY {order_col} ASC", params)
+            cur.execute(self._TASK_EVENT_QUERIES[(task_id is not None, order_col)], params)
             return [dict(r) for r in cur.fetchall()]
 
     @staticmethod
@@ -857,6 +867,22 @@ class TelemetryExporter:
         est_tokens = (payload_chars // 4) + (lines_added_total + lines_deleted_total) * 10
         return {"ceremony_to_velocity_ratio": ceremony_to_velocity, "tokens_per_merged_task": round(est_tokens / completed_tasks, 2)}
 
+    @staticmethod
+    def _extract_event_diff_metrics(ev: Mapping[str, Any]) -> Optional[Dict[str, int]]:
+        ev_type_low = str(ev.get("event_type") or "").strip().lower()
+        if ev_type_low not in ("completed", "diff_metrics"):
+            return None
+        payload_d = _parse_payload_dict(ev.get("payload"))
+        raw_dm = payload_d.get("diff_metrics")
+        if raw_dm is None and ev_type_low == "diff_metrics" and payload_d:
+            raw_dm = payload_d
+        if not isinstance(raw_dm, dict):
+            return None
+        try:
+            return _validate_diff_metrics(raw_dm)
+        except ValueError:
+            return None
+
     def _collect_diff_metrics_by_task(
         self,
         events: Sequence[Mapping[str, Any]],
@@ -873,22 +899,26 @@ class TelemetryExporter:
             tid = str(ev.get("task_id") or "").strip()
             if not tid or tid not in completed_ids or (leaf_ids is not None and tid not in leaf_ids):
                 continue
-            ev_type_low = str(ev.get("event_type") or "").strip().lower()
-            if ev_type_low not in ("completed", "diff_metrics"):
-                continue
-            payload_d = _parse_payload_dict(ev.get("payload"))
-            raw_dm = payload_d.get("diff_metrics")
-            if raw_dm is None and ev_type_low == "diff_metrics" and payload_d:
-                raw_dm = payload_d
-            if isinstance(raw_dm, dict):
-                try:
-                    norm_dm = _validate_diff_metrics(raw_dm)
-                except ValueError:
-                    norm_dm = None
-                if norm_dm is not None:
-                    out.pop(tid, None)
-                    out[tid] = norm_dm
+            norm_dm = self._extract_event_diff_metrics(ev)
+            if norm_dm is not None:
+                out.pop(tid, None)
+                out[tid] = norm_dm
         return out
+
+    def _build_band_series(
+        self,
+        shared_events: Sequence[Mapping[str, Any]],
+        shared_durations: Sequence[Mapping[str, Any]],
+    ) -> Dict[str, Sequence[float | int]]:
+        exec_series = [item["exec_seconds"] for item in shared_durations if item.get("exec_seconds") is not None and not isinstance(item.get("exec_seconds"), bool)]
+        review_series = [item["review_seconds"] for item in shared_durations if item.get("review_seconds") is not None and not isinstance(item.get("review_seconds"), bool)]
+        diff_by_task = self._collect_diff_metrics_by_task(shared_events, leaf_ids=None)
+        return {
+            "exec_seconds": exec_series,
+            "review_seconds": review_series,
+            "diff_lines": [m["lines_added"] + m["lines_deleted"] for m in diff_by_task.values()],
+            "net_loc_delta": [m["net_loc_delta"] for m in diff_by_task.values()],
+        }
 
     def evaluate_control_bands(
         self,
@@ -898,42 +928,12 @@ class TelemetryExporter:
         """Evaluate Western Electric control bands across task duration and diff metrics."""
         shared_events = self.get_events() if events is None else events
         shared_durations = self.compute_duration_metrics(shared_events) if durations is None else durations
-
-        exec_series: List[float | int] = []
-        review_series: List[float | int] = []
-        for item in shared_durations:
-            ev_val = item.get("exec_seconds")
-            if ev_val is not None and not isinstance(ev_val, bool):
-                exec_series.append(ev_val)
-            rv_val = item.get("review_seconds")
-            if rv_val is not None and not isinstance(rv_val, bool):
-                review_series.append(rv_val)
-
-        diff_by_task = self._collect_diff_metrics_by_task(shared_events, leaf_ids=None)
-        diff_lines_series: List[int] = [
-            m["lines_added"] + m["lines_deleted"] for m in diff_by_task.values()
-        ]
-        net_loc_series: List[int] = [m["net_loc_delta"] for m in diff_by_task.values()]
-
-        series_by_metric: Dict[str, Sequence[float | int]] = {
-            "exec_seconds": exec_series,
-            "review_seconds": review_series,
-            "diff_lines": diff_lines_series,
-            "net_loc_delta": net_loc_series,
-        }
-
+        series_by_metric = self._build_band_series(shared_events, shared_durations)
         cb_cfg = self.db._load_rig_config().get("control_bands") or {}
-        tier_rank = {
-            "insufficient_data": 0,
-            "normal": 1,
-            "1sigma": 2,
-            "2sigma": 3,
-            "3sigma": 4,
-        }
+        tier_rank = {"insufficient_data": 0, "normal": 1, "1sigma": 2, "2sigma": 3, "3sigma": 4}
         metrics_out: Dict[str, Dict[str, Any]] = {}
         breached_metrics: List[str] = []
         highest_tier = "insufficient_data"
-
         for metric_name in BAND_METRICS:
             raw_m_cfg = cb_cfg.get(metric_name) if isinstance(cb_cfg, Mapping) else None
             m_cfg = raw_m_cfg if isinstance(raw_m_cfg, Mapping) else {}
@@ -951,7 +951,6 @@ class TelemetryExporter:
                 highest_tier = tier
             if tier in ("1sigma", "2sigma", "3sigma"):
                 breached_metrics.append(metric_name)
-
         return {
             "highest_tier": highest_tier,
             "recommended_action": BAND_ACTION_MAP[highest_tier],
@@ -1144,18 +1143,34 @@ class TelemetryExporter:
         """Return concise MCP RBAC allow/deny rollup with top-N denied items."""
         return summarize_mcp_rbac_dir(Path(self.db.rig_dir), top_n=top_n, strict=strict)
 
-    def export_metrics_json(self) -> Dict[str, Any]:
-        """Export structured duration, governance, topology, and blocker metrics."""
+    @staticmethod
+    def _summarize_durations(durations: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+        """Compute compact count and nearest-rank exec_seconds percentiles."""
+        execs = sorted(float(m["exec_seconds"]) for m in durations if m.get("exec_seconds") is not None)
+        if not execs:
+            return {"count": len(durations), "p50": None, "p90": None, "p99": None}
+
+        def _pct(q: float) -> float:
+            idx = max(0, min(len(execs) - 1, int((q * len(execs) + 0.9999999) - 1)))
+            return round(execs[idx], 2)
+
+        return {"count": len(durations), "p50": _pct(0.50), "p90": _pct(0.90), "p99": _pct(0.99)}
+
+    def export_metrics_json(self, *, include_durations: bool = False) -> Dict[str, Any]:
+        """Export structured duration summary, governance, topology, and blocker metrics."""
         events = self.get_events()
         durations = self.compute_duration_metrics(events)
-        return {
-            "durations": durations,
+        payload: Dict[str, Any] = {
+            "durations_summary": self._summarize_durations(durations),
             "governance_and_topology": self.compute_topology_and_dmv_metrics(events),
             "control_bands": self.evaluate_control_bands(events=events, durations=durations),
             "token_usage": self.compute_token_usage_metrics(),
             "budget_status": self.evaluate_budget_status(),
             "mcp_rbac": self.compute_mcp_rbac_metrics(),
         }
+        if include_durations:
+            payload["durations"] = durations
+        return payload
 
     def _render_compact_metrics_md(self, metrics: Sequence[Mapping[str, Any]], gov: Mapping[str, Any]) -> str:
         """Render L1 telemetry summary shrinking populated-rig default output >80%."""
@@ -1433,7 +1448,9 @@ def _read_rbac_enabled_flag(rig_dir: Path) -> bool:
     if not cfg_path.is_file() or _is_link_or_junction(cfg_path):
         return False
     try:
-        raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        from stigmerig.safe_io import read_regular_nonlink_json
+
+        raw_cfg = read_regular_nonlink_json(cfg_path)
         mcp_cfg = raw_cfg.get("mcp") if isinstance(raw_cfg, dict) else None
         return isinstance(mcp_cfg, dict) and mcp_cfg.get("audit_rbac") is True
     except (OSError, ValueError):
@@ -1451,9 +1468,11 @@ def _read_mcp_rbac_stats_dir(rig_dir: Path) -> Dict[str, Any]:
     if not stats_path.is_file() or _is_link_or_junction(stats_path):
         return empty
     try:
+        from stigmerig.safe_io import read_regular_nonlink_json
+
         if stats_path.stat().st_size > 262144:
             return empty
-        raw = json.loads(stats_path.read_text(encoding="utf-8"))
+        raw = read_regular_nonlink_json(stats_path, max_bytes=262144)
     except (OSError, ValueError):
         return empty
     if not isinstance(raw, dict) or raw.get("schema_version") != 1:

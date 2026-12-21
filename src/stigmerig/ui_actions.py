@@ -471,7 +471,9 @@ def _read_raw_repo_id(rig_dir: Path) -> str:
     cfg_path = rig_dir / "rig.json"
     if cfg_path.is_file() and not _is_link_or_junction(cfg_path):
         try:
-            raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            from stigmerig.safe_io import read_regular_nonlink_json
+
+            raw_cfg = read_regular_nonlink_json(cfg_path)
         except (OSError, ValueError):
             raw_cfg = {}
         if isinstance(raw_cfg, dict) and isinstance(raw_cfg.get("repo_id"), str):

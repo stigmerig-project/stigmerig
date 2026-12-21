@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json as _stdlib_json
 import os
+import re
 import sqlite3
 import stat
 import sys
@@ -244,17 +245,20 @@ class _DBSchemaMixin:
                 SELECT RAISE(ABORT, 'audit_log entries are append-only and cannot be updated');
             END;
         """)
-        conn.execute(f"""
-            CREATE TRIGGER IF NOT EXISTS verify_hash_chain
-            BEFORE INSERT ON audit_log
-            BEGIN
-                SELECT RAISE(ABORT, 'Hash chain broken: previous_hash does not match the latest entry_hash')
-                WHERE NEW.previous_hash IS NOT COALESCE(
-                    (SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1),
-                    '{GENESIS_HASH}'
-                );
-            END;
-        """)
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", GENESIS_HASH):
+            raise ValueError("GENESIS_HASH must be a 64-character hex string")
+        verify_trigger_ddl = (
+            "CREATE TRIGGER IF NOT EXISTS verify_hash_chain\n"
+            "BEFORE INSERT ON audit_log\n"
+            "BEGIN\n"
+            "    SELECT RAISE(ABORT, 'Hash chain broken: previous_hash does not match the latest entry_hash')\n"
+            "    WHERE NEW.previous_hash IS NOT COALESCE(\n"
+            "        (SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1),\n"
+            "        '" + GENESIS_HASH + "'\n"
+            "    );\n"
+            "END;"
+        )
+        conn.execute(verify_trigger_ddl)
         conn.execute("""
             CREATE TRIGGER IF NOT EXISTS enforce_contiguous_audit_id
             AFTER INSERT ON audit_log

@@ -56,6 +56,14 @@ DEFAULT_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         "Hardcoded Session/JWT Secret",
     ),
     (re.compile(r"\x2d{5}BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY\x2d{5}"), "PEM Private Key Header"),
+    (re.compile(r"ASIA[0-9A-Z]{16}"), "AWS Session Access Key ID"),
+    (re.compile(r"sk\x2dant\x2d[A-Za-z0-9_\-]{20,}"), "Anthropic API Key"),
+    (re.compile(r"sk\x2dproj\x2d[A-Za-z0-9_\-]{20,}"), "OpenAI Project API Key"),
+    (re.compile(r"xox[baprs]\x2d[A-Za-z0-9\-]{10,}"), "Slack Token"),
+    (re.compile(r"hf\x5f[A-Za-z0-9]{20,}"), "HuggingFace Access Token"),
+    (re.compile(r"glpat\x2d[A-Za-z0-9_\-]{20,}"), "GitLab Personal Access Token"),
+    (re.compile(r"npm\x5f[A-Za-z0-9]{36}"), "npm Access Token"),
+    (re.compile(r"gsk\x5f[A-Za-z0-9]{20,}"), "Groq API Key"),
 )
 
 _MAX_FILE_BYTES: int = 2 * 1024 * 1024
@@ -270,6 +278,27 @@ def _path_in_pruned_parts(filepath: Path, root: Path, pruned_dirs: set[str]) -> 
     return bool(set(parts) & pruned_dirs)
 
 
+def _decode_file_bytes(raw: bytes) -> str:
+    """Decode UTF-16LE BOM or UTF-8 bytes cleanly for secret and entropy scanning."""
+    if raw.startswith(b"\xff\xfe"):
+        return raw.decode("utf-16", errors="ignore")
+    return raw.decode("utf-8", errors="ignore")
+
+
+def _scan_text_patterns(
+    rel: str,
+    content: str,
+    patterns: Sequence[tuple[re.Pattern[str], str]],
+) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    for line_no, line_text in enumerate(content.splitlines(), start=1):
+        for pattern, description in patterns:
+            if pattern.search(line_text):
+                findings.append({"path": rel, "line": line_no, "description": description})
+                break
+    return findings
+
+
 def scan_file_for_secrets(
     filepath: Path,
     patterns: Sequence[tuple[re.Pattern[str], str]] = DEFAULT_SECRET_PATTERNS,
@@ -277,16 +306,40 @@ def scan_file_for_secrets(
 ) -> list[dict[str, Any]]:
     """Scan a single file line-by-line and return structured secret findings."""
     try:
-        content = filepath.read_text(encoding="utf-8", errors="ignore")
+        raw = filepath.read_bytes()
     except OSError:
         return []
+    content = _decode_file_bytes(raw)
     rel = _rel_posix(filepath, root) if root is not None else filepath.as_posix()
+    return _scan_text_patterns(rel, content, patterns)
+
+
+def _scan_staged_env_blobs(
+    root: Path,
+    staged_paths: Sequence[Path],
+    patterns: Sequence[tuple[re.Pattern[str], str]],
+    use_entropy: bool,
+) -> list[dict[str, Any]]:
+    """Scan staged .env* file blobs via git show :path and emit findings."""
     findings: list[dict[str, Any]] = []
-    for line_no, line_text in enumerate(content.splitlines(), start=1):
-        for pattern, description in patterns:
-            if pattern.search(line_text):
-                findings.append({"path": rel, "line": line_no, "description": description})
-                break
+    for fpath in staged_paths:
+        if fpath.name != ".env" and not fpath.name.startswith(".env."):
+            continue
+        rel = _rel_posix(fpath, root)
+        findings.append({"path": rel, "line": 1, "description": "Staged .env file committed", "source": "staged_env"})
+        proc = subprocess.run(
+            ["git", "show", f":{rel}"],
+            cwd=str(root),
+            capture_output=True,
+            shell=False,
+            timeout=15,
+        )
+        if proc.returncode != 0 or len(proc.stdout) > _MAX_FILE_BYTES:
+            continue
+        content = _decode_file_bytes(proc.stdout)
+        findings.extend(_scan_text_patterns(rel, content, patterns))
+        if use_entropy:
+            findings.extend(find_entropy_findings(rel, content))
     return findings
 
 
@@ -388,12 +441,15 @@ def run_secret_scan(root: str | Path, **options: Any) -> dict[str, Any]:
 
     findings: list[dict[str, Any]] = []
     use_entropy = bool(options.get("entropy", False))
+    if staged_only:
+        staged_targets = [Path(p) for p in (raw_targets or ())]
+        findings.extend(_scan_staged_env_blobs(root_path, staged_targets, patterns, use_entropy))
     for fpath in files:
         findings.extend(scan_file_for_secrets(fpath, patterns=patterns, root=root_path))
         if use_entropy:
             try:
                 if fpath.stat().st_size <= _MAX_FILE_BYTES:
-                    content = fpath.read_text(encoding="utf-8", errors="ignore")
+                    content = _decode_file_bytes(fpath.read_bytes())
                     findings.extend(find_entropy_findings(_rel_posix(fpath, root_path), content))
             except OSError:
                 continue

@@ -69,6 +69,18 @@ def read_regular_nonlink_text(path: Path, max_bytes: int = _MAX_SAFE_JSON_BYTES,
             os.close(fd)
 
 
+def read_regular_nonlink_json_value(path: Path, max_bytes: int = _MAX_SAFE_JSON_BYTES) -> dict[str, Any] | list[Any]:
+    """Read a JSON object or array from a regular non-symlink file failing closed on errors."""
+    text = read_regular_nonlink_text(path, max_bytes=max_bytes, errors="strict")
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError, OverflowError) as exc:
+        raise ValueError(f"Malformed or unsafe JSON in {path}: {exc}") from exc
+    if not isinstance(data, (dict, list)):
+        raise ValueError(f"Expected JSON object or list in {path}")
+    return data
+
+
 def read_regular_nonlink_json(path: Path, max_bytes: int = _MAX_SAFE_JSON_BYTES) -> dict[str, Any]:
     """Read a JSON object from a regular non-symlink file failing closed on errors."""
     text = read_regular_nonlink_text(path, max_bytes=max_bytes, errors="strict")

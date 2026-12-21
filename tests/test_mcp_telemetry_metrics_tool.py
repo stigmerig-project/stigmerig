@@ -26,7 +26,7 @@ from stigmerig.policy import validate_rig_policy  # noqa: E402
 
 TOOL_NAME = "stigmerig_telemetry_metrics"
 EXPECTED_TOP_KEYS = {
-    "durations",
+    "durations_summary",
     "governance_and_topology",
     "control_bands",
     "token_usage",
@@ -168,7 +168,7 @@ def test_cli_vs_inprocess_parity_empty_and_populated(tmp_path: Path) -> None:
     _, mcp_empty = _parse_inproc_json(_rpc(load_guard_config(empty_root), {}, req_id=1))
     assert mcp_empty == cli_empty
     assert EXPECTED_TOP_KEYS.issubset(mcp_empty.keys())
-    assert mcp_empty["durations"] == []
+    assert mcp_empty["durations_summary"] == {"count": 0, "p50": None, "p90": None, "p99": None}
 
     pop_root = tmp_path / "pop_parity"
     pop_rig = _init_rig(pop_root)

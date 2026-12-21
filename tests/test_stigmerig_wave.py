@@ -527,7 +527,8 @@ def test_fail_task_trap_deduplication_and_cli_metrics_json(tmp_path: Path, capsy
     exit_code = main(["--rig-dir", str(rig_dir), "telemetry", "metrics", "--json"])
     assert exit_code == 0
     stdout_payload = json.loads(capsys.readouterr().out)
-    assert "durations" in stdout_payload
+    assert "durations_summary" in stdout_payload
+    assert "durations" not in stdout_payload
     assert "governance_and_topology" in stdout_payload
     gov = stdout_payload["governance_and_topology"]
     assert gov["blocked_reasons"]["total_traps"] == 1

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import fnmatch
 from functools import wraps
 import json
@@ -21,6 +22,20 @@ from stigmerig.db import StigmeRigDB, _is_self_approval, utc_now_iso
 _is_test_path = _db_mod._is_test_path
 
 STIGMERIG_SWARM_NAME = os.environ.get("STIGMERIG_SWARM_NAME", "StigmeRig Swarm")
+
+
+@dataclass(frozen=True)
+class WorktreeRunConfig:
+    """Frozen configuration dataclass for WaveRunner.run_task_in_worktree."""
+
+    task_id: str
+    agent: str
+    worktree_path: Path
+    command: Sequence[str] = ()
+    model: Optional[str] = None
+    timeout_sec: int = 300
+    lock_tests: bool = False
+    env_overrides: Optional[Mapping[str, str]] = None
 TASK_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 TERMINAL_STATUSES = ("done", "cancelled", "canceled", "archived")
 GIT_IN_PROGRESS_MARKERS = ("MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply")
@@ -637,6 +652,34 @@ class WaveRunner:
             worktree_path = self.worktree_mgr.create_worktree(task_id)
         return worktree_path, worktree_path, clean_id, target_branch
 
+    @staticmethod
+    def _parse_batched_git_paths(porcelain_z: bytes, numstat_text: str) -> List[str]:
+        """Parse git status --porcelain -z and git diff --cached --numstat failing closed on malformed entries."""
+        touched: set[str] = set()
+        tokens = porcelain_z.split(b"\x00")
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            idx += 1
+            if not tok:
+                continue
+            if len(tok) < 4 or tok[2:3] != b" ":
+                raise RuntimeError(f"Malformed git status --porcelain -z entry: {tok!r}")
+            xy = tok[:2].decode("utf-8", errors="replace")
+            path_str = tok[3:].decode("utf-8", errors="replace").strip()
+            if path_str:
+                touched.add(path_str)
+            if "R" in xy or "C" in xy:
+                if idx >= len(tokens) or not tokens[idx]:
+                    raise RuntimeError(f"Missing rename/copy source in porcelain entry: {tok!r}")
+                touched.add(tokens[idx].decode("utf-8", errors="replace").strip())
+                idx += 1
+        for line in numstat_text.splitlines():
+            parts = line.split("\t", 2)
+            if len(parts) == 3 and parts[2].strip():
+                touched.add(parts[2].strip())
+        return sorted(p for p in touched if p)
+
     def _stage_and_collect_worktree_paths(
         self, worktree_path: Path, task_id: str, agent: str, target_branch: str, clean_id: str
     ) -> Tuple[Optional[List[str]], Optional[str]]:
@@ -649,14 +692,13 @@ class WaveRunner:
             raise RuntimeError(f"Worktree '{worktree_path}' is not on {expected_ref}")
         if wt_op := _in_progress_git_op(_git_dir(worktree_path)):
             raise RuntimeError(f"Worktree '{worktree_path}' has in-progress git operation: {wt_op}")
-        subprocess.run(
-            ["git", "add", "--all", "--", ":(exclude).stigmerig", ":(exclude).stigmerig/**", ":(exclude).worktrees", ":(exclude).worktrees/**", ":(exclude)*.db-wal", ":(exclude)*.db-shm"],
-            cwd=str(worktree_path), capture_output=True, check=True,
-        )
-        cached_proc = subprocess.run(["git", "diff", "--cached", "--name-only"], cwd=str(worktree_path), capture_output=True, text=True, check=True)
+        subprocess.run(["git", "add", "--all", "--", *_WORKTREE_EXCLUDE_PATHSPECS], cwd=str(worktree_path), capture_output=True, check=True)
+        st_proc = subprocess.run(["git", "status", "--porcelain", "-z", "--", *_WORKTREE_EXCLUDE_PATHSPECS], cwd=str(worktree_path), capture_output=True, check=True)
+        ns_proc = subprocess.run(["git", "diff", "--cached", "--numstat", "--", *_WORKTREE_EXCLUDE_PATHSPECS], cwd=str(worktree_path), capture_output=True, text=True, check=True)
         committed_proc = subprocess.run(["git", "diff", "--name-only", f"refs/heads/{target_branch}...{expected_ref}"], cwd=str(self.worktree_mgr.repo_root), capture_output=True, text=True, check=True)
-        touched = sorted({line.strip() for out in (cached_proc.stdout, committed_proc.stdout) for line in out.splitlines() if line.strip()})
-        return touched, None
+        touched = set(self._parse_batched_git_paths(st_proc.stdout, ns_proc.stdout))
+        touched.update(line.strip() for line in committed_proc.stdout.splitlines() if line.strip())
+        return sorted(touched), None
 
     def _check_intentional_friction_gate(
         self, task_id: str, task_record: Mapping[str, Any], touched_paths: Sequence[str], agent: str, ctx: Mapping[str, Any]
@@ -773,21 +815,36 @@ class WaveRunner:
             return False, f"Task error: {err_msg} (fail_task error: {db_exc})"
         return False, f"Task error: {err_msg}"
 
-    def run_task_in_worktree(
-        self,
-        task_id: str,
-        agent: str,
-        action_fn: Callable[[Path], bool],
-        verifier: Optional[str] = None,
-        archetype: Optional[str] = None,
-        allow_self_approval: bool = False,
-        evidence_paths: Optional[Sequence[str | Path]] = None,
-        model_id: Optional[str] = None,
-        check_code_health: bool = False,
-        **kwargs: Any,
-    ) -> Tuple[bool, str]:
+    _RUN_OPT_KEYS = (
+        "verifier", "archetype", "allow_self_approval", "evidence_paths", "model_id", "check_code_health",
+    )
+
+    def _unpack_run_task_args(self, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        all_names = ("task_id", "agent", "action_fn", *self._RUN_OPT_KEYS)
+        bound: Dict[str, Any] = {
+            "verifier": None, "archetype": None, "allow_self_approval": False,
+            "evidence_paths": None, "model_id": None, "check_code_health": False,
+        }
+        extra: Dict[str, Any] = {}
+        for k, v in zip(all_names, args):
+            bound[k] = v
+        for k, v in kwargs.items():
+            if k in all_names:
+                bound[k] = v
+            else:
+                extra[k] = v
+        if not all(k in bound for k in ("task_id", "agent", "action_fn")):
+            raise TypeError("run_task_in_worktree requires 'task_id', 'agent', and 'action_fn'")
+        bound["extra"] = extra
+        return bound
+
+    def run_task_in_worktree(self, *args: Any, **kwargs: Any) -> Tuple[bool, str]:
         """Execute a single task inside an isolated worktree."""
-        health_waiver, flag_err = self._validate_worktree_task_flags(task_id, allow_self_approval, check_code_health, kwargs)
+        b = self._unpack_run_task_args(args, kwargs)
+        task_id, agent, action_fn = b["task_id"], b["agent"], b["action_fn"]
+        verifier, archetype, allow_self_approval = b["verifier"], b["archetype"], b["allow_self_approval"]
+        evidence_paths, model_id, check_code_health = b["evidence_paths"], b["model_id"], b["check_code_health"]
+        health_waiver, flag_err = self._validate_worktree_task_flags(task_id, allow_self_approval, check_code_health, b["extra"])
         if flag_err is not None:
             return False, flag_err
         if (actor_err := self._validate_worktree_task_actors(agent, verifier, archetype, model_id, allow_self_approval)) is not None:

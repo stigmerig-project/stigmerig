@@ -125,7 +125,8 @@ def test_300_event_batch_cli_metrics_json_roundtrip(tmp_path: Path, capsys: pyte
     exp = TelemetryExporter(db)
     direct, out_file = exp.export_metrics_json(), tmp_path / "metrics_300.json"
     capsys.readouterr()
-    assert len(evs) == 300 == len(exp.get_events()) and len(direct["durations"]) == 100
+    assert len(evs) == 300 == len(exp.get_events()) and direct["durations_summary"]["count"] == 100
+    assert len(exp.export_metrics_json(include_durations=True)["durations"]) == 100
     assert main(["--rig-dir", str(db.rig_dir), "telemetry", "metrics", "--json"]) == 0 and json.loads(capsys.readouterr().out) == direct
     assert main(["--rig-dir", str(db.rig_dir), "telemetry", "metrics", "--json", "--output", str(out_file)]) == 0 and json.loads(out_file.read_text(encoding="utf-8")) == direct
 

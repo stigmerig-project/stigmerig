@@ -132,226 +132,66 @@ def _add_scan_parser(traps_sub: Any) -> None:
     p_scan.add_argument("--full", action="store_true", default=False, help="Force uncached full-tree scan ignoring default_targets and scan cache")
 
 
-def add_traps_parser(subparsers: Any) -> None:
-    """Register `stigmerig traps` subcommands on the root CLI parser."""
-    p_traps = subparsers.add_parser(
-        "traps",
-        help="Scan, seed, verify, and manage polyglot trap invariants",
-    )
-    traps_sub = p_traps.add_subparsers(dest="subcommand", required=True)
-    _add_scan_parser(traps_sub)
+def _add_verify_and_seed_parsers(traps_sub: Any) -> None:
+    p_verify = traps_sub.add_parser("verify", help="Verify trap regexes, positive/negative fixtures, and promoted remediations")
+    p_verify.add_argument("--registry", default=None, help="Path to trap registry JSON (defaults to <rig_dir>/traps.json)")
+    p_verify.add_argument("--include-candidates", action="store_true", help="Verify candidate traps in addition to promoted traps")
+    p_verify.add_argument("--json", action="store_true", help="Emit structured JSON verification report")
+    p_seed = traps_sub.add_parser("seed", help="Seed opt-in polyglot starter trap packs")
+    p_seed.add_argument("--pack", required=True, choices=[*STARTER_TRAP_PACKS.keys(), *OPT_IN_TRAP_PACKS.keys(), "all"], help="Starter pack to seed")
+    p_seed.add_argument("--status", choices=["candidate", "promoted"], default="promoted", help="Lifecycle status for newly seeded traps (default: promoted)")
+    p_seed.add_argument("--registry", default=None, help="Path to trap registry JSON (defaults to <rig_dir>/traps.json)")
+    p_seed.add_argument("--json", action="store_true", help="Emit structured JSON seed report")
 
-    p_verify = traps_sub.add_parser(
-        "verify",
-        help="Verify trap regexes, positive/negative fixtures, and promoted remediations",
-    )
-    p_verify.add_argument(
-        "--registry",
-        default=None,
-        help="Path to trap registry JSON (defaults to <rig_dir>/traps.json)",
-    )
-    p_verify.add_argument(
-        "--include-candidates",
-        action="store_true",
-        help="Verify candidate traps in addition to promoted traps",
-    )
-    p_verify.add_argument(
-        "--json",
-        action="store_true",
-        help="Emit structured JSON verification report",
-    )
 
-    p_seed = traps_sub.add_parser(
-        "seed",
-        help="Seed opt-in polyglot starter trap packs",
-    )
-    p_seed.add_argument(
-        "--pack",
-        required=True,
-        choices=[*STARTER_TRAP_PACKS.keys(), *OPT_IN_TRAP_PACKS.keys(), "all"],
-        help="Starter pack to seed (generic, python, typescript, rust, go, verification, appsec, all)",
-    )
-    p_seed.add_argument(
-        "--status",
-        choices=["candidate", "promoted"],
-        default="promoted",
-        help="Lifecycle status for newly seeded traps (default: promoted)",
-    )
-    p_seed.add_argument(
-        "--registry",
-        default=None,
-        help="Path to trap registry JSON (defaults to <rig_dir>/traps.json)",
-    )
-    p_seed.add_argument(
-        "--json",
-        action="store_true",
-        help="Emit structured JSON seed report",
-    )
-
-    p_reg = traps_sub.add_parser(
-        "register",
-        help="Register a codified trap invariant with positive and negative fixtures",
-    )
+def _add_register_parser(traps_sub: Any) -> None:
+    p_reg = traps_sub.add_parser("register", help="Register a codified trap invariant with positive and negative fixtures")
     p_reg.add_argument("--title", required=True, help="Human-readable trap title")
     p_reg.add_argument("--pattern", required=True, help="Trigger regex pattern (max 200 chars)")
-    p_reg.add_argument(
-        "--positive-fixture",
-        required=True,
-        dest="positive_fixture",
-        help="Fixture text that must match the trigger pattern",
-    )
-    p_reg.add_argument(
-        "--negative-fixture",
-        required=True,
-        dest="negative_fixture",
-        help="Fixture text that must not match the trigger pattern",
-    )
-    p_reg.add_argument(
-        "--forbidden",
-        "--reason",
-        dest="forbidden",
-        default=None,
-        help="Forbidden claim, code construct, or blocker rationale",
-    )
-    p_reg.add_argument(
-        "--remediation",
-        default=None,
-        help="Prescriptive root-cause remediation (>= 20 chars required when promoted)",
-    )
+    p_reg.add_argument("--positive-fixture", required=True, dest="positive_fixture", help="Fixture text that must match the trigger pattern")
+    p_reg.add_argument("--negative-fixture", required=True, dest="negative_fixture", help="Fixture text that must not match the trigger pattern")
+    p_reg.add_argument("--forbidden", "--reason", dest="forbidden", default=None, help="Forbidden claim, code construct, or blocker rationale")
+    p_reg.add_argument("--remediation", default=None, help="Prescriptive root-cause remediation (>= 20 chars required when promoted)")
     p_reg.add_argument("--domain", default="general", help="Domain identifier (default: general)")
-    p_reg.add_argument(
-        "--source-trace",
-        default="cli:manual",
-        dest="source_trace",
-        help="Lineage or provenance trace (default: cli:manual)",
-    )
-    p_reg.add_argument(
-        "--status",
-        choices=["candidate", "promoted"],
-        default="candidate",
-        help="Trap lifecycle status (default: candidate)",
-    )
-    p_reg.add_argument(
-        "--target-globs",
-        nargs="*",
-        default=None,
-        dest="target_globs",
-        help="Optional POSIX glob patterns scoping applicable files",
-    )
-    p_reg.add_argument(
-        "--match-mode",
-        choices=["line", "multiline"],
-        default="line",
-        dest="match_mode",
-        help="Regex matching mode (default: line)",
-    )
-    p_reg.add_argument(
-        "--ignore-comments",
-        action="store_true",
-        default=False,
-        dest="ignore_comments",
-        help="Mask source comments when evaluating this trap",
-    )
-    p_reg.add_argument(
-        "--id",
-        "--trap-id",
-        dest="id",
-        default=None,
-        help="Explicit trap ID (auto-assigned if omitted)",
-    )
-    p_reg.add_argument(
-        "--registry",
-        default=None,
-        help="Path to trap registry JSON (defaults to <rig_dir>/traps.json)",
-    )
-    p_reg.add_argument(
-        "--json",
-        action="store_true",
-        help="Emit structured JSON registration output",
-    )
+    p_reg.add_argument("--source-trace", default="cli:manual", dest="source_trace", help="Lineage or provenance trace (default: cli:manual)")
+    p_reg.add_argument("--status", choices=["candidate", "promoted"], default="candidate", help="Trap lifecycle status (default: candidate)")
+    p_reg.add_argument("--target-globs", nargs="*", default=None, dest="target_globs", help="Optional POSIX glob patterns scoping applicable files")
+    p_reg.add_argument("--match-mode", choices=["line", "multiline"], default="line", dest="match_mode", help="Regex matching mode (default: line)")
+    p_reg.add_argument("--ignore-comments", action="store_true", default=False, dest="ignore_comments", help="Mask source comments when evaluating this trap")
+    p_reg.add_argument("--id", "--trap-id", dest="id", default=None, help="Explicit trap ID (auto-assigned if omitted)")
+    p_reg.add_argument("--registry", default=None, help="Path to trap registry JSON (defaults to <rig_dir>/traps.json)")
+    p_reg.add_argument("--json", action="store_true", help="Emit structured JSON registration output")
 
-    p_prom = traps_sub.add_parser(
-        "promote",
-        help="Promote a candidate trap invariant in-place while preserving provenance traces",
-    )
+
+def _add_promote_and_dismiss_parsers(traps_sub: Any) -> None:
+    p_prom = traps_sub.add_parser("promote", help="Promote a candidate trap invariant in-place while preserving provenance traces")
     p_prom.add_argument("--id", "--trap-id", dest="id", required=True, help="Trap ID to promote")
-    p_prom.add_argument(
-        "--registry",
-        default=None,
-        help="Path to trap registry JSON (defaults to <rig_dir>/traps.json)",
-    )
-    p_prom.add_argument(
-        "--pattern",
-        default=None,
-        help="Source-code regex pattern (required when promoting raw harvested blockers)",
-    )
-    p_prom.add_argument(
-        "--positive-fixture",
-        default=None,
-        dest="positive_fixture",
-        help="Positive fixture text that must trigger the trap",
-    )
-    p_prom.add_argument(
-        "--negative-fixture",
-        default=None,
-        dest="negative_fixture",
-        help="Negative fixture text that must pass cleanly",
-    )
-    p_prom.add_argument(
-        "--remediation",
-        default=None,
-        help="Prescriptive root-cause remediation (>= 20 chars, non-stub)",
-    )
-    p_prom.add_argument(
-        "--forbidden",
-        "--reason",
-        dest="forbidden",
-        default=None,
-        help="Updated forbidden claim or failure rationale",
-    )
+    p_prom.add_argument("--registry", default=None, help="Path to trap registry JSON (defaults to <rig_dir>/traps.json)")
+    p_prom.add_argument("--pattern", default=None, help="Source-code regex pattern (required when promoting raw harvested blockers)")
+    p_prom.add_argument("--positive-fixture", default=None, dest="positive_fixture", help="Positive fixture text that must trigger the trap")
+    p_prom.add_argument("--negative-fixture", default=None, dest="negative_fixture", help="Negative fixture text that must pass cleanly")
+    p_prom.add_argument("--remediation", default=None, help="Prescriptive root-cause remediation (>= 20 chars, non-stub)")
+    p_prom.add_argument("--forbidden", "--reason", dest="forbidden", default=None, help="Updated forbidden claim or failure rationale")
     p_prom.add_argument("--domain", default=None, help="Optional domain identifier")
     p_prom.add_argument("--title", default=None, help="Optional updated trap title")
-    p_prom.add_argument(
-        "--target-globs",
-        nargs="*",
-        default=None,
-        dest="target_globs",
-        help="Optional target POSIX glob patterns",
-    )
-    p_prom.add_argument(
-        "--match-mode",
-        choices=["line", "multiline"],
-        default=None,
-        dest="match_mode",
-        help="Optional regex matching mode",
-    )
-    p_prom.add_argument(
-        "--json",
-        action="store_true",
-        help="Emit structured JSON promotion result",
-    )
-
-    p_dis = traps_sub.add_parser(
-        "dismiss",
-        help="Dismiss a candidate or active trap invariant",
-    )
+    p_prom.add_argument("--target-globs", nargs="*", default=None, dest="target_globs", help="Optional target POSIX glob patterns")
+    p_prom.add_argument("--match-mode", choices=["line", "multiline"], default=None, dest="match_mode", help="Optional regex matching mode")
+    p_prom.add_argument("--json", action="store_true", help="Emit structured JSON promotion result")
+    p_dis = traps_sub.add_parser("dismiss", help="Dismiss a candidate or active trap invariant")
     p_dis.add_argument("--id", "--trap-id", dest="id", required=True, help="Trap ID to dismiss")
-    p_dis.add_argument(
-        "--reason",
-        default="Operator dismissed",
-        help="Dismissal rationale (default: 'Operator dismissed')",
-    )
-    p_dis.add_argument(
-        "--registry",
-        default=None,
-        help="Path to trap registry JSON (defaults to <rig_dir>/traps.json)",
-    )
-    p_dis.add_argument(
-        "--json",
-        action="store_true",
-        help="Emit structured JSON dismissal result",
-    )
+    p_dis.add_argument("--reason", default="Operator dismissed", help="Dismissal rationale (default: 'Operator dismissed')")
+    p_dis.add_argument("--registry", default=None, help="Path to trap registry JSON (defaults to <rig_dir>/traps.json)")
+    p_dis.add_argument("--json", action="store_true", help="Emit structured JSON dismissal result")
 
+
+def add_traps_parser(subparsers: Any) -> None:
+    """Register `stigmerig traps` subcommands on the root CLI parser."""
+    p_traps = subparsers.add_parser("traps", help="Scan, seed, verify, and manage polyglot trap invariants")
+    traps_sub = p_traps.add_subparsers(dest="subcommand", required=True)
+    _add_scan_parser(traps_sub)
+    _add_verify_and_seed_parsers(traps_sub)
+    _add_register_parser(traps_sub)
+    _add_promote_and_dismiss_parsers(traps_sub)
     _add_freshness_and_receipt_parsers(traps_sub)
 
 def _entry_lacks_code_fixtures(reg_path: Path, trap_id: str) -> bool:
@@ -433,7 +273,9 @@ def _write_traps_baseline(
 
 def _load_traps_baseline(baseline_path: Path) -> Dict[Tuple[str, str, str], int]:
     """Load multiset violation fingerprint counts from a baseline JSON file."""
-    raw = json.loads(baseline_path.read_text(encoding="utf-8"))
+    from stigmerig.safe_io import read_regular_nonlink_json
+
+    raw = read_regular_nonlink_json(baseline_path)
     if not isinstance(raw, dict) or not isinstance(raw.get("entries"), list):
         raise ValueError(f"Invalid trap baseline structure in {baseline_path}: expected 'entries' list")
 
@@ -606,31 +448,27 @@ def _resolve_scan_targets(
     return (_resolve_existing_default_targets(rig_scan, ws_root) or ["."]), rig_scan.get("exclude_rel_prefixes", ())
 
 
+def _discover_scan_registries(args: argparse.Namespace, rig_dir: Path, reg_path: Path, rig_defaults: Mapping[str, Any], ws_root: Optional[Path]) -> List[Path]:
+    reg_override = rig_defaults.get("registry_path")
+    if args.registry is not None:
+        if not reg_path.exists():
+            raise FileNotFoundError(f"Registry not found: {reg_path}")
+        return [reg_path]
+    if reg_override is not None and reg_override.exists():
+        return [reg_override]
+    return _traps_mod().discover_repo_trap_registries(ws_root, rig_dir)
+
+
 def _run_traps_scan_with_rig(
     args: argparse.Namespace,
     rig_dir: Path,
     reg_path: Path,
     rig_defaults: Mapping[str, Any],
     excluded_scan_paths: Tuple[Path, ...] = (),
-) -> Tuple[
-    List[Path],
-    List[Dict[str, Any]],
-    int,
-    List[Dict[str, Any]],
-    List[Tuple[Dict[str, Any], Tuple[str, str, str]]],
-]:
+) -> Tuple[List[Path], List[Dict[str, Any]], int, List[Dict[str, Any]], List[Tuple[Dict[str, Any], Tuple[str, str, str]]]]:
     """Execute trap discovery and file scanning using rig.json defaults."""
     ws_root = _resolve_ws_root(rig_dir)
-    reg_override = rig_defaults.get("registry_path")
-    if args.registry is not None:
-        if not reg_path.exists():
-            raise FileNotFoundError(f"Registry not found: {reg_path}")
-        discovered_regs = [reg_path]
-    elif reg_override is not None and reg_override.exists():
-        discovered_regs = [reg_override]
-    else:
-        discovered_regs = _traps_mod().discover_repo_trap_registries(ws_root, rig_dir)
-
+    discovered_regs = _discover_scan_registries(args, rig_dir, reg_path, rig_defaults, ws_root)
     traps = _load_merged_traps(discovered_regs, bool(args.include_candidates))
     rig_scan = rig_defaults.get("scan", {})
     raw_targets, eff_rel_prefixes = _resolve_scan_targets(args, rig_scan, ws_root)
@@ -652,15 +490,11 @@ def _run_traps_scan_with_rig(
     fingerprinted: List[Tuple[Dict[str, Any], Tuple[str, str, str]]] = []
     for eff_root, grp_paths in groups.items():
         scanned_n, viols = _traps_mod().scan_paths_with_cache(
-            grp_paths,
-            traps,
+            grp_paths, traps,
             {
-                "repo_root": eff_root,
-                "extra_pruned_dirs": rig_scan.get("exclude_dirs", ()),
-                "extra_pruned_rel_prefixes": eff_rel_prefixes,
-                "sentinel_files": rig_scan.get("sentinel_files", ()),
-                "excluded_paths": excluded_scan_paths,
-                "cache_opts": cache_opts,
+                "repo_root": eff_root, "extra_pruned_dirs": rig_scan.get("exclude_dirs", ()),
+                "extra_pruned_rel_prefixes": eff_rel_prefixes, "sentinel_files": rig_scan.get("sentinel_files", ()),
+                "excluded_paths": excluded_scan_paths, "cache_opts": cache_opts,
             },
         )
         total_scanned += scanned_n

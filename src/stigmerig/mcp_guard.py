@@ -146,8 +146,10 @@ def _read_rig_mcp_policy(root: Path, rig_json_path: Optional[Path] = None) -> di
     if not rig_json.is_file():
         raise AirgapViolation(f"Invalid rig.json path: {rig_json}")
     try:
-        data = json.loads(rig_json.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        from stigmerig.safe_io import read_regular_nonlink_json
+
+        data = read_regular_nonlink_json(rig_json)
+    except (OSError, ValueError, RecursionError) as exc:
         raise AirgapViolation(f"Failed to parse rig.json: {exc}") from exc
     if not isinstance(data, dict):
         raise AirgapViolation("rig.json root must be a JSON object")
@@ -225,6 +227,16 @@ def validate_tool_access(
         "role_not_permitted": f"MCP tool '{tool_name}' is not permitted for role '{clean_role}'",
     }
     raise AirgapViolation(msgs.get(reason, f"MCP access denied ({reason})"))
+
+
+def filter_allowed_tools(
+    config: GuardConfig,
+    tool_names: Sequence[str],
+    *,
+    role: Optional[str] = None,
+) -> list[str]:
+    """Return tool_names permitted by denied_tools, allowed_tools, and role allowlists."""
+    return [name for name in tool_names if evaluate_tool_access(config, name, role=role)[0]]
 
 
 def load_guard_config(

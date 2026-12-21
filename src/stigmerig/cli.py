@@ -154,14 +154,21 @@ def _validate_tags_and_escalation_args(args: argparse.Namespace) -> None:
             raise ValueError(f"--{name.replace('_', '-')} must be a {label}")
 
 
+def _validate_limit_arg(args: argparse.Namespace) -> None:
+    limit_val = getattr(args, "limit", None)
+    if limit_val is None:
+        return
+    is_bad_type = isinstance(limit_val, bool) or not isinstance(limit_val, int)
+    is_zero_disallowed = limit_val == 0 and getattr(args, "command", None) != "press"
+    if is_bad_type or limit_val < 0 or is_zero_disallowed:
+        raise ValueError("--limit must be a positive integer (> 0)")
+    if getattr(args, "command", None) == "refocus" and limit_val > 50:
+        raise ValueError("--limit must be between 1 and 50")
+
+
 def _validate_cli_limits_and_tags(args: argparse.Namespace) -> None:
     """Validate limit, max_skill_bytes, done diffstat, and comma-separated tags."""
-    limit_val = getattr(args, "limit", None)
-    if limit_val is not None:
-        if isinstance(limit_val, bool) or not isinstance(limit_val, int) or limit_val <= 0:
-            raise ValueError("--limit must be a positive integer (> 0)")
-        if getattr(args, "command", None) == "refocus" and limit_val > 50:
-            raise ValueError("--limit must be between 1 and 50")
+    _validate_limit_arg(args)
     max_skill_bytes = getattr(args, "max_skill_bytes", None)
     if max_skill_bytes is not None and (isinstance(max_skill_bytes, bool) or not isinstance(max_skill_bytes, int) or max_skill_bytes <= 0):
         raise ValueError("--max-skill-bytes must be a positive integer (> 0)")
@@ -660,6 +667,7 @@ def _add_telemetry_parser(subparsers: Any) -> None:
     p_tmet = telem_sub.add_parser("metrics", help="Generate task duration metrics markdown or JSON")
     p_tmet.add_argument("--output", default=None, help="Output file path")
     p_tmet.add_argument("--raw", action="store_true", default=False, help="Emit full per-task duration table instead of L1 summary")
+    p_tmet.add_argument("--include-durations", action="store_true", default=False, help="Include raw per-task durations list in JSON output")
     p_tmet.add_argument("--json", action="store_true", help="Emit structured JSON metrics instead of markdown")
     p_tband = telem_sub.add_parser("bands", help="Evaluate Western Electric statistical control bands")
     p_tband.add_argument("--output", default=None, help="Output file path")
@@ -740,6 +748,7 @@ def _add_extension_parsers(subparsers: Any) -> None:
     p_mcp.add_argument("--root", default=".", help="Containment root directory (default: .)")
     p_mcp.add_argument("--allow-rig", action="append", default=None, help="Repeatable allowed relative rig_dir")
     p_mcp.add_argument("--timeout", type=int, default=30, help="Default subprocess timeout in seconds")
+    p_mcp.add_argument("--surface", choices=("full", "compact"), default="full", help="Tool exposure surface (full or compact 4-router)")
     register_extra_subcommands(subparsers)
 
 
@@ -819,6 +828,15 @@ def _add_audit_and_board_parsers(subparsers: Any) -> None:
     p_arep.add_argument("--strict", action="store_true", default=False, help="Fail closed (exit 1) if any control in the report is not 'met'")
     p_arep.add_argument("--min-entries", type=int, default=None, dest="min_entries", help="Fail closed (exit 1) if verified audit entries are below this floor (anti-truncation)")
     p_arep.add_argument("--witness", default=None, help="Optional witness JSON receipt to evaluate AU-10 signed-tag status")
+    p_nist = subparsers.add_parser("nist", help="Alias for NIST AI compliance report commands")
+    nist_sub = p_nist.add_subparsers(dest="subcommand", required=True)
+    p_nrep = nist_sub.add_parser("report", help="Export zero-drag NIST AI 600-1 / SP 800-218A / CAISI compliance report")
+    p_nrep.add_argument("--format", choices=("json", "markdown"), default="json", help="Output format")
+    p_nrep.add_argument("--output", default=None, help="Optional output file path")
+    p_nrep.add_argument("--require-control", action="append", default=None, dest="require_controls", help="Repeatable control ID required to have status 'met' (exit 1 if missing or unmet)")
+    p_nrep.add_argument("--strict", action="store_true", default=False, help="Fail closed (exit 1) if any control in the report is not 'met'")
+    p_nrep.add_argument("--min-entries", type=int, default=None, dest="min_entries", help="Fail closed (exit 1) if verified audit entries are below this floor (anti-truncation)")
+    p_nrep.add_argument("--witness", default=None, help="Optional witness JSON receipt to evaluate AU-10 signed-tag status")
     p_awit = audit_sub.add_parser("witness", help="Export, anchor, or verify Merkle audit witness JSON")
     p_awit.add_argument("--output", default=None, help="Optional output file path")
     p_awit.add_argument("--anchor-git-tag", default=None, dest="anchor_git_tag", help="Create annotated git tag binding witness merkle_root")
@@ -892,6 +910,25 @@ def _add_task_done_parser(task_sub: Any) -> None:
     _add_task_receipt_flags(p_tdone, include_summary=True)
 
 
+def _add_task_submit_parser(task_sub: Any) -> None:
+    p_tsub = task_sub.add_parser("submit", help="Run optional gate and submit a working task for review with terse output")
+    p_tsub.add_argument("--id", required=True, help="Task ID to submit")
+    p_tsub.add_argument("--agent", default="antigravity", help="Agent submitting the task")
+    p_tsub.add_argument("--summary", default="Ready for review", help="Brief summary")
+    p_tsub.add_argument("--gate-changed", action="store_true", default=False, dest="gate_changed", help="Run gate --changed before submitting")
+    p_tsub.add_argument("--evidence", action="append", default=None, help="Repeatable evidence file path")
+    p_tsub.add_argument("--format", choices=("json", "terse"), default="terse", help="Output format (json or terse)")
+
+
+_CLI_HELP_EPILOG = (
+    "Command Tiers:\n"
+    "  Daily Loop:         task, plan, board, refocus, guide\n"
+    "  Quality & Security: gate, traps, secrets, health, pushback\n"
+    "  Oversight & Release: audit, nist, telemetry, press, version\n"
+    "  Governance & Admin: init, doctor, policy, escalation, checkpoint, worktree, install, mcp, ui"
+)
+
+
 def build_parser() -> Any:
     """Build StigmeRig argument parser."""
     import argparse
@@ -899,13 +936,10 @@ def build_parser() -> Any:
     parser = argparse.ArgumentParser(
         prog="stigmerig",
         description="Sovereign local-first multi-agent stigmergy coordination engine",
+        epilog=_CLI_HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument(
-        "--rig-dir",
-        type=str,
-        default=None,
-        help="Path to .stigmerig state directory (defaults to $STIGMERIG_ROOT or .stigmerig)",
-    )
+    parser.add_argument("--rig-dir", type=str, default=None, help="Path to .stigmerig state directory (defaults to $STIGMERIG_ROOT or .stigmerig)")
 
     subparsers = parser.add_subparsers(dest="command", required=True)
     _add_init_parser(subparsers)
@@ -913,6 +947,8 @@ def build_parser() -> Any:
     # task
     p_task = subparsers.add_parser("task", help="Manage task lifecycle")
     task_sub = p_task.add_subparsers(dest="subcommand", required=True)
+
+    _add_task_submit_parser(task_sub)
 
     p_tcreate = task_sub.add_parser("create", help="Create a new task")
     p_tcreate.add_argument("--id", required=True, help="Unique task ID (e.g. TASK-001)")
@@ -1495,7 +1531,12 @@ def _run_telemetry_cli(args: argparse.Namespace, rig: Any) -> int:
         return _emit_telemetry_output(diag, "sequence diagram", args.output, rig.rig_dir)
     if args.subcommand == "metrics":
         use_raw = bool(getattr(args, "raw", False))
-        body = json.dumps(exporter.export_metrics_json(), indent=2) if as_json else exporter.generate_metrics_markdown(raw=use_raw)
+        inc_durations = bool(getattr(args, "include_durations", False))
+        body = (
+            json.dumps(exporter.export_metrics_json(include_durations=inc_durations), indent=2)
+            if as_json
+            else exporter.generate_metrics_markdown(raw=use_raw)
+        )
         label = "metrics JSON" if as_json else "metrics table"
         return _emit_telemetry_output(body, label, args.output, rig.rig_dir)
     if args.subcommand == "bands":
@@ -1830,6 +1871,30 @@ def _require_initialized_dbs(args: Any, rig: Any) -> None:
         raise FileNotFoundError(f"Uninitialized StigmeRig directory {rig.rig_dir} (missing {', '.join(missing_dbs)}); run 'stigmerig init'")
 
 
+def _handle_cli_exception(exc: Exception, args: Any, rig: Optional[Any]) -> int:
+    if not _is_expected_cli_error(exc):
+        raise exc
+    sq_mod = sys.modules.get("sqlite3")
+    is_db_err = sq_mod is not None and isinstance(exc, sq_mod.DatabaseError)
+    db_override = args.path if args.command == "init" and getattr(args, "path", None) is not None else getattr(args, "rig_dir", None)
+    target_rig = (rig.rig_dir if rig is not None else _resolve_rig_dir_light(db_override)) if is_db_err else None
+    print(f"[ERROR] {_format_cli_error(exc, target_rig)}", file=sys.stderr)
+    return 1
+
+
+def _build_main_helpers(repo_root: Optional[Path]) -> dict[str, Any]:
+    return {
+        "repo_root": repo_root,
+        "prune_worktrees": _prune_worktrees,
+        "write_output": _write_output,
+        "detect_diff_metrics": _detect_git_diff_metrics,
+        "detect_touched_paths": _detect_git_touched_paths,
+        "handle_review_approve": _handle_task_review_and_approve,
+        "run_telemetry": _run_telemetry_cli,
+        "run_refocus": _run_refocus_cli,
+    }
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """CLI main execution routine."""
     from stigmerig import cli_dispatch
@@ -1842,43 +1907,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser = cli_dispatch.build_single_stateless_parser(fast_cmd) if fast_cmd else build_parser()
         args = parser.parse_args(argv)
     rig: Optional[Any] = None
-
     try:
         if (early_rc := _dispatch_stateless_cli(args, parser)) is not None:
             return early_rc
-
         _validate_cli_args(args)
         db_dir = args.path if args.command == "init" and args.path is not None else args.rig_dir
         rig = StigmeRigDB(rig_dir=db_dir)
         if args.command == "init":
             return _run_init_cli(args, rig)
-
         repo_root = _resolve_worktree_repo_root(args, rig) if args.command == "worktree" else None
         _require_initialized_dbs(args, rig)
-
-        helpers = {
-            "repo_root": repo_root,
-            "prune_worktrees": _prune_worktrees,
-            "write_output": _write_output,
-            "detect_diff_metrics": _detect_git_diff_metrics,
-            "detect_touched_paths": _detect_git_touched_paths,
-            "handle_review_approve": _handle_task_review_and_approve,
-            "run_telemetry": _run_telemetry_cli,
-            "run_refocus": _run_refocus_cli,
-        }
-        return cli_dispatch.dispatch_stateful_command(args, rig, helpers)
+        return cli_dispatch.dispatch_stateful_command(args, rig, _build_main_helpers(repo_root))
     except Exception as exc:
-        if not _is_expected_cli_error(exc):
-            raise
-        sq_mod = sys.modules.get("sqlite3")
-        is_db_err = sq_mod is not None and isinstance(exc, sq_mod.DatabaseError)
-        target_rig = (
-            rig.rig_dir
-            if rig is not None
-            else _resolve_rig_dir_light(args.path if args.command == "init" and getattr(args, "path", None) is not None else getattr(args, "rig_dir", None))
-        ) if is_db_err else None
-        print(f"[ERROR] {_format_cli_error(exc, target_rig)}", file=sys.stderr)
-        return 1
+        return _handle_cli_exception(exc, args, rig)
 
 
 if __name__ == "__main__":

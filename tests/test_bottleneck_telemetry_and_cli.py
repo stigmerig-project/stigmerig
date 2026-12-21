@@ -697,7 +697,8 @@ class TestBottleneckTelemetryTierAAndB(unittest.TestCase):
             code = cli.main(["--rig-dir", str(self.rig_dir), "telemetry", "metrics", "--json"])
         self.assertEqual(code, 0)
         data = json.loads(out_json.getvalue())
-        self.assertIn("durations", data)
+        self.assertIn("durations_summary", data)
+        self.assertNotIn("durations", data)
         self.assertIn("governance_and_topology", data)
         gov = data["governance_and_topology"]
         self.assertEqual(gov["pending_review_tasks"], 1)
@@ -901,7 +902,8 @@ class TestBottleneckTelemetryTierAAndB(unittest.TestCase):
             exported = exporter.export_metrics_json()
 
         self.assertEqual(spy_get_events.call_count, 1)
-        self.assertIn("durations", exported)
+        self.assertIn("durations_summary", exported)
+        self.assertNotIn("durations", exported)
         self.assertIn("governance_and_topology", exported)
         self.assertIn("control_bands", exported)
         cb = exported["control_bands"]

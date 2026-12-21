@@ -193,6 +193,8 @@ def register_extra_subcommands(subparsers: Any) -> None:
     p_press.add_argument("--id", default=None, help="Epic ID (journal) or Task ID (post)")
     p_press.add_argument("--format", choices=("json", "markdown"), default="json", help="Output format")
     p_press.add_argument("--limit", type=int, default=None, help="Cap front_page journals to top N active epics")
+    p_press.add_argument("--include-markdown", action="store_true", default=False, help="Include markdown fields in front_page JSON output")
+    p_press.add_argument("--include-posts", action="store_true", default=False, help="Include nested posts and unassigned_posts in front_page JSON output")
     p_press.add_argument("--federate", action="append", default=None, dest="federate_rigs", help="Repeatable rig_dir for airgap-safe federated front_page digest")
     p_press.add_argument("--strict", action="store_true", default=False, help="Fail closed (exit 1) when federated policy_status is FAIL, budget_status is halt/error, or audit chain is degraded")
     p_press.add_argument("--snapshot", action="store_true", default=False, help="Emit versioned v1 federated snapshot envelope with canonical SHA-256 digest and Cowan <= 4 chunks (strict exit 0/1/2)")
@@ -976,6 +978,7 @@ def _register_inline_stateless_parser(cmd: str, subparsers: Any) -> bool:
         p_mcp.add_argument("--root", default=".")
         p_mcp.add_argument("--allow-rig", action="append", default=None)
         p_mcp.add_argument("--timeout", type=int, default=30)
+        p_mcp.add_argument("--surface", choices=("full", "compact"), default="full")
         return True
     if cmd == "doctor":
         p_doc = subparsers.add_parser("doctor", help="Run read-only 4-chunk Cowan health triage")
@@ -1089,7 +1092,9 @@ def validate_gate_receipt_path(raw: str, rig_dir: Path) -> Path:
         raise ValueError(f"--gate-receipt '{raw}' targets a denied directory")
     if not resolved.is_file():
         raise ValueError(f"--gate-receipt '{raw}' does not exist")
-    parsed = json.loads(resolved.read_text(encoding="utf-8"))
+    from stigmerig.safe_io import read_regular_nonlink_json
+
+    parsed = read_regular_nonlink_json(resolved)
     req = ("secrets", "traps", "health_diff", "test_lock")
     if not isinstance(parsed, dict) or any(not isinstance(parsed.get(k), bool) for k in req):
         raise ValueError(f"--gate-receipt '{raw}' must be a JSON object with boolean keys {req}")
@@ -1114,7 +1119,9 @@ def build_closure_receipt_from_args(args: Any, rig_dir: Path) -> Optional[Any]:
 
         gate_receipt = run_gate_cached(rig_dir, mode="changed", task_id=getattr(args, "id", None))
     elif raw_gr is not None:
-        gate_receipt = json.loads(validate_gate_receipt_path(raw_gr, rig_dir).read_text(encoding="utf-8"))
+        from stigmerig.safe_io import read_regular_nonlink_json
+
+        gate_receipt = read_regular_nonlink_json(validate_gate_receipt_path(raw_gr, rig_dir))
     ev_paths = tuple(str(p) for p in (getattr(args, "evidence", None) or ()) if p)
     return ClosureReceipt(
         summary=summary.strip() if isinstance(summary, str) and summary.strip() else None,
@@ -1428,6 +1435,37 @@ def _run_task_done(args: argparse.Namespace, rig: Any, helpers: Mapping[str, Any
     return 0
 
 
+def _run_task_submit(args: argparse.Namespace, rig: Any) -> int:
+    import hashlib
+
+    gate_ok = True
+    if bool(getattr(args, "gate_changed", False)):
+        from stigmerig.gate import run_gate_cached
+
+        gate_res = run_gate_cached(rig.rig_dir, mode="changed", task_id=args.id)
+        gate_ok = bool(gate_res.get("ok", False))
+        if not gate_ok:
+            print(json.dumps({"ok": False, "id": args.id, "status": "working", "gate_ok": False, "evidence_sha256_prefix": "", "next_action": "fix_gate"}))
+            return 1
+    ev_paths = list(getattr(args, "evidence", None) or ())
+    ev_prefix = ""
+    if ev_paths:
+        ev_p = Path(ev_paths[0])
+        if ev_p.is_file():
+            ev_prefix = hashlib.sha256(ev_p.read_bytes()).hexdigest()[:12]
+    ok, _msg = rig.submit_for_review(args.id, args.agent, args.summary, evidence_paths=ev_paths or None)
+    payload = {
+        "ok": bool(ok),
+        "id": args.id,
+        "status": "review" if ok else "unchanged",
+        "gate_ok": gate_ok,
+        "evidence_sha256_prefix": ev_prefix,
+        "next_action": "approve" if ok else "check_lease",
+    }
+    print(json.dumps(payload, separators=(",", ":") if getattr(args, "format", "terse") == "terse" else None))
+    return 0 if ok else 1
+
+
 def _run_task_command(args: argparse.Namespace, rig: Any, helpers: Mapping[str, Any]) -> int:
     sub = args.subcommand
     if sub in ("create", "list", "get"):
@@ -1436,6 +1474,8 @@ def _run_task_command(args: argparse.Namespace, rig: Any, helpers: Mapping[str, 
         return _run_task_claim_or_fail(args, rig)
     if sub == "done":
         return _run_task_done(args, rig, helpers)
+    if sub == "submit":
+        return _run_task_submit(args, rig)
     if sub in ("review", "approve"):
         return helpers["handle_review_approve"](args, rig)
     return 0
@@ -1684,6 +1724,8 @@ def _run_audit_summary(args: argparse.Namespace, rig: Any) -> int:
 
 
 def _run_audit_or_board(args: argparse.Namespace, rig: Any, write_output: Any = None) -> int:
+    if args.command == "nist" and args.subcommand == "report":
+        return _run_audit_report_or_witness(args, rig, write_output)
     if args.command == "audit":
         if args.subcommand == "log":
             entry_hash = rig.log_audit(
@@ -1941,7 +1983,13 @@ def _run_federated_press(args: argparse.Namespace, primary_rig_dir: Path, write_
 
 
 def _run_press_command(args: argparse.Namespace, rig: Any, write_output: Any = None) -> int:
-    from stigmerig.press import apply_front_page_limit, build_front_page_digest, build_journal_digest, build_post_digest
+    from stigmerig.press import (
+        apply_front_page_limit,
+        build_front_page_digest,
+        build_journal_digest,
+        build_post_digest,
+        compact_front_page_json,
+    )
 
     if getattr(args, "federate_rigs", None):
         return _run_federated_press(args, rig.rig_dir, write_output=write_output)
@@ -1951,7 +1999,18 @@ def _run_press_command(args: argparse.Namespace, rig: Any, write_output: Any = N
     by_id = {str(t.get("id") or ""): t for t in tasks}
     if args.scope == "front_page":
         raw_digest = build_front_page_digest(tasks, events_by_task, friction, telem, repo_id=repo_id)
-        digest = apply_front_page_limit(raw_digest, getattr(args, "limit", None))
+        is_json = bool(getattr(args, "json", False)) or getattr(args, "format", "json") == "json"
+        raw_limit = getattr(args, "limit", None)
+        if is_json:
+            limit = 4 if raw_limit is None else raw_limit
+            limited = apply_front_page_limit(raw_digest, limit)
+            digest = compact_front_page_json(
+                limited,
+                include_markdown=bool(getattr(args, "include_markdown", False)),
+                include_posts=bool(getattr(args, "include_posts", False)),
+            )
+        else:
+            digest = apply_front_page_limit(raw_digest, raw_limit)
     elif args.scope == "journal":
         if not args.id:
             raise ValueError("--id is required for --scope journal")
@@ -2043,7 +2102,7 @@ def dispatch_stateful_command(
         return 0
     if args.command == "task":
         return _run_task_command(args, rig, helpers)
-    if args.command in ("audit", "board"):
+    if args.command in ("audit", "board", "nist"):
         return _run_audit_or_board(args, rig, helpers["write_output"])
     if args.command == "telemetry":
         if getattr(args, "subcommand", None) == "bundle":

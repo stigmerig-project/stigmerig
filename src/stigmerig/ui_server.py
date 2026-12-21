@@ -128,6 +128,13 @@ def _load_cached_rig_policy(rig_dir: Path, cache: dict[str, Any]) -> dict[str, A
     return policy
 
 
+_EVENT_MAX_ID_QUERIES: dict[str, str] = {
+    "id": "SELECT COALESCE(MAX(id), 0) FROM task_events",
+    "event_id": "SELECT COALESCE(MAX(event_id), 0) FROM task_events",
+    "rowid": "SELECT COALESCE(MAX(rowid), 0) FROM task_events",
+}
+
+
 def compute_oversight_etag(
     conn: sqlite3.Connection,
     rig_dir: Path,
@@ -137,7 +144,7 @@ def compute_oversight_etag(
     """Compute weak ETag over queue, events, escalation_precedents, rig.json mtime, and task_filter."""
     cur = conn.cursor()
     cols = resolve_event_cols(cur)
-    ev_max = cur.execute(f"SELECT COALESCE(MAX({cols['id_col']}), 0) FROM task_events").fetchone()[0]
+    ev_max = cur.execute(_EVENT_MAX_ID_QUERIES.get(cols["id_col"], _EVENT_MAX_ID_QUERIES["rowid"])).fetchone()[0]
     upd_max = cur.execute("SELECT COALESCE(MAX(updated_at), '') FROM tasks").fetchone()[0]
     esc_max = 0
     if cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='escalation_precedents'").fetchone():
@@ -169,7 +176,7 @@ def compute_board_snapshot(
         int(row[0] or 0), int(row[1] or 0), int(row[2] or 0), str(row[3] or ""), int(row[4] or 0)
     )
     cols = resolve_event_cols(cur)
-    ev_max = cur.execute(f"SELECT COALESCE(MAX({cols['id_col']}), 0) FROM task_events").fetchone()[0]
+    ev_max = cur.execute(_EVENT_MAX_ID_QUERIES.get(cols["id_col"], _EVENT_MAX_ID_QUERIES["rowid"])).fetchone()[0]
     esc_max = 0
     if cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='escalation_precedents'").fetchone():
         esc_max = cur.execute("SELECT COALESCE(MAX(rowid), 0) FROM escalation_precedents").fetchone()[0]
@@ -251,16 +258,17 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
 
     def _check_loopback_origin(self, require_origin: bool = False) -> bool:
         expected_port = self._expected_port()
-        host_hdr = self.headers.get("Host")
-        if host_hdr:
-            try:
-                parsed_host = urllib.parse.urlparse(f"http://{host_hdr}")
-                host_name = (parsed_host.hostname or "").lower()
-                host_port = parsed_host.port if parsed_host.port is not None else 80
-            except ValueError:
-                return False
-            if host_name not in _LOOPBACK_HOSTS or host_port != expected_port:
-                return False
+        host_hdr = (self.headers.get("Host") or "").strip()
+        if not host_hdr:
+            return False
+        try:
+            parsed_host = urllib.parse.urlparse(f"http://{host_hdr}")
+            host_name = (parsed_host.hostname or "").lower()
+            host_port = parsed_host.port if parsed_host.port is not None else 80
+        except ValueError:
+            return False
+        if host_name not in _LOOPBACK_HOSTS or host_port != expected_port:
+            return False
         seen_origin = False
         for hdr in ("Origin", "Referer"):
             val = self.headers.get(hdr)
@@ -277,7 +285,7 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
     def _check_csrf(self) -> bool:
         expected = getattr(getattr(self, "server", None), "csrf_token", None)
         if not expected:
-            return True
+            return False
         provided = self.headers.get("X-CSRF-Token") or ""
         return bool(provided) and hmac.compare_digest(str(provided), str(expected))
 
@@ -444,7 +452,7 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
     def _check_sse_token(self, parsed: urllib.parse.ParseResult) -> bool:
         expected = getattr(getattr(self, "server", None), "csrf_token", None)
         if not expected:
-            return True
+            return False
         provided = urllib.parse.parse_qs(parsed.query).get("token", [""])[0]
         return bool(provided) and hmac.compare_digest(str(provided), str(expected))
 
@@ -789,10 +797,12 @@ def _read_control_token(token_file: Optional[str]) -> Optional[str]:
     if not p.is_file():
         return None
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
+        from stigmerig.safe_io import read_regular_nonlink_json
+
+        data = read_regular_nonlink_json(p)
         tok = data.get("control_token")
         return str(tok) if tok else None
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return None
 
 

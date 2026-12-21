@@ -520,6 +520,101 @@ _SPECS: tuple[ToolSpec, ...] = (
 
 TOOL_SPECS: dict[str, ToolSpec] = {spec.name: spec for spec in _SPECS}
 
+COMPACT_TOOL_MAP: dict[str, tuple[str, ...]] = {
+    "stigmerig_discover": ("guide", "doctor", "policy_check", "policy_diff"),
+    "stigmerig_task": (
+        "task_create",
+        "task_list",
+        "task_get",
+        "task_claim",
+        "task_review",
+        "task_approve",
+        "task_done",
+        "task_fail",
+        "plan_phases",
+        "plan_advance",
+        "board_sync",
+    ),
+    "stigmerig_gate": (
+        "secrets_scan",
+        "traps_scan",
+        "traps_verify_receipt",
+        "health_diff",
+        "pushback_check",
+        "escalation_check",
+    ),
+    "stigmerig_oversight": (
+        "needs_you",
+        "press",
+        "audit_log",
+        "audit_verify",
+        "audit_summary",
+        "nist_report",
+        "telemetry_budget",
+        "telemetry_rbac",
+        "telemetry_bundle",
+        "telemetry_otel",
+        "telemetry_bands",
+        "telemetry_metrics",
+        "telemetry_friction",
+    ),
+}
+
+_COMPACT_DESCRIPTIONS: dict[str, str] = {
+    "stigmerig_discover": "Route discovery and policy inspection actions (guide, doctor, policy_check, policy_diff).",
+    "stigmerig_task": "Route task, plan, and board lifecycle actions.",
+    "stigmerig_gate": "Route security, trap, health, pushback, and escalation gate actions.",
+    "stigmerig_oversight": "Route oversight, digest, audit, NIST, and telemetry actions.",
+}
+
+
+def resolve_compact_tool_action(router_name: str, action: Any) -> str:
+    """Resolve a compact router tool and action name to its canonical stigmerig_* tool name."""
+    actions = COMPACT_TOOL_MAP.get(router_name)
+    if actions is None:
+        raise ValueError(f"Unknown compact router tool: {router_name}")
+    if not isinstance(action, str) or action not in actions:
+        raise ValueError(f"Invalid action {action!r} for {router_name}; valid: {', '.join(actions)}")
+    return f"stigmerig_{action}"
+
+
+def list_compact_tool_definitions(
+    allowed_predicate: Optional[Any] = None,
+) -> list[dict[str, Any]]:
+    """Return compact 4-router MCP tool definitions filtered by an optional tool-name predicate."""
+    defs: list[dict[str, Any]] = []
+    for router_name, actions in COMPACT_TOOL_MAP.items():
+        allowed_actions = [
+            act for act in actions
+            if allowed_predicate is None or bool(allowed_predicate(f"stigmerig_{act}"))
+        ]
+        if not allowed_actions:
+            continue
+        defs.append(
+            {
+                "name": router_name,
+                "description": _COMPACT_DESCRIPTIONS[router_name],
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": allowed_actions,
+                            "description": "Underlying StigmeRig action to execute.",
+                        },
+                        "rig_dir": _str_prop("Optional repo-relative .stigmerig directory."),
+                        "args": {
+                            "type": "object",
+                            "description": "Arguments forwarded verbatim to the target action.",
+                        },
+                    },
+                    "required": ["action"],
+                    "additionalProperties": False,
+                },
+            }
+        )
+    return defs
+
 
 def list_tool_definitions() -> list[dict[str, Any]]:
     """Return MCP tools/list entries for all 34 typed StigmeRig tools."""

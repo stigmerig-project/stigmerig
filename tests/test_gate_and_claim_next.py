@@ -368,7 +368,11 @@ def test_telemetry_metrics_ratios_and_compact_vs_raw(tmp_path: Path) -> None:
     for extra in (["--json"], ["--raw", "--json"]):
         rc_j, out_j, _ = _call_cli(["--rig-dir", str(rig_dir), "telemetry", "metrics", *extra], tmp_path)
         assert rc_j == 0
-        assert len(json.loads(out_j)["durations"]) == 50
+        payload_j = json.loads(out_j)
+        assert "durations" not in payload_j
+        assert payload_j["durations_summary"]["count"] == 50
+    rc_inc, out_inc, _ = _call_cli(["--rig-dir", str(rig_dir), "telemetry", "metrics", "--json", "--include-durations"], tmp_path)
+    assert rc_inc == 0 and len(json.loads(out_inc)["durations"]) == 50
 
 
 def test_guide_l1_golden_path_and_gate_topic(tmp_path: Path) -> None:

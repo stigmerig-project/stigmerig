@@ -25,12 +25,14 @@ def _read_ui_port_from_rig(rig_dir: Path) -> int:
     if not cfg_path.is_file():
         return DEFAULT_PORT
     try:
-        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        from stigmerig.safe_io import read_regular_nonlink_json
+
+        raw = read_regular_nonlink_json(cfg_path)
         ui_cfg = raw.get("ui") if isinstance(raw, dict) else None
         port = ui_cfg.get("port") if isinstance(ui_cfg, dict) else None
         if isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535:
             return port
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         pass
     return DEFAULT_PORT
 
@@ -155,9 +157,11 @@ def _read_state_file(rig_dir: Path) -> Optional[dict[str, Any]]:
     if not state_path.is_file():
         return None
     try:
-        data = json.loads(state_path.read_text(encoding="utf-8"))
+        from stigmerig.safe_io import read_regular_nonlink_json
+
+        data = read_regular_nonlink_json(state_path)
         return data if isinstance(data, dict) else None
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return None
 
 

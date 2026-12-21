@@ -384,36 +384,37 @@ DEFAULT_RIG_JSON_TEMPLATE = f"""{{
 }}
 """
 
-def _match_segment_glob(path_str: str, pattern_str: str) -> bool:
-    """Match a POSIX path against a glob pattern with segment-aware * and **."""
-    norm_path = path_str.strip().replace("\\", "/").lstrip("./").strip("/")
-    norm_pat = pattern_str.strip().replace("\\", "/").lstrip("./").strip("/")
-    if not norm_path or not norm_pat:
-        return False
-
-    path_parts = [p for p in norm_path.split("/") if p]
-    if "/" not in norm_pat and norm_pat != "**":
-        return fnmatch.fnmatchcase(path_parts[-1], norm_pat)
-
-    pat_parts = [p for p in norm_pat.split("/") if p]
+def _dp_match_parts(pat_parts: List[str], path_parts: List[str]) -> bool:
     memo: Dict[Tuple[int, int], bool] = {}
 
-    def _match(pi: int, si: int) -> bool:
+    def _step(pi: int, si: int) -> bool:
         key = (pi, si)
         if key in memo:
             return memo[key]
         if pi == len(pat_parts) and si == len(path_parts):
             res = True
         elif pi < len(pat_parts) and pat_parts[pi] == "**":
-            res = _match(pi + 1, si) or (si < len(path_parts) and _match(pi, si + 1))
+            res = _step(pi + 1, si) or (si < len(path_parts) and _step(pi, si + 1))
         elif pi == len(pat_parts) or si == len(path_parts):
             res = False
         else:
-            res = fnmatch.fnmatchcase(path_parts[si], pat_parts[pi]) and _match(pi + 1, si + 1)
+            res = fnmatch.fnmatchcase(path_parts[si], pat_parts[pi]) and _step(pi + 1, si + 1)
         memo[key] = res
         return res
 
-    return _match(0, 0)
+    return _step(0, 0)
+
+
+def _match_segment_glob(path_str: str, pattern_str: str) -> bool:
+    """Match a POSIX path against a glob pattern with segment-aware * and **."""
+    norm_path = path_str.strip().replace("\\", "/").lstrip("./").strip("/")
+    norm_pat = pattern_str.strip().replace("\\", "/").lstrip("./").strip("/")
+    if not norm_path or not norm_pat:
+        return False
+    path_parts = [p for p in norm_path.split("/") if p]
+    if "/" not in norm_pat and norm_pat != "**":
+        return fnmatch.fnmatchcase(path_parts[-1], norm_pat)
+    return _dp_match_parts([p for p in norm_pat.split("/") if p], path_parts)
 
 def derive_seat(agent: Optional[str] = None) -> str:
     """Derive seat attribution from environment or agent identifier."""
@@ -838,7 +839,9 @@ def _read_json_policy_file(path: Path, label: str) -> Dict[str, Any]:
     if not path.is_file():
         raise PermissionError(f"Missing {label}: {path}")
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        from stigmerig.safe_io import read_regular_nonlink_json
+
+        raw = read_regular_nonlink_json(path)
     except (OSError, ValueError) as exc:
         raise PermissionError(f"Invalid {label} JSON ({path}): {exc}") from exc
     if not isinstance(raw, dict):

@@ -667,6 +667,7 @@ def _add_diff_subparser(sub: Any) -> None:
 def _add_scan_subparser(sub: Any) -> None:
     """Add `health scan` subparser arguments."""
     p = sub.add_parser("scan", help="Scan files or directory for code health ceilings and clones")
+    p.add_argument("path", nargs="?", default=None, help="Optional positional file or directory to scan")
     p.add_argument("--root", default=None, help="File or directory to scan (defaults to --rig-dir parent when explicit)")
     p.add_argument("--max-loc", type=int, default=60)
     p.add_argument("--max-cc", type=int, default=15)
@@ -739,7 +740,7 @@ def _single_file_blocked(file_path: Path, base_root: Path, opts: dict[str, Any])
 
 def _resolve_health_root(args: argparse.Namespace) -> Path:
     """Resolve health target root; re-root only on explicit --rig-dir when --root is omitted."""
-    raw_arg = getattr(args, "root", None)
+    raw_arg = getattr(args, "root", None) or getattr(args, "path", None)
     if raw_arg is None:
         explicit_rig = getattr(args, "rig_dir", None)
         if explicit_rig:

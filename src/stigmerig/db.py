@@ -25,8 +25,11 @@ from stigmerig import __version__
 import stigmerig.traps as _traps_mod
 from stigmerig.rules import (
     SCHEMA_VERSION,
+    ApproveReviewRequest,
     ClosureReceipt,
     EscalationQuery,
+    ReviewSubmission,
+    TaskCompletionRequest,
     match_codeowners,
     resolve_escalation_band,
     sanitize_repo_id,
@@ -620,96 +623,77 @@ class StigmeRigDB(_DBSchemaMixin, _DBTasksMixin):
         conn.execute("COMMIT;")
         invalidate_audit_read_cache(self.rig_dir)
 
+    def _open_coupled_tx_conn(self) -> sqlite3.Connection:
+        if not self.queue_db_path.is_file():
+            raise FileNotFoundError(f"Uninitialized queue database: {self.queue_db_path}; run 'stigmerig init'")
+        if not self.audit_db_path.is_file():
+            raise FileNotFoundError(f"Uninitialized audit database: {self.audit_db_path}")
+        conn = sqlite3.connect(str(self.queue_db_path), timeout=10.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+        conn.execute("PRAGMA busy_timeout = 5000;")
+        conn.execute("ATTACH DATABASE ? AS audit_db", (str(self.audit_db_path),))
+        conn.execute("PRAGMA audit_db.synchronous = NORMAL;")
+        conn.execute("BEGIN IMMEDIATE;")
+        return conn
+
+    @staticmethod
+    def _verify_coupled_base_tables(conn: sqlite3.Connection) -> None:
+        q_rows = {
+            r["name"]: r["sql"] or ""
+            for r in conn.execute(
+                "SELECT name, sql FROM main.sqlite_master WHERE type='table' AND name IN ('tasks', 'task_events')"
+            )
+        }
+        if any(t not in q_rows or re.search(r"\bVIRTUAL\s+TABLE\b", q_rows[t], re.IGNORECASE) for t in ("tasks", "task_events")):
+            raise sqlite3.OperationalError("tasks and task_events must be non-virtual base tables")
+        a_row = conn.execute("SELECT sql FROM audit_db.sqlite_master WHERE type='table' AND name='audit_log'").fetchone()
+        if not a_row or re.search(r"\bVIRTUAL\s+TABLE\b", a_row["sql"] or "", re.IGNORECASE):
+            raise sqlite3.OperationalError("audit_log must be a non-virtual base table")
+
+    def _append_coupled_audit_rows(
+        self,
+        conn: sqlite3.Connection,
+        tx_now: str,
+        audit_specs: List[Tuple[str, str, str, str, str]],
+    ) -> List[str]:
+        row = conn.execute("SELECT entry_hash FROM audit_db.audit_log ORDER BY id DESC LIMIT 1").fetchone()
+        previous_hash = row["entry_hash"] if row else GENESIS_HASH
+        hashes: List[str] = []
+        for aud_task_id, action, aud_agent, verification_status, payload_str in audit_specs:
+            self._validate_task_id(aud_task_id)
+            header_err = _validate_audit_header_fields(aud_task_id, action, aud_agent, verification_status)
+            if header_err is not None or not isinstance(payload_str, str):
+                raise ValueError(header_err or "payload must be a string")
+            payload_hash = hashlib.sha256(payload_str.encode("utf-8")).hexdigest()
+            raw_header = f"{tx_now}:{aud_task_id}:{action}:{aud_agent}:{verification_status}:{payload_hash}:{previous_hash}"
+            entry_hash = hashlib.sha256(raw_header.encode("utf-8")).hexdigest()
+            conn.execute(
+                "INSERT INTO audit_db.audit_log (timestamp, task_id, action, agent, verification_status, payload_hash, previous_hash, entry_hash) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (tx_now, aud_task_id, action, aud_agent, verification_status, payload_hash, previous_hash, entry_hash),
+            )
+            previous_hash = entry_hash
+            hashes.append(entry_hash)
+        return hashes
+
     def _run_coupled_queue_audit_tx(
         self,
         queue_fn: Callable[[sqlite3.Connection, str], Optional[List[Tuple[str, str, str, str, str]]]],
         now: Optional[str] = None,
     ) -> Tuple[bool, List[str]]:
-        """Execute queue mutations and chained audit inserts in one attached transaction.
-
-        Provides single-connection runtime atomicity that rolls back both queue.db
-        and audit.db on in-process exceptions; SQLite WAL multi-database commits
-        still remain per-file atomic across abrupt process termination (SIGKILL,
-        crash) or sudden power loss.
-        """
+        """Execute queue mutations and chained audit inserts in one attached transaction."""
         tx_now = now or utc_now_iso()
         with self._lock:
-            if not self.queue_db_path.is_file():
-                raise FileNotFoundError(f"Uninitialized queue database: {self.queue_db_path}; run 'stigmerig init'")
-            if not self.audit_db_path.is_file():
-                raise FileNotFoundError(f"Uninitialized audit database: {self.audit_db_path}")
-
-            conn = sqlite3.connect(str(self.queue_db_path), timeout=10.0, isolation_level=None)
-            conn.row_factory = sqlite3.Row
+            conn = self._open_coupled_tx_conn()
             try:
-                conn.execute("PRAGMA journal_mode = WAL;")
-                conn.execute("PRAGMA synchronous = NORMAL;")
-                conn.execute("PRAGMA busy_timeout = 5000;")
-                conn.execute("ATTACH DATABASE ? AS audit_db", (str(self.audit_db_path),))
-                conn.execute("PRAGMA audit_db.synchronous = NORMAL;")
-                conn.execute("BEGIN IMMEDIATE;")
-
-                q_rows = {
-                    r["name"]: r["sql"] or ""
-                    for r in conn.execute(
-                        "SELECT name, sql FROM main.sqlite_master WHERE type='table' AND name IN ('tasks', 'task_events')"
-                    )
-                }
-                if any(
-                    t not in q_rows or re.search(r"\bVIRTUAL\s+TABLE\b", q_rows[t], re.IGNORECASE)
-                    for t in ("tasks", "task_events")
-                ):
-                    raise sqlite3.OperationalError("tasks and task_events must be non-virtual base tables")
-
-                a_row = conn.execute(
-                    "SELECT sql FROM audit_db.sqlite_master WHERE type='table' AND name='audit_log'"
-                ).fetchone()
-                if not a_row or re.search(r"\bVIRTUAL\s+TABLE\b", a_row["sql"] or "", re.IGNORECASE):
-                    raise sqlite3.OperationalError("audit_log must be a non-virtual base table")
-
+                self._verify_coupled_base_tables(conn)
                 audit_specs = queue_fn(conn, tx_now)
                 if audit_specs is None:
                     conn.execute("ROLLBACK;")
                     return False, []
-
-                row = conn.execute("SELECT entry_hash FROM audit_db.audit_log ORDER BY id DESC LIMIT 1").fetchone()
-                previous_hash = row["entry_hash"] if row else GENESIS_HASH
-                hashes: List[str] = []
-
-                for aud_task_id, action, aud_agent, verification_status, payload_str in audit_specs:
-                    self._validate_task_id(aud_task_id)
-                    header_err = _validate_audit_header_fields(aud_task_id, action, aud_agent, verification_status)
-                    if header_err is not None or not isinstance(payload_str, str):
-                        raise ValueError(header_err or "payload must be a string")
-
-                    payload_hash = hashlib.sha256(payload_str.encode("utf-8")).hexdigest()
-                    raw_header = (
-                        f"{tx_now}:{aud_task_id}:{action}:{aud_agent}:"
-                        f"{verification_status}:{payload_hash}:{previous_hash}"
-                    )
-                    entry_hash = hashlib.sha256(raw_header.encode("utf-8")).hexdigest()
-
-                    conn.execute(
-                        """
-                        INSERT INTO audit_db.audit_log (
-                            timestamp, task_id, action, agent,
-                            verification_status, payload_hash, previous_hash, entry_hash
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            tx_now,
-                            aud_task_id,
-                            action,
-                            aud_agent,
-                            verification_status,
-                            payload_hash,
-                            previous_hash,
-                            entry_hash,
-                        ),
-                    )
-                    previous_hash = entry_hash
-                    hashes.append(entry_hash)
-
+                hashes = self._append_coupled_audit_rows(conn, tx_now, audit_specs)
                 self._commit_and_invalidate_audit(conn)
                 return True, hashes
             except BaseException:
@@ -766,27 +750,54 @@ class StigmeRigDB(_DBSchemaMixin, _DBTasksMixin):
             self.sync_board()
         return success
 
-    def complete_task(
-        self, task_id: str, agent: str, verifier: Optional[str] = None,
-        allow_self_approval: bool = False, session_id: Optional[str] = None,
-        evidence_paths: Optional[Sequence[str | Path]] = None,
-        touched_paths: Optional[Sequence[str | Path]] = None,
-        model_id: Optional[str] = None, follow_ups: Optional[Sequence[str]] = None,
-        follow_up_ids_out: Optional[List[str]] = None,
-        diff_metrics: Optional[Mapping[str, Any]] = None, archetype: Optional[str] = None,
-        check_code_health: bool = False, receipt: Optional[ClosureReceipt] = None,
-        **extra: Any,
-    ) -> Tuple[bool, str]:
-        """Mark task as done enforcing anti-self-approval and intentional friction when required."""
-        rework_rounds = self._validate_rework_rounds(extra)
-        opts: Dict[str, Any] = {
-            "allow_self_approval": allow_self_approval, "session_id": session_id,
-            "evidence_paths": evidence_paths, "touched_paths": touched_paths,
-            "model_id": model_id, "follow_ups": follow_ups, "follow_up_ids_out": follow_up_ids_out,
-            "diff_metrics": diff_metrics, "archetype": archetype,
-            "check_code_health": check_code_health, "receipt": receipt,
-            "rework_rounds": rework_rounds,
+    _COMPLETE_OPT_KEYS = (
+        "allow_self_approval", "session_id", "evidence_paths", "touched_paths",
+        "model_id", "follow_ups", "follow_up_ids_out", "diff_metrics",
+        "archetype", "check_code_health", "receipt", "rework_rounds",
+    )
+
+    def _unpack_complete_request_obj(self, req: TaskCompletionRequest, kwargs: Dict[str, Any]) -> Tuple[str, str, Optional[str], Dict[str, Any]]:
+        bad = set(kwargs) - {"verifier", *self._COMPLETE_OPT_KEYS}
+        if bad:
+            raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(bad))}")
+        has_rec = bool(req.summary or req.closure_reason or req.gate_receipt)
+        rec = ClosureReceipt(summary=req.summary, closure_reason=req.closure_reason, gate_receipt=req.gate_receipt, evidence_paths=req.evidence_paths) if has_rec else None
+        defaults = {
+            "evidence_paths": req.evidence_paths or None,
+            "follow_ups": req.follow_ups or None,
+            "receipt": rec,
+            "rework_rounds": req.rework_rounds,
         }
+        opts = {k: kwargs.get(k, defaults.get(k, False if k in ("allow_self_approval", "check_code_health") else None)) for k in self._COMPLETE_OPT_KEYS}
+        return req.task_id, req.agent, kwargs.get("verifier"), opts
+
+    def _unpack_complete_args(self, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Tuple[str, str, Optional[str], Dict[str, Any]]:
+        if args and isinstance(args[0], TaskCompletionRequest):
+            if len(args) > 1:
+                raise TypeError("Too many positional arguments with TaskCompletionRequest")
+            return self._unpack_complete_request_obj(args[0], kwargs)
+        all_names = ("task_id", "agent", "verifier", *self._COMPLETE_OPT_KEYS)
+        bound = dict(zip(all_names, args))
+        for k, v in kwargs.items():
+            if k in bound:
+                raise TypeError(f"Multiple values for argument '{k}'")
+            bound[k] = v
+        if "task_id" not in bound or "agent" not in bound:
+            raise TypeError("complete_task requires 'task_id' and 'agent'")
+        task_id, agent, verifier = bound.pop("task_id"), bound.pop("agent"), bound.pop("verifier", None)
+        bad = set(bound) - set(self._COMPLETE_OPT_KEYS)
+        if bad:
+            raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(bad))}")
+        rework_rounds = self._validate_rework_rounds({"rework_rounds": bound["rework_rounds"]} if "rework_rounds" in bound else {})
+        opts = {k: bound.get(k, False if k in ("allow_self_approval", "check_code_health") else None) for k in self._COMPLETE_OPT_KEYS}
+        opts["rework_rounds"] = rework_rounds
+        return task_id, agent, verifier, opts
+
+    def complete_task(self, *args: Any, **kwargs: Any) -> Tuple[bool, str]:
+        """Mark task as done enforcing anti-self-approval and intentional friction when required."""
+        task_id, agent, verifier, opts = self._unpack_complete_args(args, kwargs)
+        rework_rounds = int(opts.get("rework_rounds", 0))
+        follow_up_ids_out = opts.get("follow_up_ids_out")
         parsed = self._validate_complete_inputs(task_id, agent, verifier, opts)
         self._ensure_queue_ready()
         self._ensure_audit_ready()
@@ -816,48 +827,64 @@ class StigmeRigDB(_DBSchemaMixin, _DBTasksMixin):
         fu_spec = {"author": (parsed["verifier"] or agent).strip(), "follow_ups": parsed["norm_follow_ups"], "ids_out": follow_up_ids_out}
         return self._commit_completion_tx(task, cas_spec, audit_spec, fu_spec, now)
 
-    def submit_for_review(
-        self,
-        task_id: str,
-        agent: str,
-        summary: str,
-        verification_cmd: Optional[str] = None,
-        diffstat: Optional[str] = None,
-        evidence_paths: Optional[Sequence[str | Path]] = None,
-        session_id: Optional[str] = None,
-        model_id: Optional[str] = None,
-        diff_metrics: Optional[Mapping[str, Any]] = None,
-        touched_paths: Optional[Sequence[str | Path]] = None,
-        check_code_health: bool = False,
-        **kwargs: Any,
-    ) -> Tuple[bool, str]:
+    _REVIEW_OPT_KEYS = (
+        "verification_cmd", "diffstat", "evidence_paths", "session_id",
+        "model_id", "diff_metrics", "touched_paths", "check_code_health",
+        "health_waiver", "receipt",
+    )
+
+    def _unpack_review_args(self, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        if args and isinstance(args[0], ReviewSubmission):
+            req = args[0]
+            if len(args) > 1 or kwargs:
+                raise TypeError("Unexpected argument(s) with ReviewSubmission")
+            return {
+                "task_id": req.task_id, "agent": req.agent, "summary": req.summary,
+                "evidence_paths": req.evidence_paths or None, "model_id": req.model,
+                "verification_cmd": None, "diffstat": None, "session_id": None,
+                "diff_metrics": None, "touched_paths": None, "check_code_health": False,
+                "health_waiver": None, "receipt": ClosureReceipt(summary=req.summary, tradeoffs=req.tradeoff, evidence_paths=req.evidence_paths) if req.tradeoff else None,
+            }
+        all_names = ("task_id", "agent", "summary", *self._REVIEW_OPT_KEYS)
+        bound = dict(zip(all_names, args))
+        for k, v in kwargs.items():
+            if k in bound:
+                raise TypeError(f"Multiple values for argument '{k}'")
+            bound[k] = v
+        bad = set(bound) - set(all_names)
+        if bad:
+            raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(bad))}")
+        if not all(k in bound for k in ("task_id", "agent", "summary")):
+            raise TypeError("submit_for_review requires 'task_id', 'agent', and 'summary'")
+        return bound
+
+    def submit_for_review(self, *args: Any, **kwargs: Any) -> Tuple[bool, str]:
         """Transition a working task to review with verification receipt and SHA-256 evidence."""
-        raw_waiver, raw_receipt = kwargs.pop("health_waiver", None), kwargs.pop("receipt", None)
-        if kwargs:
-            raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(kwargs))}")
+        b = self._unpack_review_args(args, kwargs)
+        task_id, agent, summary = b["task_id"], b["agent"], b["summary"]
         self._validate_task_id(task_id)
-        verification_cmd, diffstat = self._validate_review_inputs(agent, summary, verification_cmd, diffstat, session_id)
-        resolved_model = resolve_model_id(model_id)
-        norm_diff_metrics = _validate_diff_metrics(diff_metrics)
-        norm_touched = self._validate_touched_paths(touched_paths)
+        v_cmd, diffstat = self._validate_review_inputs(agent, summary, b.get("verification_cmd"), b.get("diffstat"), b.get("session_id"))
+        resolved_model = resolve_model_id(b.get("model_id"))
+        norm_diff_metrics = _validate_diff_metrics(b.get("diff_metrics"))
+        norm_touched = self._validate_touched_paths(b.get("touched_paths"))
         self._ensure_queue_ready()
         self._ensure_audit_ready()
         task, now = self.get_task(task_id), utc_now_iso()
         err = self._validate_submit_task_state(task, task_id, agent, now)
         if err is not None or task is None:
             return err or (False, f"Task {task_id} not found")
-        validated_waiver = self._normalize_waiver_input(task, raw_waiver)
+        validated_waiver = self._normalize_waiver_input(task, b.get("health_waiver"))
         self._enforce_test_lock_if_active(task, norm_touched, agent)
-        self._enforce_code_health_if_active(task, norm_touched, agent, check_code_health=check_code_health, health_waiver=validated_waiver)
-        evidence_records = self._validate_and_hash_evidence(evidence_paths) if evidence_paths is not None else []
-        if resolved_model is None:
-            resolved_model = self.resolve_task_model(task.get("archetype"))
+        self._enforce_code_health_if_active(task, norm_touched, agent, check_code_health=bool(b.get("check_code_health", False)), health_waiver=validated_waiver)
+        ev_paths = b.get("evidence_paths")
+        evidence_records = self._validate_and_hash_evidence(ev_paths) if ev_paths is not None else []
+        resolved_model = resolved_model if resolved_model is not None else self.resolve_task_model(task.get("archetype"))
         event_payload = self._build_review_event_payload(summary, task, agent, {
-            "session_id": session_id, "model_id": resolved_model, "verification_cmd": verification_cmd,
+            "session_id": b.get("session_id"), "model_id": resolved_model, "verification_cmd": v_cmd,
             "diffstat": diffstat, "diff_metrics": norm_diff_metrics, "touched_paths": norm_touched,
             "evidence": evidence_records, "health_waiver_request": validated_waiver,
         })
-        self._record_closure_receipt(task, "review", raw_receipt, event_payload, norm_touched)
+        self._record_closure_receipt(task, "review", b.get("receipt"), event_payload, norm_touched)
         version = task.get("version", 0)
         ok, _ = self._run_coupled_queue_audit_tx(
             lambda conn, tx_now: self._apply_review_submission_tx(conn, task, (agent, summary.strip(), version, tx_now), event_payload),
@@ -891,30 +918,49 @@ class StigmeRigDB(_DBSchemaMixin, _DBTasksMixin):
         self._record_task_and_stage_event(conn, task_id, agent, tx_now, ("review_submitted", payload_json, ("Review", summary_text[:80])))
         return [(task_id, "task_review_submitted", agent.replace("\r", " ").replace("\n", " "), "pending_review", payload_json)]
 
-    def approve_review(
-        self,
-        task_id: str,
-        verifier: str,
-        session_id: Optional[str] = None,
-        evidence_paths: Optional[Sequence[str | Path]] = None,
-        touched_paths: Optional[Sequence[str | Path]] = None,
-        model_id: Optional[str] = None,
-        follow_ups: Optional[Sequence[str]] = None,
-        follow_up_ids_out: Optional[List[str]] = None,
-        check_code_health: bool = False,
-        **kwargs: Any,
-    ) -> Tuple[bool, str]:
-        """Approve a task in review and transition it to done with independent verifier enforcement."""
-        approve_health_waiver = bool(kwargs.pop("approve_health_waiver", False))
-        raw_receipt = kwargs.pop("receipt", None)
-        if kwargs:
-            raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(kwargs))}")
-        opts: Dict[str, Any] = {
-            "evidence_paths": evidence_paths, "touched_paths": touched_paths, "model_id": model_id,
-            "follow_ups": follow_ups, "follow_up_ids_out": follow_up_ids_out,
-            "check_code_health": check_code_health, "approve_health_waiver": approve_health_waiver,
-            "raw_receipt": raw_receipt, "session_id": session_id,
+    _APPROVE_OPT_KEYS = (
+        "session_id", "evidence_paths", "touched_paths", "model_id",
+        "follow_ups", "follow_up_ids_out", "check_code_health",
+        "approve_health_waiver", "receipt",
+    )
+
+    def _unpack_approve_args(self, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Tuple[str, str, Optional[str], Dict[str, Any]]:
+        if args and isinstance(args[0], ApproveReviewRequest):
+            req = args[0]
+            if len(args) > 1 or kwargs:
+                raise TypeError("Unexpected argument(s) with ApproveReviewRequest")
+            opts: Dict[str, Any] = {
+                "evidence_paths": req.evidence_paths or None, "touched_paths": None, "model_id": req.model,
+                "follow_ups": None, "follow_up_ids_out": None, "check_code_health": False,
+                "approve_health_waiver": bool(req.approve_health_waiver),
+                "raw_receipt": ClosureReceipt(summary=req.note, evidence_paths=req.evidence_paths) if req.note else None,
+                "session_id": None,
+            }
+            return req.task_id, req.verifier, None, opts
+        all_names = ("task_id", "verifier", *self._APPROVE_OPT_KEYS)
+        bound = dict(zip(all_names, args))
+        for k, v in kwargs.items():
+            if k in bound:
+                raise TypeError(f"Multiple values for argument '{k}'")
+            bound[k] = v
+        bad = set(bound) - set(all_names)
+        if bad:
+            raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(bad))}")
+        if "task_id" not in bound or "verifier" not in bound:
+            raise TypeError("approve_review requires 'task_id' and 'verifier'")
+        opts = {
+            "evidence_paths": bound.get("evidence_paths"), "touched_paths": bound.get("touched_paths"),
+            "model_id": bound.get("model_id"), "follow_ups": bound.get("follow_ups"),
+            "follow_up_ids_out": bound.get("follow_up_ids_out"),
+            "check_code_health": bool(bound.get("check_code_health", False)),
+            "approve_health_waiver": bool(bound.get("approve_health_waiver", False)),
+            "raw_receipt": bound.get("receipt"), "session_id": bound.get("session_id"),
         }
+        return bound["task_id"], bound["verifier"], bound.get("session_id"), opts
+
+    def approve_review(self, *args: Any, **kwargs: Any) -> Tuple[bool, str]:
+        """Approve a task in review and transition it to done with independent verifier enforcement."""
+        task_id, verifier, session_id, opts = self._unpack_approve_args(args, kwargs)
         parsed = self._validate_approve_inputs(task_id, verifier, session_id, opts)
         self._ensure_queue_ready()
         self._ensure_audit_ready()
@@ -940,7 +986,7 @@ class StigmeRigDB(_DBSchemaMixin, _DBTasksMixin):
             "verification_status": "verified", "event_payload": event_payload,
             "success_msg": "Task review approved and completed",
         }
-        fu_spec = {"author": parsed["verifier"].strip(), "follow_ups": parsed["norm_follow_ups"], "ids_out": follow_up_ids_out}
+        fu_spec = {"author": parsed["verifier"].strip(), "follow_ups": parsed["norm_follow_ups"], "ids_out": opts.get("follow_up_ids_out")}
         return self._commit_completion_tx(task, cas_spec, audit_spec, fu_spec, now)
 
     def _build_fail_task_sql(self, conn: sqlite3.Connection, task: Mapping[str, Any], tx_now: str, agent: str, expected_version: int) -> None:
@@ -1596,7 +1642,9 @@ class StigmeRigDB(_DBSchemaMixin, _DBTasksMixin):
         cache_path = self.rig_dir / "topology_cache.json"
         if cache_path.is_file() and not _is_link_or_junction(cache_path):
             try:
-                adj = json.loads(cache_path.read_text(encoding="utf-8")).get("adj") or {}
+                from stigmerig.safe_io import read_regular_nonlink_json
+
+                adj = read_regular_nonlink_json(cache_path).get("adj") or {}
                 if isinstance(adj, Mapping) and adj:
                     return sum(1 for deps in adj.values() if isinstance(deps, Sequence) and clean in deps)
             except (OSError, ValueError):

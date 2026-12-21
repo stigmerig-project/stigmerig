@@ -75,7 +75,9 @@ def _load_or_build_topology(
     pkg_key = str(pkg_root.resolve())
     if cache_path.is_file() and not _is_link_or_junction(cache_path):
         try:
-            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            from stigmerig.safe_io import read_regular_nonlink_json
+
+            cached = read_regular_nonlink_json(cache_path)
             if cached.get("pkg_root") == pkg_key and cached.get("working_tree_digest") == tree_digest:
                 return cached.get("adj", {}), bool(cached.get("has_cycles", False)), False
         except (OSError, ValueError):

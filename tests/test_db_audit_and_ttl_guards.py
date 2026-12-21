@@ -80,7 +80,7 @@ def test_ensure_queue_ready_prevents_phantom_db_and_rejects_partial_or_virtual_s
             with pytest.raises(FileNotFoundError) as exc_info:
                 fn()
             assert "stigmerig init" in str(exc_info.value) and not target.queue_db_path.exists()
-    assert not uninit.rig_dir.exists() and TelemetryExporter(uninit).export_metrics_json()["durations"] == [] and not uninit.queue_db_path.exists()
+    assert not uninit.rig_dir.exists() and TelemetryExporter(uninit).export_metrics_json()["durations_summary"]["count"] == 0 and TelemetryExporter(uninit).export_metrics_json(include_durations=True)["durations"] == [] and not uninit.queue_db_path.exists()
 
     db = StigmeRigDB(rig_dir=tmp_path / "corrupt" / ".stigmerig")
     db.init_rig(scaffold_icm=False)

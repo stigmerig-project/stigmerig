@@ -58,6 +58,27 @@ def _extract_spec_items(plan_text: str) -> list[str]:
     return items
 
 
+def _spec_item_matches_files(item: str, cands: list[tuple[str, str]]) -> bool:
+    non_empty = [ln for ln in item.splitlines() if ln.strip()]
+    head = "\n".join(non_empty[:2]).replace("\\", "/")
+    for norm, base in cands:
+        if (norm in head) or (base not in {"README.md", "__init__.py"} and bool(base) and base in head):
+            return True
+    return False
+
+
+def _truncate_spec_text(joined: str, max_chars: int) -> str:
+    cut = joined.rfind("\n", 0, max_chars)
+    prefix = joined[:cut] if cut > 0 else joined[:max_chars]
+    omitted_headers = [
+        ln.strip()[:80]
+        for ln in joined[len(prefix):].splitlines()
+        if ln.strip().startswith(("#", "**"))
+    ][:5]
+    anchor_hint = f"; omitted sections: {', '.join(omitted_headers)}" if omitted_headers else ""
+    return f"{prefix}\n... [SPEC TRUNCATED at {max_chars:,} chars{anchor_hint}]"
+
+
 def _hydrate_spec_context(
     spec_items: list[str],
     layer2_files: list[str],
@@ -66,30 +87,12 @@ def _hydrate_spec_context(
 ) -> Optional[str]:
     """Hydrate task context from explicit lines and file-matched spec blocks."""
     cands = [(n, Path(n).name) for f in layer2_files or () if (n := f.strip().replace("\\", "/"))]
-    matched: list[str] = []
-    for item in spec_items:
-        non_empty = [ln for ln in item.splitlines() if ln.strip()]
-        head = "\n".join(non_empty[:2]).replace("\\", "/")
-        for norm, base in cands:
-            if (norm in head) or (base not in {"README.md", "__init__.py"} and bool(base) and base in head):
-                matched.append(item)
-                break
+    matched = [item for item in spec_items if _spec_item_matches_files(item, cands)]
     combined = list(dict.fromkeys(p.strip() for p in [*explicit_lines, *matched] if p.strip()))
     if not combined:
         return None
     joined = "\n\n".join(combined)
-    if len(joined) <= max_chars:
-        return joined
-    cut = joined.rfind("\n", 0, max_chars)
-    prefix = joined[:cut] if cut > 0 else joined[:max_chars]
-    omitted_tail = joined[len(prefix):]
-    omitted_headers = [
-        ln.strip()[:80]
-        for ln in omitted_tail.splitlines()
-        if ln.strip().startswith(("#", "**"))
-    ][:5]
-    anchor_hint = f"; omitted sections: {', '.join(omitted_headers)}" if omitted_headers else ""
-    return f"{prefix}\n... [SPEC TRUNCATED at {max_chars:,} chars{anchor_hint}]"
+    return joined if len(joined) <= max_chars else _truncate_spec_text(joined, max_chars)
 
 
 def discover_plan_phases(plan_path: str | Path) -> list[dict[str, Any]]:

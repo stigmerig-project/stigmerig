@@ -80,7 +80,7 @@ def test_single_scan_iso_slicing_tier_a_task_id_and_message_fallbacks(tmp_path: 
     gov = exp.compute_topology_and_dmv_metrics()
     assert (len(scans), len(parses), gov["total_records"], gov["total_tasks"], gov["completed_tasks"], gov["rework_tasks"], gov["verify_only_ratio"]) == (1, 13, 3, 2, 1, 1, 0.5)
     assert gov["epics"]["EPC-TA"]["topology_class"] == "linear" and gov["blocked_reasons"]["by_reason"] == {"msg_plain": 1, "msg_json": 1, "msg_empty_p": 1, "payload_wins": 1, "unspecified": 1}
-    exported = exp.export_metrics_json()
+    exported = exp.export_metrics_json(include_durations=True)
     assert len(scans) == 2 and exported["durations"][0] == {"task_id": "TA-1", "wait_seconds": 60.0, "exec_seconds": 180.0, "total_seconds": 240.0}
     monkeypatch.setattr(exp, "compute_topology_and_dmv_metrics", lambda: gov)
     assert "EPC-TA" in exp.generate_metrics_markdown() and len(scans) == 3

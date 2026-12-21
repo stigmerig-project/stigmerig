@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import datetime
 import json
 import os
@@ -26,28 +27,24 @@ from stigmerig.mcp_guard import (
     resolve_safe_rig_dir,
     validate_tool_access,
 )
-from stigmerig.mcp_tools import TOOL_SPECS, ToolSpec, build_argv, list_tool_definitions
+from stigmerig.safe_io import is_reparse_or_junction, read_regular_nonlink_json
+from stigmerig.mcp_tools import (
+    COMPACT_TOOL_MAP,
+    TOOL_SPECS,
+    ToolSpec,
+    build_argv,
+    list_compact_tool_definitions,
+    list_tool_definitions,
+    resolve_compact_tool_action,
+)
 
 SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("2024-11-05", "2025-03-26", "2025-06-18")
+VALID_SURFACES: tuple[str, ...] = ("full", "compact")
 MAX_OUTPUT_BYTES: int = 65536
 MAX_INPUT_BYTES: int = 1048576
 _MAX_RBAC_KEYS: int = 64
 _MAX_RBAC_STATS_BYTES: int = 262144
 _RBAC_LOCK = threading.Lock()
-_REPARSE_TAGS: frozenset[int] = frozenset({
-    getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
-    getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
-})
-
-
-def _is_link_safe(path: Path) -> bool:
-    if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
-        return True
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    return stat.S_ISLNK(st.st_mode) or (getattr(st, "st_reparse_tag", 0) in _REPARSE_TAGS)
 
 
 def _bucket_rbac_key(table: dict[str, dict[str, int]], raw_key: str) -> str:
@@ -83,7 +80,7 @@ def _load_existing_rbac_stats(stats_path: Path) -> dict[str, Any]:
     try:
         if stats_path.stat().st_size > _MAX_RBAC_STATS_BYTES:
             return empty
-        loaded = json.loads(stats_path.read_text(encoding="utf-8"))
+        loaded = read_regular_nonlink_json(stats_path, max_bytes=_MAX_RBAC_STATS_BYTES)
         if isinstance(loaded, dict) and loaded.get("schema_version") == 1:
             return loaded
     except (OSError, ValueError):
@@ -101,6 +98,50 @@ def _write_atomic_rbac_stats(stats_path: Path, rig_dir: Path, data: dict[str, An
         Path(tmp_name).unlink(missing_ok=True)
 
 
+def _validate_surface(surface: str) -> str:
+    if surface not in VALID_SURFACES:
+        raise ValueError(f"Invalid MCP surface {surface!r}; expected one of {VALID_SURFACES}")
+    return surface
+
+
+def _log_rbac_deny_worm(
+    config: GuardConfig,
+    target_rig: Optional[Path],
+    tool_key: str,
+    role_key: str,
+    reason: str,
+) -> None:
+    """Append authoritative WORM audit_log row for RBAC denial when target_rig is initialized and safe."""
+    if target_rig is None or not target_rig.is_dir():
+        return
+    if _has_sentinel(target_rig, config.sentinel_files):
+        return
+    audit_db = target_rig / "audit.db"
+    if is_reparse_or_junction(target_rig) or is_reparse_or_junction(audit_db) or not audit_db.is_file():
+        return
+    payload = json.dumps(
+        {
+            "denial_id": str(uuid.uuid4()),
+            "tool": tool_key,
+            "role": role_key,
+            "reason": reason,
+        },
+        separators=(",", ":"),
+    )
+    try:
+        from stigmerig.db import StigmeRigDB
+
+        StigmeRigDB(rig_dir=target_rig).log_audit(
+            task_id="MCP-RBAC",
+            action="mcp_rbac_deny",
+            agent=role_key,
+            verification_status="denied",
+            payload=payload,
+        )
+    except (OSError, ValueError, FileNotFoundError):
+        return
+
+
 def _record_mcp_rbac_decision(
     config: GuardConfig,
     target_rig: Optional[Path],
@@ -111,15 +152,17 @@ def _record_mcp_rbac_decision(
 ) -> None:
     if not config.audit_rbac:
         return
+    tool_key = tool_name if tool_name in TOOL_SPECS else "<unknown_tool>"
+    clean_role = (role or "default").strip() or "default"
+    role_key = clean_role if (clean_role == "default" or clean_role in config.role_tool_allowlists) else "<unknown_role>"
+    if decision == "deny":
+        _log_rbac_deny_worm(config, target_rig, tool_key, role_key, reason)
     rig_dir = target_rig if target_rig is not None else (config.root / ".stigmerig")
     if not rig_dir.is_dir() or _has_sentinel(rig_dir, config.sentinel_files):
         return
     stats_path = rig_dir / "mcp_rbac_stats.json"
-    if _is_link_safe(stats_path) or _is_link_safe(rig_dir):
+    if is_reparse_or_junction(stats_path) or is_reparse_or_junction(rig_dir):
         return
-    tool_key = tool_name if tool_name in TOOL_SPECS else "<unknown_tool>"
-    clean_role = (role or "default").strip() or "default"
-    role_key = clean_role if (clean_role == "default" or clean_role in config.role_tool_allowlists) else "<unknown_role>"
     with _RBAC_LOCK:
         data = _load_existing_rbac_stats(stats_path)
         _bump_rbac_counters(data, tool_key, role_key, decision, reason)
@@ -666,7 +709,11 @@ def _authorize_and_build_argv(
     tool_name, spec, raw_rig, role = call_info
     allowed, reason = evaluate_tool_access(config, tool_name, role=role)
     if not allowed:
-        _record_mcp_rbac_decision(config, None, tool_name, role, "deny", reason)
+        try:
+            audit_rig: Optional[Path] = resolve_safe_rig_dir(config, raw_rig)
+        except (AirgapViolation, KeyError, TypeError, ValueError):
+            audit_rig = None
+        _record_mcp_rbac_decision(config, audit_rig, tool_name, role, "deny", reason)
         try:
             validate_tool_access(config, tool_name, role=role)
         except AirgapViolation as exc:
@@ -690,40 +737,103 @@ def _authorize_and_build_argv(
     return resolved_rig, argv, None
 
 
-def _execute_tool_call(
+def _resolve_compact_call(
+    req_id: Any,
+    tool_name: str,
+    arguments: Mapping[str, Any],
+) -> tuple[Optional[str], Optional[Mapping[str, Any]], Optional[dict[str, Any]]]:
+    if tool_name not in COMPACT_TOOL_MAP:
+        return None, None, _jsonrpc_error(req_id, -32602, f"Unknown compact tool: {tool_name}")
+    extra_keys = set(arguments.keys()) - {"action", "args", "rig_dir"}
+    if extra_keys:
+        return None, None, _jsonrpc_error(req_id, -32602, f"Unexpected compact argument(s): {', '.join(sorted(extra_keys))}")
+    try:
+        target_tool = resolve_compact_tool_action(tool_name, arguments.get("action"))
+    except ValueError as exc:
+        return None, None, _jsonrpc_error(req_id, -32602, str(exc))
+    raw_inner = arguments.get("args")
+    if raw_inner is None:
+        inner: dict[str, Any] = {}
+    elif isinstance(raw_inner, Mapping):
+        inner = dict(raw_inner)
+    else:
+        return None, None, _jsonrpc_error(req_id, -32602, "compact 'args' must be an object")
+    if "rig_dir" in arguments and "rig_dir" not in inner:
+        inner["rig_dir"] = arguments["rig_dir"]
+    return target_tool, inner, None
+
+
+@dataclass(frozen=True)
+class _CallContext:
+    """Execution parameters for a single MCP tools/call invocation."""
+
+    session_id: str
+    default_timeout: int
+    runner: Optional[Callable[..., subprocess.CompletedProcess[str]]] = None
+    surface: str = "full"
+
+
+def _prepare_tool_call(
     req_id: Any,
     params: Any,
-    config: GuardConfig,
-    *,
-    session_id: str,
-    default_timeout: int,
-    runner: Optional[Callable[..., subprocess.CompletedProcess[str]]],
-) -> dict[str, Any]:
-    """Validate, contain, and run a single typed MCP tools/call request."""
+    surface: str,
+) -> tuple[Optional[str], Optional[Mapping[str, Any]], Optional[dict[str, Any]]]:
     if not isinstance(params, Mapping) or not isinstance(params.get("name"), str):
-        return _jsonrpc_error(req_id, -32602, "tools/call requires string 'name'")
-    tool_name = params["name"]
-    spec = TOOL_SPECS.get(tool_name)
-    if spec is None:
-        return _jsonrpc_error(req_id, -32602, f"Unknown tool: {tool_name}")
-
+        return None, None, _jsonrpc_error(req_id, -32602, "tools/call requires string 'name'")
+    raw_tool_name = params["name"]
     arguments = params.get("arguments")
     if arguments is None:
         arguments = {}
     if not isinstance(arguments, Mapping):
-        return _jsonrpc_error(req_id, -32602, "tools/call 'arguments' must be an object")
+        return None, None, _jsonrpc_error(req_id, -32602, "tools/call 'arguments' must be an object")
+    if surface == "compact":
+        return _resolve_compact_call(req_id, raw_tool_name, arguments)
+    return raw_tool_name, arguments, None
+
+
+def _execute_tool_call(
+    req_id: Any,
+    params: Any,
+    config: GuardConfig,
+    ctx: _CallContext,
+) -> dict[str, Any]:
+    """Validate, contain, and run a single typed MCP tools/call request."""
+    _validate_surface(ctx.surface)
+    tool_name, arguments, prep_err = _prepare_tool_call(req_id, params, ctx.surface)
+    if prep_err is not None or tool_name is None or arguments is None:
+        return prep_err or _jsonrpc_error(req_id, -32602, "Invalid tool call")
+
+    spec = TOOL_SPECS.get(tool_name)
+    if spec is None:
+        return _jsonrpc_error(req_id, -32602, f"Unknown tool: {tool_name}")
 
     raw_rig = arguments.get("rig_dir", ".stigmerig")
     if not isinstance(raw_rig, str):
         return _jsonrpc_error(req_id, -32602, "'rig_dir' must be a string")
 
     role = os.environ.get("STIGMERIG_MCP_ROLE") or None
-    resolved_rig, argv, err = _authorize_and_build_argv(config, req_id, (tool_name, spec, raw_rig, role), arguments, session_id)
+    resolved_rig, argv, err = _authorize_and_build_argv(
+        config, req_id, (tool_name, spec, raw_rig, role), arguments, ctx.session_id
+    )
     if err is not None or resolved_rig is None or argv is None:
         return err or _jsonrpc_error(req_id, -32602, "Authorization failed")
-    if runner is None and tool_name in _INPROCESS_TOOLS:
-        return _jsonrpc_result(req_id, _dispatch_inprocess(tool_name, arguments, resolved_rig, session_id))
-    return _run_subprocess_tool(req_id, argv, resolved_rig.parent, max(default_timeout, spec.timeout_sec), runner)
+    if ctx.runner is None and tool_name in _INPROCESS_TOOLS:
+        return _jsonrpc_result(req_id, _dispatch_inprocess(tool_name, arguments, resolved_rig, ctx.session_id))
+    return _run_subprocess_tool(req_id, argv, resolved_rig.parent, max(ctx.default_timeout, spec.timeout_sec), ctx.runner)
+
+
+def _handle_tools_list(req_id: Any, config: GuardConfig, surface: str) -> dict[str, Any]:
+    """Return MCP tools/list entries filtered by active role and surface."""
+    role = os.environ.get("STIGMERIG_MCP_ROLE") or None
+
+    def _is_allowed(name: str) -> bool:
+        return evaluate_tool_access(config, name, role=role)[0]
+
+    if surface == "compact":
+        tools = list_compact_tool_definitions(allowed_predicate=_is_allowed)
+    else:
+        tools = [t for t in list_tool_definitions() if _is_allowed(t["name"])]
+    return _jsonrpc_result(req_id, {"tools": tools})
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -741,8 +851,10 @@ def handle_jsonrpc_message(
     session_id: str,
     default_timeout: int = 30,
     runner: Optional[Callable[..., subprocess.CompletedProcess[str]]] = None,
+    surface: str = "full",
 ) -> Optional[dict[str, Any]]:
     """Parse and dispatch one JSON-RPC 2.0 request line; return None for notifications."""
+    _validate_surface(surface)
     try:
         msg = json.loads(raw_line, parse_constant=_reject_json_constant)
     except (json.JSONDecodeError, ValueError) as exc:
@@ -774,16 +886,15 @@ def handle_jsonrpc_message(
     if method == "ping":
         return _jsonrpc_result(req_id, {})
     if method == "tools/list":
-        return _jsonrpc_result(req_id, {"tools": list_tool_definitions()})
+        return _handle_tools_list(req_id, config, surface)
     if method == "tools/call":
-        return _execute_tool_call(
-            req_id,
-            msg.get("params"),
-            config,
+        ctx = _CallContext(
             session_id=session_id,
             default_timeout=default_timeout,
             runner=runner,
+            surface=surface,
         )
+        return _execute_tool_call(req_id, msg.get("params"), config, ctx)
     return _jsonrpc_error(req_id, -32601, f"Method not found: {method}")
 
 
@@ -821,11 +932,13 @@ def run_stdio_server(
     config: GuardConfig,
     *,
     default_timeout: int = 30,
+    surface: str = "full",
     stdin: Any = None,
     stdout: Any = None,
     stderr: Any = None,
 ) -> int:
     """Run line-delimited JSON-RPC 2.0 MCP loop over stdio until EOF."""
+    _validate_surface(surface)
     in_stream = getattr(sys.stdin, "buffer", sys.stdin) if stdin is None else stdin
     out_stream = sys.stdout if stdout is None else stdout
     err_stream = sys.stderr if stderr is None else stderr
@@ -853,6 +966,7 @@ def run_stdio_server(
                 config,
                 session_id=session_id,
                 default_timeout=default_timeout,
+                surface=surface,
             )
         except Exception as exc:  # pragma: no cover - defensive loop guard
             print(f"[stigmerig-mcp] Internal error: {exc}", file=err_stream, flush=True)
@@ -867,10 +981,11 @@ def run_mcp_command(args: argparse.Namespace) -> int:
     root = getattr(args, "root", ".")
     allow_rigs = getattr(args, "allow_rig", None) or ()
     timeout = int(getattr(args, "timeout", 30))
+    surface = _validate_surface(str(getattr(args, "surface", "full")))
     if timeout <= 0:
         raise ValueError("--timeout must be a positive integer")
     config = load_guard_config(root, allow_rigs=allow_rigs)
-    return run_stdio_server(config, default_timeout=timeout)
+    return run_stdio_server(config, default_timeout=timeout, surface=surface)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -879,6 +994,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--root", default=".", help="Containment root directory")
     parser.add_argument("--allow-rig", action="append", default=None, help="Repeatable allowed relative rig_dir")
     parser.add_argument("--timeout", type=int, default=30, help="Default subprocess timeout in seconds")
+    parser.add_argument("--surface", choices=VALID_SURFACES, default="full", help="Tool exposure surface (full or compact 4-router)")
     args = parser.parse_args(argv)
     return run_mcp_command(args)
 

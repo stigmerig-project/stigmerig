@@ -67,7 +67,7 @@ GUIDE_TOPICS: Dict[str, Dict[str, Any]] = {
     "telemetry": {
         "summary": "Export handoff diagrams, Anti-DMV metrics, RBAC stats, governance bundle, OTel spans, and bands.",
         "commands": ["stigmerig telemetry sequence", "stigmerig telemetry metrics --json", "stigmerig telemetry rbac --json", "stigmerig telemetry rbac --strict --json", "stigmerig telemetry bundle --json", "stigmerig telemetry bundle --manifest --json", "stigmerig telemetry bundle --verify-manifest <file> --json", "stigmerig telemetry bundle --verify-manifest <m> --min-entries <n> --json", "stigmerig telemetry bundle --verify-bundle <file> --json", "stigmerig telemetry bundle --verify-bundle <b> --min-entries <n> --json", "stigmerig telemetry bundle --verify-bundle <b> --verify-manifest <m> --json", "stigmerig telemetry bundle --verify-bundle <b> --verify-manifest <m> --min-entries <n> --json", "stigmerig telemetry bands --json", "stigmerig telemetry friction --json", "stigmerig telemetry budget --json", "stigmerig telemetry budget --strict --json", "stigmerig telemetry otel --include-governance"],
-        "flags": ["--task", "--limit", "--archive", "--raw", "--include-governance", "--manifest", "--verify-manifest", "--verify-bundle", "--min-entries", "--output", "--strict", "--json"],
+        "flags": ["--task", "--limit", "--archive", "--raw", "--include-durations", "--include-governance", "--manifest", "--verify-manifest", "--verify-bundle", "--min-entries", "--output", "--strict", "--json"],
         "exit_codes": {"0": "Telemetry exported or bundle/manifest verified", "1": "Database error, digest mismatch, below min-entries, invalid input, RBAC deny > 0 with --strict, or budget downgrade with --strict", "2": "Budget halt circuit breaker fired"},
         "json_keys": ["verify_only_ratio", "dmv_alert", "rework_rate", "control_bands", "token_usage", "budget_status", "strict", "mcp_rbac", "deny_rate", "top_denied_tools", "bundle_type", "content_sha256", "bundle_sha256", "audit_entries", "min_entries", "min_entries_ok", "verified"],
     },
@@ -161,7 +161,7 @@ GUIDE_TOPICS: Dict[str, Dict[str, Any]] = {
     "press": {
         "summary": "Render three-tier and federated progress digests.",
         "commands": ["stigmerig press --scope front_page --limit 4 --format markdown", "stigmerig press --scope journal --id <EPIC-ID>", "stigmerig press --federate <rig_dir> --limit 4", "stigmerig press --federate <rig_dir> --strict", "stigmerig press --federate <rig_dir> --snapshot --strict --min-repos 2 --json", "stigmerig press --federate <rig_dir> --json --output <file>"],
-        "flags": ["--scope", "--id", "--format", "--limit", "--federate", "--strict", "--snapshot", "--min-repos", "--json", "--output"],
+        "flags": ["--scope", "--id", "--format", "--limit", "--include-markdown", "--include-posts", "--federate", "--strict", "--snapshot", "--min-repos", "--json", "--output"],
         "exit_codes": {"0": "Digest rendered", "1": "Target not found, invalid arguments, skipped repo, min-repos breach, or federated policy/budget/audit failure with --strict", "2": "Empty or invalid federated snapshot with --snapshot --strict"},
         "json_keys": ["schema_version", "snapshot_schema", "snapshot_digest", "tier", "repo_id", "headline_counts", "policy_status", "budget_status", "mcp_rbac_deny", "journals", "top_epics", "skipped_repos", "cowan_chunks"],
     },
@@ -194,7 +194,9 @@ def _load_guide_policy(rig_dir: Optional[Path | str]) -> Dict[str, Any]:
     cfg: Dict[str, Any] = {}
     if cfg_path.is_file():
         try:
-            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            from stigmerig.safe_io import read_regular_nonlink_json
+
+            raw = read_regular_nonlink_json(cfg_path)
         except (OSError, ValueError) as exc:
             raise ValueError(f"Invalid rig.json in {resolved}: {exc}") from exc
         if not isinstance(raw, dict):
@@ -226,6 +228,14 @@ def _load_guide_policy(rig_dir: Optional[Path | str]) -> Dict[str, Any]:
     }
 
 
+_L1_GOLDEN_PATH: tuple[str, ...] = (
+    "stigmerig task claim --next --agent <name> — Claim top unblocked task",
+    "stigmerig gate --changed --json — Verify secrets, traps, health, test-lock",
+    "stigmerig task review --id <ID> / done — Verify & close with --evidence",
+    "stigmerig refocus — Compact post-compaction queue anchor",
+)
+
+
 def _render_l1_markdown(policy: Dict[str, Any]) -> str:
     """Render 4-verb Golden Path L1 guide strictly under 250 tokens."""
     tags = ", ".join(policy["high_friction_tags"]) or "none"
@@ -233,10 +243,7 @@ def _render_l1_markdown(policy: Dict[str, Any]) -> str:
     lines = [
         "# StigmeRig L1 Golden Path",
         "",
-        "1. `stigmerig task claim --next --agent <name>` — Claim top unblocked task",
-        "2. `stigmerig gate --changed --json` — Verify secrets, traps, health, test-lock",
-        "3. `stigmerig task review --id <ID>` / `done` — Verify & close with `--evidence`",
-        "4. `stigmerig refocus` — Compact post-compaction queue anchor",
+        *[f"{idx}. `{step.split(' — ')[0]}` — {step.split(' — ')[1]}" for idx, step in enumerate(_L1_GOLDEN_PATH, 1)],
         "",
         f"Topics (`--topic <name>`): {topic_list}",
         f"Policy: plans={policy['plans_dir']}, retros={policy['retros_dir']}, "
@@ -284,7 +291,17 @@ def render_guide(
     if tier_norm != "L1":
         raise ValueError(f"Unsupported guide tier {tier!r}; supported: L1")
     if as_json:
-        return json.dumps({"ok": True, "tier": "L1", "topics": GUIDE_TOPICS, "policy": policy}, indent=2)
+        topic_summaries = [{"name": k, "summary": v["summary"]} for k, v in GUIDE_TOPICS.items()]
+        return json.dumps(
+            {
+                "ok": True,
+                "tier": "L1",
+                "golden_path": list(_L1_GOLDEN_PATH),
+                "topics": topic_summaries,
+                "policy": policy,
+            },
+            indent=2,
+        )
     return _render_l1_markdown(policy)
 
 

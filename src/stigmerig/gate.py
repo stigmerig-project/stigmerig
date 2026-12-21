@@ -217,8 +217,10 @@ def _load_promoted_traps(regs: Sequence[Path]) -> List[Dict[str, Any]]:
     by_id: Dict[str, Dict[str, Any]] = {}
     for reg_p in regs:
         try:
-            raw = json.loads(reg_p.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            from stigmerig.safe_io import read_regular_nonlink_json_value
+
+            raw = read_regular_nonlink_json_value(reg_p)
+        except (OSError, ValueError):
             continue
         rows = raw.get("traps", raw) if isinstance(raw, dict) else raw
         if not isinstance(rows, list):
@@ -817,7 +819,9 @@ def _read_cached_gate_receipt(
     if not cache_path.is_file() or _is_link_or_junction(cache_path):
         return None
     try:
-        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        from stigmerig.safe_io import read_regular_nonlink_json
+
+        raw = read_regular_nonlink_json(cache_path)
     except (OSError, ValueError):
         return None
     if not isinstance(raw, dict):
