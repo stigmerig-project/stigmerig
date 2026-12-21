@@ -9,12 +9,20 @@ from pathlib import Path
 STIG_ROOT = Path(__file__).resolve().parent.parent
 EXPECTED_IDS = {
     "TRAP-APP-001": "promoted",
-    "TRAP-APP-002": "candidate",
+    "TRAP-APP-002": "promoted",
     "TRAP-APP-003": "promoted",
     "TRAP-APP-004": "promoted",
     "TRAP-STIG-003": "promoted",
     "TRAP-STIG-004": "promoted",
+    "TRAP-STIG-005": "promoted",
 }
+
+
+def _active_registries() -> list[str]:
+    registries = ["stigmerig.traps.json"]
+    if (STIG_ROOT / ".stigmerig/traps.json").is_file():
+        registries.append(".stigmerig/traps.json")
+    return registries
 
 
 def _load_traps(path: Path) -> dict[str, dict]:
@@ -23,7 +31,7 @@ def _load_traps(path: Path) -> dict[str, dict]:
 
 
 def test_both_registries_carry_expected_traps_and_statuses() -> None:
-    for rel in ("stigmerig.traps.json", ".stigmerig/traps.json"):
+    for rel in _active_registries():
         traps = _load_traps(STIG_ROOT / rel)
         for tid, status in EXPECTED_IDS.items():
             assert tid in traps, f"{tid} missing from {rel}"
@@ -34,7 +42,7 @@ def test_both_registries_carry_expected_traps_and_statuses() -> None:
 
 
 def test_all_trap_positive_and_negative_fixtures_match_contract() -> None:
-    for rel in ("stigmerig.traps.json", ".stigmerig/traps.json"):
+    for rel in _active_registries():
         traps = _load_traps(STIG_ROOT / rel)
         for tid in EXPECTED_IDS:
             entry = traps[tid]

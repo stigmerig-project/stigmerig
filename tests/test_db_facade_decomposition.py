@@ -81,12 +81,12 @@ def test_db_schema_preserves_genesis_hash_trigger_ddl(tmp_path: Path) -> None:
 
     schema_src = (SRC_DIR / "db_schema.py").read_text(encoding="utf-8")
     assert "verify_hash_chain" in schema_src
-    assert "{GENESIS_HASH}" in schema_src
+    assert "GENESIS_HASH" in schema_src
 
     db = db_mod.StigmeRigDB(rig_dir=tmp_path / ".stigmerig")
     db.init_rig(scaffold_icm=False)
     with db.get_audit_conn() as conn:
         row = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='trigger' AND name='verify_hash_chain'"
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='verify_hash_chain'"
         ).fetchone()
-    assert row is not None
+    assert row is not None and db_mod.GENESIS_HASH in row[0]

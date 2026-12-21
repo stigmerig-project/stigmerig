@@ -88,7 +88,7 @@ def test_compliance_js_static_invariants_and_served_with_csp(tmp_path: Path) -> 
         assert "script-src 'self'" in csp
         assert hdrs.get("x-content-type-options") == "nosniff"
         assert hdrs.get("x-frame-options") == "DENY"
-        assert body.decode("utf-8") == raw_js
+        assert body == compliance_path.read_bytes()
     finally:
         _stop_ui(srv, thr)
 

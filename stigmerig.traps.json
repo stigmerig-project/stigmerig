@@ -130,7 +130,8 @@
         "stigmerig:starter-pack:appsec"
       ],
       "occurrences": 1,
-      "status": "candidate",
+      "status": "promoted",
+      "promoted_at": "2026-12-20",
       "match_mode": "line",
       "target_globs": [
         "**/*.py",
@@ -269,6 +270,30 @@
       "fixtures": {
         "positive": "raw = (rig_dir / \"rig.json\").read_text(encoding=\"utf-8\")",
         "negative": "cfg = read_regular_nonlink_json(rig_dir / \"rig.json\")"
+      }
+    },
+    {
+      "trap_id": "TRAP-STIG-005",
+      "domain": "security-io",
+      "title": "Raw json.loads(read_text) Bypass",
+      "trigger_pattern": "json\\.loads\\([^\\n]*\\.read_text\\(",
+      "forbidden_claim_or_action": "Using json.loads(...read_text()) in src/stigmerig instead of safe_io.read_regular_nonlink_json().",
+      "remediation_atom": "Replace raw json.loads(path.read_text()) with safe_io.read_regular_nonlink_json() or read_regular_nonlink_json_value().",
+      "source_trace": "stigmerig:v0.9.0:TASK-1959",
+      "source_traces": [
+        "stigmerig:v0.9.0:TASK-1959"
+      ],
+      "occurrences": 1,
+      "status": "promoted",
+      "promoted_at": "2026-12-20",
+      "match_mode": "line",
+      "target_globs": [
+        "src/stigmerig/**/*.py",
+        "!tests/**"
+      ],
+      "fixtures": {
+        "positive": "json.loads(p.read_text(encoding='utf-8'))",
+        "negative": "read_regular_nonlink_json(p)"
       }
     }
   ]

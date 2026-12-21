@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 from html.parser import HTMLParser
@@ -479,9 +480,12 @@ def test_cli_telemetry_rbac_uninitialized_corrupt_populated_and_path_styles(
     }
 
     posix_abs = pop_dir.as_posix()
-    win_abs = str(pop_dir).replace("/", "\\")
+    rig_args = [posix_abs, "sub/.stigmerig"]
+    if os.name == "nt":
+        win_abs = str(pop_dir).replace("/", "\\")
+        rig_args.extend([win_abs, "sub\\.stigmerig"])
     monkeypatch.chdir(tmp_path)
-    for rig_arg in (posix_abs, win_abs, "sub/.stigmerig", "sub\\.stigmerig"):
+    for rig_arg in rig_args:
         assert cli.main(["--rig-dir", rig_arg, "telemetry", "rbac", "--json"]) == 0
         assert json.loads(capsys.readouterr().out) == expected_pop
         assert cli.main(["--rig-dir", rig_arg, "telemetry", "rbac"]) == 0

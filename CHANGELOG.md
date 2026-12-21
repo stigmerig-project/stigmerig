@@ -3,6 +3,15 @@
 All notable public changes to StigmeRig are documented in this file.
 This project uses Semantic Versioning and keeps zero runtime dependencies (`dependencies = []`).
 
+## [0.9.1] - 2026-12-21
+
+### Fixed
+
+- **Public Trap Registry Sync (`stigmerig.traps.json`, `tests/test_appsec_prereview_traps.py`):** Synced `TRAP-APP-002` (`promoted`) and `TRAP-STIG-005` (`promoted`) into `stigmerig.traps.json`, and updated `_active_registries()` so clean-room exports check the public registry while dev checkouts verify both registries.
+- **Python 3.10–3.12 Compatibility (`tests/test_versioning_core.py`):** Replaced Python 3.13+ `Path.read_text(newline="")` with `Path.read_bytes().decode("utf-8")` when asserting CRLF preservation.
+- **Cross-Platform CI Test Fixes (`tests/test_cycle35_hardening.py`, `tests/test_telemetry_rbac_and_badge.py`, `tests/test_ui_compliance_panel.py`):** Used mixed-case `NormCase_Inv` with POSIX-safe path aliasing in `audit_read_cache`, gated Windows backslash CLI path checks on `os.name == "nt"`, and compared raw HTTP response bytes against `compliance_path.read_bytes()` under CRLF checkouts.
+- **Schema DDL Test Alignment (`tests/test_db_facade_decomposition.py`):** Updated `test_db_schema_preserves_genesis_hash_trigger_ddl` to match the Phase 2 `TRAP-APP-002`-clean concatenation and assert `GENESIS_HASH` directly inside SQLite's `verify_hash_chain` trigger SQL.
+
 ## [0.9.0] - 2026-12-20
 
 ### Added

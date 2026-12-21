@@ -253,7 +253,7 @@ def test_audit_read_cache_normcase_keys_and_log_audit_invalidation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """audit_read_cache normalizes keys with os.path.normcase and log_audit invalidates cached snapshot."""
-    rig = _make_rig(tmp_path, "normcase_inv", entries=2)
+    rig = _make_rig(tmp_path, "NormCase_Inv", entries=2)
     monkeypatch.setattr(db_helpers.os.path, "normcase", str.lower)
     read_calls = [0]
     orig_read = db_helpers.read_audit_snapshot_readonly
@@ -264,10 +264,12 @@ def test_audit_read_cache_normcase_keys_and_log_audit_invalidation(
 
     monkeypatch.setattr(db_helpers, "read_audit_snapshot_readonly", _spy_read)
     upper_rig = Path(str(rig.rig_dir).upper())
+    alt_rig = upper_rig if (upper_rig / "audit.db").is_file() else (rig.rig_dir / ".")
     expected_key = os.path.normcase(str(rig.rig_dir.resolve()))
+    assert expected_key == str(rig.rig_dir.resolve()).lower()
 
     with db_helpers.audit_read_cache():
-        snap1, ok1, _ = db_helpers.verify_audit_snapshot_readonly(upper_rig)
+        snap1, ok1, _ = db_helpers.verify_audit_snapshot_readonly(alt_rig)
         snap2, ok2, _ = db_helpers.verify_audit_snapshot_readonly(rig.rig_dir)
         assert ok1 and ok2 and snap1 is snap2 and read_calls[0] == 1
         assert list((db_helpers._AUDIT_READ_CACHE.get() or {}).keys()) == [expected_key]

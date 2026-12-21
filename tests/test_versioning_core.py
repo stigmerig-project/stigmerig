@@ -317,7 +317,7 @@ def test_security_path_and_toml_regressions(tmp_path: Path) -> None:
     tcfg = v.load_versioning_config({"versioning": {"targets": [{"path": "pyproject.toml", "format": "toml", "table": "project", "key": "version"}]}})
     assert tcfg is not None
     v.apply_staged_changes(v.stage_version_bump(tmp_path, tcfg, "0.8.1"))
-    out = toml_p.read_text(encoding="utf-8", newline="")
+    out = toml_p.read_bytes().decode("utf-8")
     assert "\r\r\n" not in out
     assert 'version = "0.8.1"\r\n' in out
     assert 'version = "9.9.9"\r\n' in out
