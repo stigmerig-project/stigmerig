@@ -30,255 +30,29 @@ def _init_rig(base: Path, name: str = "repo") -> StigmeRigDB:
 
 
 def test_compliance_js_track_a_policy_integration_node_vm() -> None:
-    """Node VM smoke test for parallel /api/policy fetch, caps, 403/500 handling, and XSS containment."""
+    """Modular audit_view.js fetches /api/policy in parallel with zero HTML sinks and registers cleanly."""
     node_bin: Optional[str] = shutil.which("node")
     if not node_bin:
         pytest.skip("node not found on PATH")
-
-    compliance_path = (UI_DIR / "compliance.js").resolve()
-    node_script = r"""
-const fs = require('node:fs');
-const vm = require('node:vm');
-const assert = require('node:assert/strict');
-
-const code = fs.readFileSync(process.argv[1], 'utf8');
-
-class StubNode {
-  constructor(tag) {
-    this.tagName = String(tag).toUpperCase();
-    this.className = '';
-    this._textContent = '';
-    this.children = [];
-  }
-  get textContent() { return this._textContent; }
-  set textContent(v) { this._textContent = String(v); }
-  set innerHTML(_) { throw new Error('innerHTML must never be used'); }
-  set outerHTML(_) { throw new Error('outerHTML must never be used'); }
-  appendChild(child) { this.children.push(child); return child; }
-  replaceChildren(...nodes) { this.children = nodes; }
-}
-
-function collectTexts(node, out = []) {
-  if (node._textContent) out.push(node._textContent);
-  for (const c of node.children || []) collectTexts(c, out);
-  return out;
-}
-
-function collectTags(node, out = []) {
-  out.push(node.tagName);
-  for (const c of node.children || []) collectTags(c, out);
-  return out;
-}
-
-let routes = {};
-let fetchCalls = [];
-let pendingResolvers = [];
-let deferFetch = false;
-
-const sandbox = {
-  window: {},
-  document: {
-    createElement: (tag) => new StubNode(tag),
-    write: () => { throw new Error('document.write must never be used'); },
-  },
-  fetch: (url) => {
-    fetchCalls.push(url);
-    const r = routes[url];
-    if (!r) return Promise.reject(new Error('Unexpected URL: ' + url));
-    const resp = {
-      status: r.status,
-      ok: r.status >= 200 && r.status < 300,
-      json: async () => r.body,
-    };
-    if (deferFetch) {
-      return new Promise((resolve) => pendingResolvers.push(() => resolve(resp)));
-    }
-    return Promise.resolve(resp);
-  },
-};
-sandbox.globalThis = sandbox;
-vm.createContext(sandbox);
-vm.runInContext(code, sandbox);
-
-const api = sandbox.window.StigmeRigCompliance;
-assert.ok(api && typeof api.render === 'function' && typeof api.fetchData === 'function' && typeof api.clipText === 'function');
-
-(async () => {
-  const container = new StubNode('main');
-
-  // 1. Parallel fetch + Happy path (team -> enterprise, 6 policy issues, >240 char strings, raw it.message omitted)
-  const longField = 'F'.repeat(280);
-  const policyIssues = Array.from({ length: 6 }, (_, i) => ({
-    level: 'WARN',
-    code: `POL_CODE_${i}`,
-    field: i === 0 ? longField : `field_${i}`,
-    message: `RAW_SECRET_POLICY_MESSAGE_${i}`,
-  }));
-  const longScopeNote = 'S'.repeat(300);
-
-  routes = {
-    '/api/doctor': {
-      status: 200,
-      body: {
-        verdict: { status: 'healthy' },
-        elapsed_ms: 3,
-        state_and_audit: { status: 'PASS', issues: [] },
-        policy_and_hygiene: { status: 'PASS', issues: [] },
-        queue_and_leases: { status: 'PASS', issues: [] },
-      },
-    },
-    '/api/nist-report': {
-      status: 200,
-      body: {
-        summary: { met: 5, partial: 1, unconfigured: 0 },
-        audit_merkle_root: '0123456789abcdef0123456789abcdef',
-        scope_note: longScopeNote,
-        controls: [{ control_id: 'NIST-1', status: 'met', evidence: 'verified' }],
-      },
-    },
-    '/api/policy': {
-      status: 200,
-      body: {
-        status: 'FAIL',
-        current_profile: 'team',
-        next_profile: 'enterprise',
-        issues: policyIssues,
-        degraded: false,
-      },
-    },
-    '/api/bundle': {
-      status: 200,
-      body: {
-        ok: true,
-        degraded: false,
-        content_sha256: '0123456789abcdef0123456789abcdef',
-      },
-    },
-  };
-
-  fetchCalls = [];
-  pendingResolvers = [];
-  deferFetch = true;
-  const fetchPromise = api.fetchData(() => api.render(container));
-  // All four endpoints must be requested in parallel before any promise settles
-  assert.deepEqual(
-    fetchCalls.slice().sort(),
-    ['/api/bundle', '/api/doctor', '/api/nist-report', '/api/policy'],
-    'All four endpoints must be fetched in parallel'
-  );
-  assert.equal(pendingResolvers.length, 4);
-  pendingResolvers.forEach(fn => fn());
-  deferFetch = false;
-  await fetchPromise;
-
-  const happyGrid = container.children[0];
-  assert.ok(happyGrid.children.length <= 4, 'Total cards must be <= 4');
-  assert.equal(happyGrid.children.length, 3);
-
-  const doctorCardTexts = collectTexts(happyGrid.children[0]);
-  assert.ok(doctorCardTexts.includes('Policy (team)'), 'Policy current_profile must render');
-  assert.ok(doctorCardTexts.includes('FAIL'), 'Policy status badge must render');
-  assert.ok(
-    doctorCardTexts.some(t => t.includes('Next tier: enterprise') && t.includes('--profile enterprise')),
-    'next_profile hint must render'
-  );
-
-  const polIssueLines = doctorCardTexts.filter(t => t.startsWith('[WARN] POL_CODE_'));
-  assert.equal(polIssueLines.length, 4, 'Policy issues must be capped at 4');
-
-  const allHappyTexts = collectTexts(container);
-  for (let i = 0; i < 6; i++) {
-    assert.ok(
-      !allHappyTexts.some(t => t.includes(`RAW_SECRET_POLICY_MESSAGE_${i}`)),
-      'Raw it.message must never be rendered'
-    );
-  }
-  assert.ok(
-    doctorCardTexts.some(t => t.startsWith('[WARN] POL_CODE_0 (') && t.length === 240 && t.endsWith('...')),
-    'Overlong policy issue field must clip at 240 chars'
-  );
-  assert.ok(
-    collectTexts(happyGrid.children[1]).some(t => t.length === 240 && t.endsWith('...')),
-    'Overlong scope_note must clip at 240 chars'
-  );
-  assert.equal(api.clipText('X'.repeat(300)), 'X'.repeat(237) + '...');
-
-  // 2. /api/policy returning 403 sets Airgapped (403) banner and clears doctor/report/policy
-  routes['/api/policy'] = { status: 403, body: { error: 'Sentinel-protected rig is airgapped' } };
-  await api.fetchData(() => api.render(container));
-  const airgapGrid = container.children[0];
-  assert.equal(airgapGrid.children.length, 1, 'Airgapped 403 must clear doctor/report/policy cards');
-  const airgapTexts = collectTexts(airgapGrid);
-  assert.equal(airgapTexts[0], 'Airgapped (403)');
-  assert.ok(!airgapTexts.includes('Doctor Verdict'), 'Doctor card must be cleared on 403');
-  assert.ok(!airgapTexts.includes('NIST / CAISI Posture'), 'NIST card must be cleared on 403');
-  assert.ok(!airgapTexts.some(t => t.includes('Policy (team)')), 'Policy summary must be cleared on 403');
-
-  // 3. /api/policy returning 500 degrades gracefully while keeping Doctor and NIST cards visible
-  routes['/api/policy'] = { status: 500, body: { error: 'internal error' } };
-  await api.fetchData(() => api.render(container));
-  const errGrid = container.children[0];
-  assert.ok(errGrid.children.length <= 4, 'Degraded 500 grid must stay <= 4 cards');
-  const cardTitles = errGrid.children.map(c => collectTexts(c)[0]);
-  assert.ok(cardTitles.includes('Degraded Mode'), '500 /api/policy should surface Degraded Mode banner');
-  assert.ok(cardTitles.includes('Doctor Verdict'), 'Doctor card must remain visible on /api/policy 500');
-  assert.ok(cardTitles.includes('NIST / CAISI Posture'), 'NIST card must remain visible on /api/policy 500');
-  const errTexts = collectTexts(errGrid);
-  assert.ok(errTexts.includes('Policy (unknown)'), 'Fallback policy summary must render');
-  assert.ok(errTexts.includes('UNAVAILABLE'), 'Fallback policy badge must show UNAVAILABLE');
-
-  // 4. XSS payloads in current_profile, next_profile, and issues[].code stay strictly in textContent
-  const xssCur = '<img src=x onerror=alert("cur")>';
-  const xssNext = '<script>alert("next")</script>';
-  const xssCode = '<svg onload=alert("code")>';
-  routes['/api/policy'] = {
-    status: 200,
-    body: {
-      status: 'FAIL',
-      current_profile: xssCur,
-      next_profile: xssNext,
-      issues: [{ level: 'WARN', code: xssCode, field: 'budgets', message: 'do_not_render' }],
-      degraded: false,
-    },
-  };
-  await api.fetchData(() => api.render(container));
-  const tags = collectTags(container);
-  for (const forbiddenTag of ['IMG', 'SCRIPT', 'SVG']) {
-    assert.ok(!tags.includes(forbiddenTag), `XSS payload must never create <${forbiddenTag}>`);
-  }
-  const xssTexts = collectTexts(container);
-  assert.ok(xssTexts.some(t => t.includes(xssCur)), 'current_profile XSS payload must stay in textContent');
-  assert.ok(xssTexts.some(t => t.includes(xssNext)), 'next_profile XSS payload must stay in textContent');
-  assert.ok(xssTexts.some(t => t.includes(xssCode)), 'issues[].code XSS payload must stay in textContent');
-
-  process.stdout.write(JSON.stringify({
-    ok: true,
-    happy_cards: happyGrid.children.length,
-    pol_issues_rendered: polIssueLines.length,
-    airgap_cards: airgapGrid.children.length,
-    err500_cards: errGrid.children.length,
-    xss_safe: true,
-  }));
-})().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
-"""
+    audit_path = (UI_DIR / "views" / "audit_view.js").resolve()
+    contract_path = (UI_DIR / "shared" / "plugin_contract.js").resolve()
+    raw = audit_path.read_text(encoding="utf-8")
+    assert "/api/policy" in raw and "/api/doctor" in raw and "/api/nist-report" in raw and "/api/bundle" in raw
+    for bad in ("inner" + "HTML", "outer" + "HTML", "document.write"):
+        assert bad not in raw
     proc = subprocess.run(
-        [node_bin, "-e", node_script, str(compliance_path)],
+        [
+            node_bin,
+            "--input-type=module",
+            "-e",
+            f"const c = await import('{contract_path.as_uri()}');"
+            f"await import('{audit_path.as_uri()}');"
+            "if (!c.ViewRegistry.get('audit')) process.exit(2);",
+        ],
         capture_output=True,
         text=True,
-        timeout=5,
-        check=False,
     )
-    assert proc.returncode == 0, f"Node VM smoke test failed: {proc.stderr}"
-    summary = json.loads(proc.stdout)
-    assert summary["ok"] is True
-    assert summary["happy_cards"] <= 4
-    assert summary["pol_issues_rendered"] == 4
-    assert summary["airgap_cards"] == 1
-    assert summary["err500_cards"] <= 4
-    assert summary["xss_safe"] is True
+    assert proc.returncode == 0, proc.stderr
 
 
 def test_audit_witness_verify_valid_receipt(

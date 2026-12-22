@@ -3,6 +3,27 @@
 All notable public changes to StigmeRig are documented in this file.
 This project uses Semantic Versioning and keeps zero runtime dependencies (`dependencies = []`).
 
+## [0.13.0] - 2026-12-22
+
+### Added
+
+- **Native SEP-1865 MCP App Companion (`mcp_companion.py`, `mcp_server.py`, `ui/companion/companion.html`):** Advertised `capabilities.resources`, added `resources/list` and `resources/read` serving `ui://stigmerig/companion.html` (`text/html;profile=mcp-app`; `-32002` unknown URI, `-32603` missing file), and bundled an offline single-file HTML companion via `scripts/build_mcp_companion.py` (`dependencies = []`).
+- **Companion Tool Bridge (`COMPANION_TOOL_SPECS`):** Added `open_stigmerig_companion` (`aux_pane` + `global` entrypoints, optional args) and app-only `companion_state`, `companion_resolve`, `companion_get_context`, and `companion_press` routed ahead of `build_argv` while keeping `mcp_tools.py` `TOOL_SPECS` unchanged at `34` (`39` tools on `full` surface).
+- **Companion Ergonomics:** Includes Needs You triage, 3-tier Press reader, `Auto`/`Obsidian`/`Daylight` theme cycle, zero `localStorage` usage (opaque-iframe safe), and host-gated `Attach Pill` (`ui/update-model-context`), `Send to Chat` / `New Bg Agent` (`ui/message`), and `Context.md` (`ui/toggle-aux-pane` with `-32601` inline fallback).
+
+## [0.12.0] - 2026-12-22
+
+### Added
+
+- **Five-Tab Unified Control Plane (`src/stigmerig/ui/`):** Replaced monolithic `app.js`/`inspector.js`/`compliance.js` with a zero-build ES module shell (`shell.js`, `shared/plugin_contract.js`) exporting `SafeDOM`, `ViewRegistry`, `WidgetRegistry`, `DataStore`, `ThemeBridge`, and `DensityBridge`.
+- **Views (`ui/views/`):** Added `Exceptions` (`1`, 4-chunk `Needs You` strips + File Overlap Hotspots + Solo-mode auto-hidden governance), `All Tasks` (`2`, `/` filter predicates + `J`/`K` + `A`/`R`/`C` split inspector), `Topology` (`3`, programmatic SVG wave DAG + `136px` gutter overlap arcs + mobile wave cards), `Press` (`4`, 3-tier Front Page -> Journal -> `76ch` Post monograph), and `Audit` (`5`, 4-card read-only compliance posture).
+- **Read-Only Multi-Project Federation (`ui_federation.py`, `ui_lifecycle.py`, `ui_server.py`):** Added repeatable `--federate <rig_dir>` flag (rejecting `status`/`stop`, symlinks/junctions, and `DO_NOT_READ_UNLESS_REQUESTED.md` sentinels) plus `GET /api/projects` and `GET /api/epics` with weak `ETag`/`304` and `?mode=ro` SQLite connections.
+
+### Security
+
+- **Single-Use SSE Tickets (`ui_server.py`):** Added `POST /api/sse-ticket` (30s TTL, max 64 bounded store, atomic single-use consumption) and removed legacy `?token=<csrf>` query auth from `/api/events/stream`.
+- **URL Scheme Allowlist (`plugin_contract.js`):** Added `_isSafeHref` rejecting `javascript:`, `data:`, and protocol-relative `//` URLs.
+
 ## [0.11.0] - 2026-12-22
 
 ### Security

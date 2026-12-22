@@ -235,7 +235,20 @@ def test_ui_server_get_endpoints_headers_and_static_csp(tmp_path: Path) -> None:
         st, _, body = _http_req(port, "GET", "/api/telemetry/summary")
         assert st == 200 and json.loads(body)["active_wip"] == 1
 
-        st, hdrs, body = _http_req(port, "GET", f"/api/events/stream?once=1&token={sess['csrf_token']}")
+        st_tk, _, tk_raw = _http_req(
+            port,
+            "POST",
+            "/api/sse-ticket",
+            body=b"{}",
+            headers={
+                "Origin": f"http://127.0.0.1:{port}",
+                "Content-Type": "application/json",
+                "X-CSRF-Token": sess["csrf_token"],
+            },
+        )
+        assert st_tk == 200
+        ticket = json.loads(tk_raw)["ticket"]
+        st, hdrs, body = _http_req(port, "GET", f"/api/events/stream?once=1&ticket={ticket}")
         assert st == 200 and "text/event-stream" in hdrs.get("content-type", "")
         text_sse = body.decode("utf-8")
         assert text_sse.startswith("event: sync\ndata: ") and text_sse.endswith("\n\n")
@@ -500,15 +513,31 @@ def test_v030_s1_01_sse_token_slots_and_cross_site_fetch_guard(tmp_path: Path) -
 
         for _ in range(ui_server._MAX_SSE_CLIENTS + 2):
             assert _http_req(port, "GET", "/api/events/stream?once=1")[0] == 403
-            assert _http_req(port, "GET", "/api/events/stream?once=1&token=wrong-tok")[0] == 403
+            assert _http_req(port, "GET", f"/api/events/stream?once=1&token={csrf}")[0] == 403
+            assert _http_req(port, "GET", "/api/events/stream?once=1&ticket=wrong-tok")[0] == 403
 
-        st_ok, hdrs_ok, body_ok = _http_req(port, "GET", f"/api/events/stream?once=1&token={csrf}")
+        st_tk, _, tk_raw = _http_req(
+            port,
+            "POST",
+            "/api/sse-ticket",
+            body=b"{}",
+            headers={
+                "Origin": f"http://127.0.0.1:{port}",
+                "Content-Type": "application/json",
+                "X-CSRF-Token": csrf,
+            },
+        )
+        assert st_tk == 200
+        ticket = json.loads(tk_raw)["ticket"]
+        st_ok, hdrs_ok, body_ok = _http_req(port, "GET", f"/api/events/stream?once=1&ticket={ticket}")
         assert st_ok == 200 and "text/event-stream" in hdrs_ok.get("content-type", "")
         assert body_ok.decode("utf-8").startswith("event: sync\ndata: ")
+        # Replayed ticket rejected
+        assert _http_req(port, "GET", f"/api/events/stream?once=1&ticket={ticket}")[0] == 403
 
         cs_hdrs = {"Sec-Fetch-Site": "cross-site"}
         assert _http_req(port, "GET", "/api/tasks", headers=cs_hdrs)[0] == 403
-        assert _http_req(port, "GET", f"/api/events/stream?once=1&token={csrf}", headers=cs_hdrs)[0] == 403
+        assert _http_req(port, "GET", f"/api/events/stream?once=1&ticket={ticket}", headers=cs_hdrs)[0] == 403
         assert _http_req(port, "GET", "/", headers=cs_hdrs)[0] == 200
     finally:
         _stop_ui(srv, thr)

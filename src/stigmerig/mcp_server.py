@@ -28,6 +28,14 @@ from stigmerig.mcp_guard import (
     validate_tool_access,
 )
 from stigmerig.safe_io import is_reparse_or_junction, read_regular_nonlink_json
+from stigmerig.mcp_companion import (
+    COMPANION_APP_MIME,
+    COMPANION_APP_URI,
+    COMPANION_TOOL_SPECS,
+    dispatch_companion_tool,
+    list_companion_tool_definitions,
+    load_companion_html,
+)
 from stigmerig.mcp_tools import (
     COMPACT_TOOL_MAP,
     TOOL_SPECS,
@@ -152,7 +160,7 @@ def _record_mcp_rbac_decision(
 ) -> None:
     if not config.audit_rbac:
         return
-    tool_key = tool_name if tool_name in TOOL_SPECS else "<unknown_tool>"
+    tool_key = tool_name if (tool_name in TOOL_SPECS or tool_name in COMPANION_TOOL_SPECS) else "<unknown_tool>"
     clean_role = (role or "default").strip() or "default"
     role_key = clean_role if (clean_role == "default" or clean_role in config.role_tool_allowlists) else "<unknown_role>"
     if decision == "deny":
@@ -791,6 +799,42 @@ def _prepare_tool_call(
     return raw_tool_name, arguments, None
 
 
+def _execute_companion_tool_call(
+    req_id: Any,
+    tool_name: str,
+    arguments: Mapping[str, Any],
+    config: GuardConfig,
+) -> dict[str, Any]:
+    raw_rig = arguments.get("rig_dir", ".stigmerig")
+    if not isinstance(raw_rig, str):
+        return _jsonrpc_error(req_id, -32602, "'rig_dir' must be a string")
+    role = os.environ.get("STIGMERIG_MCP_ROLE") or None
+    allowed, reason = evaluate_tool_access(config, tool_name, role=role)
+    if not allowed:
+        try:
+            audit_rig: Optional[Path] = resolve_safe_rig_dir(config, raw_rig)
+        except (AirgapViolation, KeyError, TypeError, ValueError):
+            audit_rig = None
+        _record_mcp_rbac_decision(config, audit_rig, tool_name, role, "deny", reason)
+        return _jsonrpc_error(req_id, -32001, f"Airgap violation: {reason}")
+    try:
+        resolved_rig = resolve_safe_rig_dir(config, raw_rig)
+    except AirgapViolation as exc:
+        _record_mcp_rbac_decision(config, None, tool_name, role, "deny", "rig_dir_violation")
+        return _jsonrpc_error(req_id, -32001, f"Airgap violation: {exc}")
+    except (KeyError, TypeError, ValueError) as exc:
+        return _jsonrpc_error(req_id, -32602, str(exc))
+    _record_mcp_rbac_decision(config, resolved_rig, tool_name, role, "allow", "allowed")
+    try:
+        rc, text = dispatch_companion_tool(tool_name, arguments, resolved_rig)
+    except PermissionError as exc:
+        _record_mcp_rbac_decision(config, resolved_rig, tool_name, role, "deny", "sentinel_violation")
+        return _jsonrpc_error(req_id, -32001, f"Airgap violation: {exc}")
+    except (ValueError, OSError) as exc:
+        return _jsonrpc_result(req_id, _format_inproc_result(1, f"[ERROR] {exc}"))
+    return _jsonrpc_result(req_id, _format_inproc_result(rc, text))
+
+
 def _execute_tool_call(
     req_id: Any,
     params: Any,
@@ -802,6 +846,9 @@ def _execute_tool_call(
     tool_name, arguments, prep_err = _prepare_tool_call(req_id, params, ctx.surface)
     if prep_err is not None or tool_name is None or arguments is None:
         return prep_err or _jsonrpc_error(req_id, -32602, "Invalid tool call")
+
+    if tool_name in COMPANION_TOOL_SPECS:
+        return _execute_companion_tool_call(req_id, tool_name, arguments, config)
 
     spec = TOOL_SPECS.get(tool_name)
     if spec is None:
@@ -833,7 +880,38 @@ def _handle_tools_list(req_id: Any, config: GuardConfig, surface: str) -> dict[s
         tools = list_compact_tool_definitions(allowed_predicate=_is_allowed)
     else:
         tools = [t for t in list_tool_definitions() if _is_allowed(t["name"])]
+        tools.extend(list_companion_tool_definitions(allowed_predicate=_is_allowed))
     return _jsonrpc_result(req_id, {"tools": tools})
+
+
+def _handle_resources_list(req_id: Any) -> dict[str, Any]:
+    return _jsonrpc_result(
+        req_id,
+        {
+            "resources": [
+                {
+                    "uri": COMPANION_APP_URI,
+                    "name": "StigmeRig Companion",
+                    "description": "Offline SEP-1865 StigmeRig side-pane companion UI.",
+                    "mimeType": COMPANION_APP_MIME,
+                }
+            ]
+        },
+    )
+
+
+def _handle_resources_read(req_id: Any, params: Any) -> dict[str, Any]:
+    uri = params.get("uri") if isinstance(params, Mapping) else None
+    if uri != COMPANION_APP_URI:
+        return _jsonrpc_error(req_id, -32002, f"Resource not found: {uri}")
+    try:
+        html = load_companion_html()
+    except FileNotFoundError as exc:
+        return _jsonrpc_error(req_id, -32603, str(exc))
+    return _jsonrpc_result(
+        req_id,
+        {"contents": [{"uri": COMPANION_APP_URI, "mimeType": COMPANION_APP_MIME, "text": html}]},
+    )
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -879,12 +957,19 @@ def handle_jsonrpc_message(
             req_id,
             {
                 "protocolVersion": negotiate_protocol_version(client_ver),
-                "capabilities": {"tools": {"listChanged": False}},
+                "capabilities": {
+                    "tools": {"listChanged": False},
+                    "resources": {"subscribe": False, "listChanged": False},
+                },
                 "serverInfo": {"name": "stigmerig", "version": __version__},
             },
         )
     if method == "ping":
         return _jsonrpc_result(req_id, {})
+    if method == "resources/list":
+        return _handle_resources_list(req_id)
+    if method == "resources/read":
+        return _handle_resources_read(req_id, msg.get("params"))
     if method == "tools/list":
         return _handle_tools_list(req_id, config, surface)
     if method == "tools/call":

@@ -1,151 +1,18 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="obsidian">
+<html lang="en" data-theme="obsidian" data-density="compact">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>StigmeRig — Mission Control</title>
+  <title>StigmeRig — Control Plane</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="manifest" href="/manifest.json">
   <script src="/theme-boot.js"></script>
   <link rel="stylesheet" href="/themes.css">
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/api/custom-theme.css">
-  <script src="/app.js" defer></script>
-  <script src="/inspector.js" defer></script>
-  <script src="/compliance.js" defer></script>
+  <script type="module" src="/shell.js"></script>
 </head>
 <body>
-  <div class="app-shell">
-    <header class="top-bar">
-      <div class="brand-group">
-        <img class="brand-mark" src="/favicon.svg" alt="StigmeRig" />
-        <span class="brand-title">StigmeRig</span>
-        <span class="rig-badge" id="rig-badge" title="Active rig directory and SSE status">
-          <span class="sse-dot stale" id="sse-dot"></span>
-          <span id="rig-label">Connecting...</span>
-        </span>
-      </div>
-
-      <button class="cmd-trigger" id="btn-cmd" type="button" title="Command Palette (Ctrl+K or /)">
-        <span>Search tasks or run command...</span>
-        <span><span class="kbd">Ctrl</span> <span class="kbd">K</span></span>
-      </button>
-
-      <div class="controls-group">
-        <div class="backpressure-pill" title="Review Queue Backpressure Ceiling">
-          <span>Review</span>
-          <span class="mono" id="review-gauge-text">0 / 3</span>
-          <div class="gauge-track"><div class="gauge-fill" id="review-gauge-fill"></div></div>
-        </div>
-
-        <div class="segmented" role="group" aria-label="View mode">
-          <button class="seg-btn active" id="btn-view-tasks" type="button">Tasks</button>
-          <button class="seg-btn" id="btn-view-epics" type="button">Epics</button>
-          <button class="seg-btn" id="btn-view-needs-you" type="button">Needs You <span class="badge-pill hidden" id="needs-you-badge">0</span></button>
-          <button class="seg-btn" id="btn-view-press" type="button">Press</button>
-          <button class="seg-btn" id="btn-view-compliance" type="button">Compliance</button>
-        </div>
-
-        <button class="icon-btn" id="btn-theme" type="button" title="Toggle theme">
-          <span class="swatch" id="theme-swatch"></span>
-          <span id="theme-label">Theme</span>
-        </button>
-
-        <button class="icon-btn" id="refresh-btn" type="button" title="Refresh queue">Sync</button>
-      </div>
-    </header>
-
-    <div class="sub-strip">
-      <div class="filter-chips" id="filter-chips">
-        <button class="chip active" data-filter="all" type="button">All Active</button>
-        <button class="chip" data-filter="high-friction" type="button">High Friction</button>
-      </div>
-      <div class="telemetry-strip" id="telemetry-strip">
-        <span class="metric-item">WORM Chain: <span class="metric-val" id="tel-audit">--</span></span>
-        <span class="metric-item">Active WIP: <span class="metric-val" id="tel-wip">0</span></span>
-        <span class="metric-item">Friction: <span class="metric-val" id="tel-friction">0</span></span>
-        <span class="metric-item hidden" id="tel-rbac-wrap" title="MCP RBAC denials">MCP Deny: <span class="badge-pill" id="tel-rbac-deny">0</span></span>
-      </div>
-    </div>
-
-    <div class="agents-strip hidden" id="agents-strip" aria-label="Active Agents"></div>
-
-    <div class="workspace-body">
-      <main class="board" id="board"></main>
-
-      <aside class="inspector hidden" id="inspector" aria-label="Task Inspector">
-        <div class="inspector-header">
-          <div style="min-width:0;">
-            <div class="inspector-id-row">
-              <span class="card-id" id="insp-id"></span>
-              <span class="status-pill" id="insp-status"></span>
-              <span class="pri-badge" id="insp-pri"></span>
-            </div>
-            <h2 class="inspector-title" id="insp-title"></h2>
-          </div>
-          <button class="btn-ghost" id="insp-close" type="button" title="Close Inspector (Esc)">Esc</button>
-        </div>
-
-        <div class="inspector-tabs" role="tablist">
-          <button class="tab-btn active" data-tab="decision" type="button">Decision Card</button>
-          <button class="tab-btn" data-tab="context" type="button">Context.md</button>
-          <button class="tab-btn" data-tab="pipeline" type="button">Pipeline</button>
-          <button class="tab-btn" data-tab="audit" type="button">WORM Audit</button>
-        </div>
-
-        <div class="inspector-body" id="insp-body"></div>
-
-        <div class="inspector-footer">
-          <button class="btn-ghost" id="insp-copy-cli" type="button">Copy CLI</button>
-          <button class="btn-primary" id="insp-action-btn" type="button">Edit Context</button>
-        </div>
-      </aside>
-    </div>
-
-    <footer class="status-bar">
-      <div class="mono" id="status-bar-left">stigmerig &bull; 127.0.0.1</div>
-      <div>
-        <span class="kbd">J</span>/<span class="kbd">K</span> select &nbsp;
-        <span class="kbd">Enter</span> inspect &nbsp;
-        <span class="kbd">Ctrl+K</span> palette &nbsp;
-        <span class="kbd">1</span>-<span class="kbd">5</span> views &nbsp;
-        <span class="kbd">?</span> shortcuts &nbsp;
-        <span class="kbd">Right-Click</span> actions &nbsp;
-        <span class="kbd">Esc</span> unwind
-      </div>
-    </footer>
-  </div>
-
-  <div class="overlay hidden" id="reason-modal">
-    <div class="dialog-box" role="dialog" aria-label="Update Task Status">
-      <h3>Update Task Status</h3>
-      <p style="font-size:12px;color:var(--ink-secondary);">Provide an audit reason for this manual status transition.</p>
-      <input class="field-input" type="text" id="reason-input" value="Force moved via UI by Human" />
-      <div style="display:flex;justify-content:flex-end;gap:8px;">
-        <button class="btn-ghost" id="modal-cancel" type="button">Cancel</button>
-        <button class="btn-primary" id="modal-confirm" type="button">Confirm Move</button>
-      </div>
-    </div>
-  </div>
-
-  <div class="overlay hidden" id="palette-overlay">
-    <div class="palette" role="dialog" aria-label="Command Palette">
-      <input type="text" class="palette-input" id="palette-input" placeholder="Search task ID, title, tag, or command (e.g. 'theme', 'done')..." />
-      <div class="palette-list" id="palette-list"></div>
-    </div>
-  </div>
-
-  <div class="overlay hidden" id="shortcuts-overlay">
-    <div class="dialog-box shortcuts-dialog" role="dialog" aria-modal="true" aria-label="Keyboard Shortcuts">
-      <div class="shortcuts-header">
-        <h3>Keyboard Shortcuts</h3>
-        <button class="btn-ghost" id="shortcuts-close" type="button" title="Close (Esc)">Esc</button>
-      </div>
-      <div class="shortcuts-grid" id="shortcuts-body"></div>
-    </div>
-  </div>
-
-  <div class="context-menu hidden" id="ctx-menu" role="menu"></div>
-  <div class="toast hidden" id="toast"></div>
+  <div id="app-root" class="sr-shell"></div>
 </body>
 </html>

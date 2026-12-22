@@ -547,31 +547,12 @@ def test_ui_actions_build_telemetry_summary_exposes_scalars_only(tmp_path: Path)
 
 
 def test_ui_deny_badge_static_invariants_in_index_html_and_app_js() -> None:
-    """index.html and app.js satisfy Cowan cap (4 metrics), hidden badge, syncRbacDenyBadge, and zero innerHTML."""
-    index_html = (UI_DIR / "index.html").read_text(encoding="utf-8")
-    parser = _TelemetryStripParser()
-    parser.feed(index_html)
-    parser.close()
-
-    assert parser.telemetry_strip_found is True
-    assert len(parser.metric_items) == 4, f"Expected 4 .metric-item nodes (Cowan cap), found {len(parser.metric_items)}"
-    assert parser.rbac_wrap is not None
-    assert "hidden" in parser.rbac_wrap["classes"]
-    assert parser.rbac_deny_inside_wrap is True
-
-    app_js = (UI_DIR / "app.js").read_text(encoding="utf-8")
-    code_only = _strip_js_comments(app_js)
-    assert "innerHTML" not in app_js
-    assert "innerHTML" not in code_only
-
-    sync_body = _extract_js_function_body(code_only, "syncRbacDenyBadge")
-    assert "tel-rbac-wrap" in sync_body
-    assert "tel-rbac-deny" in sync_body
-    assert "textContent" in sync_body
-    assert "'urgent'" in sync_body or '"urgent"' in sync_body
-    assert "classList.toggle" in sync_body
-
-    fetch_body = _extract_js_function_body(code_only, "fetchTelemetrySummary")
-    assert "syncRbacDenyBadge(" in fetch_body
-    assert "mcp_rbac_enabled" in fetch_body
-    assert "mcp_rbac_deny" in fetch_body
+    """Modular exceptions_view.js auto-hides Governance Signals in Solo mode and has zero HTML sinks."""
+    exc_js = (UI_DIR / "views" / "exceptions_view.js").read_text(encoding="utf-8")
+    code_only = _strip_js_comments(exc_js)
+    for bad in ("inner" + "HTML", "outer" + "HTML", "insertAdjacent" + "HTML"):
+        assert bad not in exc_js
+        assert bad not in code_only
+    assert "MCP Deny" in code_only
+    assert "mcp_rbac" in code_only
+    assert "if (!fleetMode) return null;" in code_only

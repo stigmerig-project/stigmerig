@@ -145,20 +145,17 @@ def test_front_page_digest_surfaces_posture_without_altering_headline_counts(
 
 
 def test_static_ui_contracts_for_posture_and_safe_dom() -> None:
-    """ui/app.js and ui/compliance.js satisfy Cycle 29 Track B posture and zero-innerHTML contracts."""
-    app_js = (UI_DIR / "app.js").read_text(encoding="utf-8")
-    comp_raw = (UI_DIR / "compliance.js").read_text(encoding="utf-8")
-    comp_code = re.sub(r"//[^\n]*", "", re.sub(r"/\*[\s\S]*?\*/", "", comp_raw))
+    """Modular press_view.js and audit_view.js satisfy posture and zero-innerHTML contracts."""
+    press_js = (UI_DIR / "views" / "press_view.js").read_text(encoding="utf-8")
+    audit_raw = (UI_DIR / "views" / "audit_view.js").read_text(encoding="utf-8")
+    audit_code = re.sub(r"//[^\n]*", "", re.sub(r"/\*[\s\S]*?\*/", "", audit_raw))
 
-    assert "digest.budget_status" in app_js
-    assert "digest.escalation_posture" in app_js
-    assert "head.className = 'press-headline';" in app_js
-    assert "head.textContent =" in app_js
-
-    assert "innerHTML" not in comp_code
-    assert "outerHTML" not in comp_code
-    assert "document.write" not in comp_code
-    assert "cards.slice(0, 4)" in comp_code
-    assert "buildDoctorCard(lastState.doctor, lastState.policy, lastState.bundle)" in comp_code
-    assert "function appendBudgetRow(" in comp_code
-    assert "function appendEscalationRow(" in comp_code
+    assert "SafeDOM" in press_js
+    assert "renderMarkdown" in press_js
+    assert "sr-press-prose" in press_js
+    for forbidden in ("innerHTML", "outerHTML", "document.write"):
+        assert forbidden not in audit_code
+        assert forbidden not in press_js
+    for ep in ("/api/doctor", "/api/nist-report", "/api/policy", "/api/bundle"):
+        assert ep in audit_code
+    assert "content_sha256" in audit_code

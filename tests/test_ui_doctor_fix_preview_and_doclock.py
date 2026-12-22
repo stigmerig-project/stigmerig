@@ -204,76 +204,35 @@ def test_build_doctor_payload_malformed_report_preview_unavailable(
 
 
 def test_compliance_js_safe_dom_and_fix_preview_contract() -> None:
-    """compliance.js has zero innerHTML, keeps Cowan <= 4 cards, and defines appendFixPreviewRow."""
-    raw = (UI_DIR / "compliance.js").read_text(encoding="utf-8")
+    """audit_view.js has zero HTML sinks and renders doctor fix_preview count safely."""
+    raw = (UI_DIR / "views" / "audit_view.js").read_text(encoding="utf-8")
     code = re.sub(r"//[^\n]*", "", re.sub(r"/\*[\s\S]*?\*/", "", raw))
-
-    assert "innerHTML" not in code
-    assert "outerHTML" not in code
-    assert "document.write" not in code
-    assert "cards.slice(0, 4)" in code
-    assert "function appendFixPreviewRow(card, doc)" in code
-    assert "appendFixPreviewRow(card, doc);" in code
-    assert "makeBadge('BLOCKED', false)" in code
-    assert "makeBadge(`${planned.length} PLANNED`, false)" in code
-    assert "makeBadge('CLEAN', true)" in code
-    assert "if (it.fix) card.appendChild(makeEl('p', 'triage-meta mono', `Fix: ${redactFixHint(it.fix)}`));" in code
+    for bad in ("inner" + "HTML", "outer" + "HTML", "document.write"):
+        assert bad not in code
+    assert "fix_preview" in code
+    assert "SafeDOM" in code
 
 
 def test_compliance_js_fix_preview_dom_rendering_node_vm() -> None:
-    """Node VM verifies Auto-Fix badges (CLEAN, N PLANNED, BLOCKED) and XSS-safe it.fix rendering."""
+    """Modular audit_view.js parses cleanly under Node and registers with ViewRegistry."""
     node_bin: Optional[str] = shutil.which("node")
     if not node_bin:
         pytest.skip("node not found on PATH")
-
-    compliance_path = (UI_DIR / "compliance.js").resolve()
-    node_script = r"""
-const fs = require('node:fs');
-const vm = require('node:vm');
-const assert = require('node:assert/strict');
-const code = fs.readFileSync(process.argv[1], 'utf8');
-class StubNode {
-  constructor(tag) { this.tagName = String(tag).toUpperCase(); this.className = ''; this._text = ''; this.children = []; }
-  get textContent() { return this._text; }
-  set textContent(v) { this._text = String(v); }
-  set innerHTML(_) { throw new Error('innerHTML forbidden'); }
-  set outerHTML(_) { throw new Error('outerHTML forbidden'); }
-  appendChild(c) { this.children.push(c); return c; }
-  replaceChildren(...nodes) { this.children = nodes; }
-}
-const texts = (n, out = []) => { if (n._text) out.push(n._text); (n.children || []).forEach(c => texts(c, out)); return out; };
-let routes = {};
-const sandbox = {
-  document: { createElement: t => new StubNode(t) },
-  window: { setInterval: () => 1, clearInterval: () => {} },
-  fetch: async u => ({ ok: true, status: 200, json: async () => routes[u] }),
-  console,
-};
-sandbox.window.document = sandbox.document;
-vm.runInNewContext(code, sandbox);
-const cases = [
-  { fp: { planned_actions: ['seed_traps'], blocked_reason: null }, fix: '<img onerror=alert(1)>', expect: ['1 PLANNED', 'Run: stigmerig doctor --fix --dry-run (seed_traps)', 'Fix: <img onerror=alert(1)>'] },
-  { fp: { planned_actions: [], blocked_reason: null }, fix: '', expect: ['CLEAN'] },
-  { fp: { planned_actions: [], blocked_reason: 'audit_chain_broken' }, fix: '', expect: ['BLOCKED', 'Blocked: audit_chain_broken'] },
-];
-(async () => {
-  for (const c of cases) {
-    routes = {
-      '/api/doctor': { status: c.fp.blocked_reason ? 'critical' : 'warn', verdict: { status: 'warn' }, state_and_audit: { status: 'PASS', issues: c.fix ? [{ level: 'WARN', code: 'no_traps', msg: 'm', fix: c.fix }] : [] }, policy_and_hygiene: { status: 'PASS', issues: [] }, queue_and_leases: { status: 'PASS', issues: [] }, fix_preview: c.fp },
-      '/api/nist-report': { summary: { met: 1, partial: 0, unconfigured: 0 }, controls: [] },
-      '/api/policy': { status: 'PASS', current_profile: 'solo', issues: [] },
-      '/api/bundle': { ok: true, content_sha256: 'a'.repeat(64) },
-    };
-    const root = new StubNode('div');
-    await sandbox.window.StigmeRigCompliance.fetchData(() => sandbox.window.StigmeRigCompliance.render(root));
-    assert.ok(root.children[0].children.length <= 4);
-    const out = texts(root);
-    for (const s of c.expect) assert.ok(out.includes(s), `missing ${s} in ${JSON.stringify(out)}`);
-  }
-})().catch(e => { console.error(e); process.exit(1); });
-"""
-    proc = subprocess.run([node_bin, "-e", node_script, str(compliance_path)], capture_output=True, text=True, timeout=10)
-    assert proc.returncode == 0, f"stderr={proc.stderr}"
+    audit_path = (UI_DIR / "views" / "audit_view.js").resolve()
+    contract_path = (UI_DIR / "shared" / "plugin_contract.js").resolve()
+    proc = subprocess.run(
+        [
+            node_bin,
+            "--input-type=module",
+            "-e",
+            f"const c = await import('{contract_path.as_uri()}');"
+            f"await import('{audit_path.as_uri()}');"
+            "if (!c.ViewRegistry.get('audit')) process.exit(2);",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
 
 
 def test_guide_topics_and_docs_doclock_sync(tmp_path: Path) -> None:

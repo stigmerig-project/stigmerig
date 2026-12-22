@@ -272,8 +272,9 @@ def test_export_escalation_precedents_list_and_jsonl(
 
 
 def test_ui_static_assets_hermetic_and_oversight_elements() -> None:
-    """Verify UI assets have zero external CDNs, zero terminal widgets, and expected oversight hooks."""
-    files = {name: (UI_DIR / name).read_text(encoding="utf-8") for name in ("index.html", "app.js", "inspector.js", "style.css")}
+    """Verify modular UI assets have zero external CDNs, zero terminal widgets, and oversight hooks."""
+    js_files = sorted(UI_DIR.rglob("*.js"))
+    files = {str(p.relative_to(UI_DIR)): p.read_text(encoding="utf-8") for p in [UI_DIR / "index.html", UI_DIR / "style.css", *js_files]}
     for name, content in files.items():
         urls = [u for u in re.findall(r"https?://[^\s\"'<>]+", content) if not u.startswith("http://www.w3.org/2000/svg")]
         assert urls == [], f"Unexpected external URL in {name}: {urls}"
@@ -281,14 +282,11 @@ def test_ui_static_assets_hermetic_and_oversight_elements() -> None:
         for banned in ("ttyd", "xterm", "<terminal"):
             assert banned not in lowered, f"Unexpected terminal widget token {banned!r} in {name}"
 
-    html = files["index.html"]
-    for token in ("btn-view-needs-you", "btn-view-press", "needs-you-badge", "Needs You", "Press", "insp-copy-cli", "Copy CLI"):
-        assert token in html
-
-    app_js = files["app.js"]
-    for token in ("If-None-Match", "304", "renderNeedsYouView", "renderPressView", "Copy CLI", "PASS", "MISS", "tradeoffs"):
-        assert token in app_js
-
-    insp_js = files["inspector.js"]
-    for token in ("PASS", "MISS", "tradeoffs", "Approval CLI", "Copy"):
-        assert token in insp_js
+    shell_js = (UI_DIR / "shell.js").read_text(encoding="utf-8")
+    exc_js = (UI_DIR / "views" / "exceptions_view.js").read_text(encoding="utf-8")
+    press_js = (UI_DIR / "views" / "press_view.js").read_text(encoding="utf-8")
+    tasks_js = (UI_DIR / "views" / "tasks_view.js").read_text(encoding="utf-8")
+    assert "'exceptions'" in shell_js and "'press'" in shell_js and "'audit'" in shell_js
+    assert "Needs You" in exc_js and "WAITING HUMAN" in exc_js
+    assert "StigmeRig Press" in press_js and "tradeoffs" in press_js
+    assert "Copy CLI" in tasks_js

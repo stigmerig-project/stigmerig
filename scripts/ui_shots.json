@@ -76,61 +76,53 @@
   },
   "shots": [
     {
-      "id": "ui-daylight",
-      "filename": "stigmerig-ui-daylight.png",
-      "theme": "daylight",
-      "viewport": [1440, 900],
-      "actions": [
-        { "type": "click", "selector": ".card[data-id=\"API-103\"]" },
-        { "type": "wait_for_selector", "selector": "#inspector:not(.hidden)" },
-        { "type": "click", "selector": ".tab-btn[data-tab=\"decision\"]" },
-        { "type": "wait_for_text", "selector": "#insp-body", "contains": "--evidence" }
-      ]
-    },
-    {
-      "id": "ui-obsidian",
+      "id": "ui-exceptions-obsidian",
       "filename": "stigmerig-ui-obsidian.png",
       "theme": "obsidian",
       "viewport": [1440, 900],
       "actions": [
-        { "type": "click", "selector": ".card[data-id=\"API-103\"]" },
-        { "type": "wait_for_selector", "selector": "#inspector:not(.hidden)" },
-        { "type": "click", "selector": ".tab-btn[data-tab=\"context\"]" },
-        { "type": "wait_for_text", "selector": "#insp-body", "contains": "API-103 Security Context" },
-        { "type": "click", "selector": "#btn-cmd" },
-        { "type": "wait_for_selector", "selector": "#palette-overlay:not(.hidden)" }
+        { "type": "click", "selector": "#btn-view-exceptions" },
+        { "type": "wait_for_selector", "selector": ".sr-strip" }
       ]
     },
     {
-      "id": "ui-needs-you",
+      "id": "ui-tasks-daylight",
+      "filename": "stigmerig-ui-daylight.png",
+      "theme": "daylight",
+      "viewport": [1440, 900],
+      "actions": [
+        { "type": "click", "selector": "#btn-view-tasks" },
+        { "type": "wait_for_selector", "selector": "#sr-task-filter" }
+      ]
+    },
+    {
+      "id": "ui-topology-obsidian",
       "filename": "stigmerig-ui-needs-you.png",
       "theme": "obsidian",
       "viewport": [1440, 900],
       "actions": [
-        { "type": "click", "selector": "#btn-view-needs-you" },
-        { "type": "wait_for_selector", "selector": ".triage-card[data-task-id=\"API-103\"]" },
-        { "type": "wait_for_text", "selector": "#board", "contains": "API-104" }
+        { "type": "click", "selector": "#btn-view-topology" },
+        { "type": "wait_for_selector", "selector": ".sr-svg-wrap svg" }
       ]
     },
     {
-      "id": "ui-press",
+      "id": "ui-press-daylight",
       "filename": "stigmerig-ui-press.png",
       "theme": "daylight",
       "viewport": [1440, 900],
       "actions": [
         { "type": "click", "selector": "#btn-view-press" },
-        { "type": "wait_for_selector", "selector": ".press-headline" },
-        { "type": "wait_for_text", "selector": ".press-deck", "contains": "EPIC-100" }
+        { "type": "wait_for_text", "selector": "#sr-main", "contains": "StigmeRig Press" }
       ]
     },
     {
-      "id": "ui-shortcuts-modal",
+      "id": "ui-audit-obsidian",
       "filename": "stigmerig-ui-shortcuts-modal.png",
       "theme": "obsidian",
       "viewport": [1440, 900],
       "actions": [
-        { "type": "press", "key": "?" },
-        { "type": "wait_for_selector", "selector": "#shortcuts-overlay:not(.hidden)" }
+        { "type": "click", "selector": "#btn-view-audit" },
+        { "type": "wait_for_text", "selector": "#sr-main", "contains": "Compliance" }
       ]
     },
     {
@@ -146,8 +138,8 @@
       "theme": "daylight",
       "viewport": [768, 900],
       "actions": [
-        { "type": "click", "selector": "#btn-view-needs-you" },
-        { "type": "wait_for_selector", "selector": ".triage-card[data-task-id=\"API-103\"]" }
+        { "type": "click", "selector": "#btn-view-exceptions" },
+        { "type": "wait_for_selector", "selector": ".sr-strip" }
       ]
     }
   ]

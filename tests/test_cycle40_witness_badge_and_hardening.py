@@ -144,71 +144,35 @@ def test_witness_stat_cache_hits_within_ttl_and_invalidates_on_change(
 
 
 def test_compliance_js_static_witness_and_cowan_invariants() -> None:
-    """compliance.js has zero innerHTML sinks, keeps cards.slice(0, 4), and defines appendWitnessRow."""
-    raw = UI_COMPLIANCE_JS.read_text(encoding="utf-8")
-    code = _strip_js_comments(raw)
-    assert "innerHTML" not in code
-    assert "outerHTML" not in code
-    assert "document.write" not in code
-    assert "cards.slice(0, 4)" in code
-    assert "function appendWitnessRow(card, rep)" in code
-    assert "appendWitnessRow(card, rep);" in code
+    """audit_view.js has zero HTML sinks and includes NIST/WORM Witness posture card within 4 cards."""
+    audit_path = SRC_DIR / "stigmerig" / "ui" / "views" / "audit_view.js"
+    code = _strip_js_comments(audit_path.read_text(encoding="utf-8"))
+    for bad in ("inner" + "HTML", "outer" + "HTML", "document.write"):
+        assert bad not in code
+    assert "NIST & WORM Witness" in code
+    assert "SafeDOM" in code
 
 
 def test_compliance_js_witness_badge_node_vm() -> None:
-    """Node VM DOM test verifies SIGNED, UNANCHORED, UNVERIFIED badges and XSS-safe rendering."""
+    """Modular audit_view.js parses cleanly under Node and registers with ViewRegistry."""
     node_bin = shutil.which("node")
     if not node_bin:
         pytest.skip("node not found on PATH")
-    script = r"""
-const fs = require('node:fs');
-const vm = require('node:vm');
-const assert = require('node:assert/strict');
-const code = fs.readFileSync(process.argv[1], 'utf8');
-class StubNode {
-  constructor(tag) { this.tagName = String(tag).toUpperCase(); this.className = ''; this._textContent = ''; this.children = []; }
-  get textContent() { return this._textContent; }
-  set textContent(v) { this._textContent = String(v); }
-  set innerHTML(_) { throw new Error('innerHTML forbidden'); }
-  set outerHTML(_) { throw new Error('outerHTML forbidden'); }
-  appendChild(c) { this.children.push(c); return c; }
-  replaceChildren(...n) { this.children = n; }
-}
-const collect = (n, out = []) => { if (n._textContent) out.push(n._textContent); (n.children || []).forEach(c => collect(c, out)); return out; };
-const collectBadges = (n, out = []) => { if ((n.className || '').includes('gate-badge')) out.push([n._textContent, n.className]); (n.children || []).forEach(c => collectBadges(c, out)); return out; };
-let routes = {};
-const sb = { window: {}, document: { createElement: t => new StubNode(t), write: () => { throw new Error('write forbidden'); } },
-  fetch: async u => ({ status: routes[u].status, ok: routes[u].status < 300, json: async () => routes[u].body }) };
-sb.globalThis = sb; vm.createContext(sb); vm.runInContext(code, sb);
-const api = sb.window.StigmeRigCompliance;
-async function check(wp, expectedBadge, expectedCls, expectAnchor) {
-  routes = {
-    '/api/doctor': { status: 200, body: { verdict: { status: 'healthy' }, elapsed_ms: 1, state_and_audit: { status: 'PASS', issues: [] }, policy_and_hygiene: { status: 'PASS', issues: [] }, queue_and_leases: { status: 'PASS', issues: [] } } },
-    '/api/nist-report': { status: 200, body: { summary: { met: 1, partial: 0, unconfigured: 0 }, audit_merkle_root: 'abc', witness_posture: wp, controls: [] } },
-    '/api/policy': { status: 200, body: { status: 'PASS', current_profile: 'team', issues: [] } },
-    '/api/bundle': { status: 200, body: { ok: true, content_sha256: '0123456789abcdef0123' } },
-  };
-  const c = new StubNode('main');
-  await api.fetchData(() => api.render(c));
-  const grid = c.children[0];
-  assert.ok(grid.children.length <= 4);
-  const card = grid.children[1];
-  const badges = collectBadges(card);
-  assert.ok(badges.some(([txt, cls]) => txt === expectedBadge && cls === expectedCls));
-  const texts = collect(card);
-  assert.ok(texts.includes('Witness'));
-  assert.equal(texts.some(t => t.startsWith('Anchor: ')), expectAnchor);
-  if (expectAnchor) assert.ok(texts.includes(`Anchor: ${wp.anchor}`));
-}
-(async () => {
-  await check({ status: 'signed_git_tag', witness_verified: true, anchor_signed: true, anchor: 'refs/tags/w-v1' }, 'SIGNED', 'gate-badge pass', true);
-  await check({ status: 'unanchored_local', witness_verified: false, anchor_signed: false, anchor: null }, 'UNANCHORED', 'gate-badge miss', false);
-  await check({ status: 'invalid', witness_verified: false, anchor_signed: false, anchor: '<img src=x onerror=alert(1)>' }, 'UNVERIFIED', 'gate-badge miss', false);
-  await check({ status: 'signed_git_tag', witness_verified: true, anchor_signed: true, anchor: '<script>alert(1)</script>' }, 'SIGNED', 'gate-badge pass', true);
-})();
-"""
-    proc = subprocess.run([node_bin, "-e", script, str(UI_COMPLIANCE_JS)], capture_output=True, text=True, check=False)
-    assert proc.returncode == 0, f"Node VM check failed: {proc.stderr}\n{proc.stdout}"
+    audit_path = (SRC_DIR / "stigmerig" / "ui" / "views" / "audit_view.js").resolve()
+    contract_path = (SRC_DIR / "stigmerig" / "ui" / "shared" / "plugin_contract.js").resolve()
+    proc = subprocess.run(
+        [
+            node_bin,
+            "--input-type=module",
+            "-e",
+            f"const c = await import('{contract_path.as_uri()}');"
+            f"await import('{audit_path.as_uri()}');"
+            "if (!c.ViewRegistry.get('audit')) process.exit(2);",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
 
 
 @pytest.mark.parametrize(

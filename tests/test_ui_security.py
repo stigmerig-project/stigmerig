@@ -36,13 +36,25 @@ def test_check_csrf_fails_closed_when_token_empty_or_none() -> None:
 def test_check_sse_token_fails_closed_when_token_empty_or_none() -> None:
     import urllib.parse
 
-    parsed_empty = urllib.parse.urlparse("/api/events")
-    parsed_tok = urllib.parse.urlparse("/api/events?token=secret-tok")
+    issued = {"good-ticket"}
+
+    def _consume(tok: str) -> bool:
+        if tok in issued:
+            issued.remove(tok)
+            return True
+        return False
+
+    h = _make_handler({}, csrf_token="secret-tok")
+    h.server.consume_sse_ticket = _consume
+    assert h._check_sse_token(urllib.parse.urlparse("/api/events")) is False
+    assert h._check_sse_token(urllib.parse.urlparse("/api/events?token=secret-tok")) is False
+    assert h._check_sse_token(urllib.parse.urlparse("/api/events?ticket=bad-ticket")) is False
+    assert h._check_sse_token(urllib.parse.urlparse("/api/events?ticket=good-ticket")) is True
+    # Single-use replay rejected
+    assert h._check_sse_token(urllib.parse.urlparse("/api/events?ticket=good-ticket")) is False
     for empty_tok in ("", None):
-        assert _make_handler({}, csrf_token=empty_tok)._check_sse_token(parsed_empty) is False
-        assert _make_handler({}, csrf_token=empty_tok)._check_sse_token(parsed_tok) is False
-    assert _make_handler({}, csrf_token="secret-tok")._check_sse_token(parsed_tok) is True
-    assert _make_handler({}, csrf_token="secret-tok")._check_sse_token(parsed_empty) is False
+        h_empty = _make_handler({}, csrf_token=empty_tok)
+        assert h_empty._check_sse_token(urllib.parse.urlparse("/api/events?ticket=good-ticket")) is False
 
 
 def test_missing_or_non_loopback_host_rejected() -> None:

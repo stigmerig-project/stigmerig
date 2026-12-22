@@ -369,7 +369,7 @@ def test_tools_list_unconfigured_returns_all_34(tmp_path: Path, monkeypatch: pyt
     (root / ".stigmerig").mkdir(parents=True)
     monkeypatch.delenv("STIGMERIG_MCP_ROLE", raising=False)
     resp = handle_jsonrpc_message(_rpc_msg("tools/list"), load_guard_config(root), session_id="mcp-open")
-    assert resp is not None and len(resp["result"]["tools"]) == 34
+    assert resp is not None and len(resp["result"]["tools"]) == 39
 
 
 def test_tools_list_filtered_by_role_allow_and_deny(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

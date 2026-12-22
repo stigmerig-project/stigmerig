@@ -201,7 +201,7 @@ def _run_shot_action(page: Any, action: dict[str, Any]) -> None:
     if kind == "click":
         page.locator(sel).click()
     elif kind == "wait_for_selector":
-        page.locator(sel).wait_for(state="visible", timeout=5000)
+        page.locator(sel).first.wait_for(state="visible", timeout=5000)
     elif kind == "wait_for_text":
         expected = str(action.get("contains") or "")
         page.wait_for_function(
@@ -252,14 +252,34 @@ def _capture_single_shot(
         page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
         page.on("request", lambda req: req_urls.append(req.url))
 
-        page.goto(ctx.base_url, wait_until="load")
-        page.locator(".card").first.wait_for(state="visible", timeout=5000)
+        page.goto(ctx.base_url, wait_until="domcontentloaded")
+        page.locator(".sr-header").first.wait_for(state="visible", timeout=5000)
         page.evaluate("() => document.fonts ? document.fonts.ready : true")
         if theme := shot.get("theme"):
-            page.evaluate("(th) => window.StigmeRigUI && window.StigmeRigUI.setTheme(th)", str(theme))
+            page.evaluate("(th) => document.documentElement.setAttribute('data-theme', th)", str(theme))
         for act in shot.get("actions") or ():
             _run_shot_action(page, act)
         page.wait_for_timeout(int(shot.get("wait_ms") or 120))
+        metrics = page.evaluate(
+            """() => {
+                const hdr = document.querySelector('.sr-header');
+                const overflow = document.documentElement.scrollWidth - window.innerWidth;
+                const badTouch = [];
+                if (window.innerWidth <= 520) {
+                    document.querySelectorAll('.sr-tab,.sr-chip,.sr-btn-primary,.sr-btn-danger,.sr-hotspot-btn,.sr-select').forEach(el => {
+                        const r = el.getBoundingClientRect();
+                        if (r.width > 0 && r.height > 0 && (r.height < 44 || r.width < 44)) badTouch.push(el.id || el.className);
+                    });
+                }
+                return { overflow, headerH: hdr ? hdr.getBoundingClientRect().height : 0, badTouch };
+            }"""
+        )
+        if metrics["overflow"] > 0:
+            raise ScreenshotSanitizationError(f"Shot '{shot_id}' horizontal overflow: {metrics['overflow']}px")
+        if viewport[0] <= 520 and metrics["headerH"] >= 120:
+            raise ScreenshotSanitizationError(f"Shot '{shot_id}' mobile header >= 120px: {metrics['headerH']}")
+        if metrics["badTouch"]:
+            raise ScreenshotSanitizationError(f"Shot '{shot_id}' mobile touch target <44px: {metrics['badTouch']}")
 
         if errors:
             raise ScreenshotSanitizationError(f"Shot '{shot_id}' console/page errors: {errors}")

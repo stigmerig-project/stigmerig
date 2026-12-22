@@ -240,7 +240,12 @@ def _resolve_pythonw_executable() -> str:
     return str(exe)
 
 
-def _spawn_detached_server(rig_dir: Path, port: int, state_path: Path) -> int:
+def _spawn_detached_server(
+    rig_dir: Path,
+    port: int,
+    state_path: Path,
+    federate_rigs: tuple[Path, ...] = (),
+) -> int:
     import subprocess
 
     log_path = rig_dir / "ui.log"
@@ -259,6 +264,8 @@ def _spawn_detached_server(rig_dir: Path, port: int, state_path: Path) -> int:
         "--control-token-file",
         str(state_path),
     ]
+    for fed in federate_rigs:
+        cmd.extend(["--federate", str(fed)])
     with open(log_path, "a", encoding="utf-8") as log_fh:
         kwargs: dict[str, Any] = {
             "cwd": str(rig_dir.parent),
@@ -295,6 +302,7 @@ def ensure_ui_running(
     port: Optional[int] = None,
     auto_port: bool = False,
     allow_sentinel: bool = False,
+    federate_rigs: tuple[Path, ...] = (),
 ) -> dict[str, Any]:
     """Ensure StigmeRig UI server is running for rig_dir; return status dict."""
     resolved_rig = rig_dir.resolve()
@@ -324,7 +332,7 @@ def ensure_ui_running(
             "version": "",
         }
         state_path = _write_state_file_atomic(resolved_rig, state_payload)
-        pid = _spawn_detached_server(resolved_rig, chosen_port, state_path)
+        pid = _spawn_detached_server(resolved_rig, chosen_port, state_path, federate_rigs=federate_rigs)
         state_payload["pid"] = pid
         _write_state_file_atomic(resolved_rig, state_payload)
         deadline = time.monotonic() + 5.0
@@ -415,14 +423,32 @@ def add_ui_parser(subparsers: Any) -> Any:
     p_ui.add_argument("--hook", action="store_true", help="Run as Antigravity SessionStart hook")
     p_ui.add_argument("--quiet", action="store_true", help="Suppress human-readable output")
     p_ui.add_argument("--allow-sentinel", action="store_true", help="Allow serving sentinel-guarded directories")
+    p_ui.add_argument("--federate", action="append", default=[], help="Read-only federated .stigmerig directory")
     p_ui.add_argument("--rig-dir", default=None, help="Explicit .stigmerig directory path")
     p_ui.add_argument("--json", action="store_true", help="Emit JSON output")
     ui_sub = p_ui.add_subparsers(dest="ui_action", required=False)
     for act in ("status", "stop"):
         p_act = ui_sub.add_parser(act, help=f"{act.title()} local StigmeRig UI server")
+        p_act.add_argument("--federate", action="append", default=[], help=argparse.SUPPRESS if "argparse" in globals() else "Unsupported for status/stop")
         p_act.add_argument("--rig-dir", default=None, help="Explicit .stigmerig directory path")
         p_act.add_argument("--json", action="store_true", help="Emit JSON output")
     return p_ui
+
+
+def _resolve_federate_rigs(args: Any) -> tuple[tuple[Path, ...], Optional[str]]:
+    raw_list = list(getattr(args, "federate", None) or ())
+    if not raw_list:
+        return (), None
+    from stigmerig.ui_federation import validate_federate_rig_dir
+
+    allow_sent = bool(getattr(args, "allow_sentinel", False))
+    resolved: list[Path] = []
+    for raw in raw_list:
+        try:
+            resolved.append(validate_federate_rig_dir(raw, allow_sentinel=allow_sent))
+        except (ValueError, PermissionError, FileNotFoundError) as exc:
+            return (), str(exc)
+    return tuple(resolved), None
 
 
 def _validate_ui_args(args: Any) -> Optional[str]:
@@ -431,6 +457,8 @@ def _validate_ui_args(args: Any) -> Optional[str]:
     hook = bool(getattr(args, "hook", False))
     app_win = bool(getattr(args, "app_window", False))
     port = getattr(args, "port", None)
+    if action in ("status", "stop") and list(getattr(args, "federate", None) or ()):
+        return "--federate is not supported for status/stop"
     if hook and not ensure:
         return "--hook requires --ensure"
     if app_win and (ensure or action in ("status", "stop")):
@@ -462,6 +490,27 @@ def _emit_cli_result(args: Any, res: dict[str, Any], text_line: str) -> int:
     return 0 if res.get("ok") else 1
 
 
+def _run_ensure_ui(args: Any, rig_dir: Path, is_hook: bool) -> int:
+    fed_rigs, fed_err = _resolve_federate_rigs(args)
+    if fed_err is not None:
+        return _emit_hook_result({"ok": False}) if is_hook else _emit_cli_result(args, {"ok": False, "error": fed_err}, "")
+    try:
+        res = ensure_ui_running(
+            rig_dir,
+            port=getattr(args, "port", None),
+            auto_port=bool(getattr(args, "auto_port", False)),
+            allow_sentinel=bool(getattr(args, "allow_sentinel", False)),
+            federate_rigs=fed_rigs,
+        )
+    except Exception as exc:
+        res = {"ok": False, "error": str(exc)}
+    if is_hook:
+        return _emit_hook_result(res)
+    if res.get("ok") and getattr(args, "open", False) and res.get("url"):
+        _open_ui_browser(str(res["url"]), False)
+    return _emit_cli_result(args, res, f"StigmeRig UI running at {res.get('url', '')}")
+
+
 def run_ui_command(args: Any) -> int:
     """Execute `stigmerig ui` lifecycle or foreground server command."""
     is_hook = bool(getattr(args, "hook", False))
@@ -483,26 +532,16 @@ def run_ui_command(args: Any) -> int:
         res = stop_ui_server(rig_dir)
         return _emit_cli_result(args, res, "Stopped StigmeRig UI" if res.get("stopped") else "Already stopped")
     if getattr(args, "ensure", False):
-        try:
-            res = ensure_ui_running(
-                rig_dir,
-                port=getattr(args, "port", None),
-                auto_port=bool(getattr(args, "auto_port", False)),
-                allow_sentinel=bool(getattr(args, "allow_sentinel", False)),
-            )
-        except Exception as exc:
-            res = {"ok": False, "error": str(exc)}
-        if is_hook:
-            return _emit_hook_result(res)
-        if res.get("ok") and getattr(args, "open", False) and res.get("url"):
-            _open_ui_browser(str(res["url"]), False)
-        return _emit_cli_result(args, res, f"StigmeRig UI running at {res.get('url', '')}")
+        return _run_ensure_ui(args, rig_dir, is_hook)
     return _run_foreground_ui(args, rig_dir)
 
 
 def _run_foreground_ui(args: Any, rig_dir: Path) -> int:
     if guard_err := _check_sentinel_guard(rig_dir, bool(getattr(args, "allow_sentinel", False))):
         return _emit_cli_result(args, {"ok": False, "error": guard_err}, "")
+    fed_rigs, fed_err = _resolve_federate_rigs(args)
+    if fed_err is not None:
+        return _emit_cli_result(args, {"ok": False, "error": fed_err}, "")
     port = getattr(args, "port", None) or _read_ui_port_from_rig(rig_dir)
     if getattr(args, "open", False) or getattr(args, "app_window", False):
         import threading
@@ -511,5 +550,5 @@ def _run_foreground_ui(args: Any, rig_dir: Path) -> int:
         threading.Timer(0.25, _open_ui_browser, args=(url, bool(getattr(args, "app_window", False)))).start()
     from stigmerig.ui_server import run_ui_server
 
-    run_ui_server(rig_dir=rig_dir, port=int(port))
+    run_ui_server(rig_dir=rig_dir, port=int(port), federate_rigs=fed_rigs)
     return 0

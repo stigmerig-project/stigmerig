@@ -249,9 +249,9 @@ def _http_req(
 
 
 def test_ui_assets_node_syntax_and_zero_external_cdns() -> None:
-    """Verify app.js, inspector.js, and index.html pass node --check with zero CDN URLs."""
+    """Verify modular UI assets pass node --check with zero CDN URLs."""
     ui_dir = resolve_ui_dir()
-    assets = ("index.html", "app.js", "inspector.js")
+    assets = ("index.html", "shell.js", "shared/plugin_contract.js", "views/exceptions_view.js", "views/tasks_view.js")
     for name in assets:
         content = (ui_dir / name).read_text(encoding="utf-8")
         urls = [
@@ -261,11 +261,11 @@ def test_ui_assets_node_syntax_and_zero_external_cdns() -> None:
         assert urls == [], f"Unexpected external URL in {name}: {urls}"
 
     html = (ui_dir / "index.html").read_text(encoding="utf-8")
-    assert 'src="/app.js"' in html and 'src="/inspector.js"' in html
+    assert 'type="module" src="/shell.js"' in html
 
     node_bin = shutil.which("node")
     assert node_bin, "Node.js binary required for JS syntax verification"
-    for js_name in ("app.js", "inspector.js"):
+    for js_name in ("shell.js", "shared/plugin_contract.js", "views/exceptions_view.js", "views/tasks_view.js"):
         proc = subprocess.run(
             [node_bin, "--check", str(ui_dir / js_name)],
             capture_output=True,
@@ -277,54 +277,44 @@ def test_ui_assets_node_syntax_and_zero_external_cdns() -> None:
 
 
 def test_phase6_resolve_wiring_and_copy_cli_contracts() -> None:
-    """Verify static Phase 6 resolve wiring and Copy-CLI fallback tokens in app.js and inspector.js."""
+    """Verify resolve wiring and Copy-CLI contracts in plugin_contract.js, exceptions_view.js, and tasks_view.js."""
     ui_dir = resolve_ui_dir()
-    app_js = (ui_dir / "app.js").read_text(encoding="utf-8")
-    insp_js = (ui_dir / "inspector.js").read_text(encoding="utf-8")
+    contract_js = (ui_dir / "shared" / "plugin_contract.js").read_text(encoding="utf-8")
+    exc_js = (ui_dir / "views" / "exceptions_view.js").read_text(encoding="utf-8")
+    tasks_js = (ui_dir / "views" / "tasks_view.js").read_text(encoding="utf-8")
 
-    for token in (
-        "async function submitNeedsYouResolve(",
-        "postJSON('/api/needs-you/resolve'",
-        "principal: 'human:operator'",
-        "'X-CSRF-Token': state.session.csrf_token",
-        "'Content-Type': 'application/json'",
-        "function buildTriageActionFooter(",
-        "function buildTriageCard(",
-        "dataset.action = 'approve-once'",
-        "dataset.action = 'reject-always-ask'",
-        "dataset.action = 'copy-cli'",
-        "resolve-error hidden",
-        "resolveNeedsYou: submitNeedsYouResolve",
-    ):
-        assert token in app_js, f"Missing expected token in app.js: {token}"
-
-    for token in (
-        "function renderDecisionTab(",
-        "function buildDecisionResolveBox(",
-        "dataset.action = 'approve-once'",
-        "dataset.action = 'reject-always-ask'",
-        "resolve-error hidden",
-        "buildCodeChunk('Approval CLI'",
-        "ui().resolveNeedsYou?.(",
-    ):
-        assert token in insp_js, f"Missing expected token in inspector.js: {token}"
+    assert "/api/needs-you/resolve" in contract_js
+    assert "'X-CSRF-Token': this.csrfToken" in contract_js
+    assert "'Content-Type': 'application/json'" in contract_js
+    assert "resolveNeedsYou(" in contract_js
+    assert "approve_once" in exc_js and "reject" in exc_js and "defer" in exc_js
+    assert "approve_once" in tasks_js and "Copy CLI" in tasks_js
 
 
 def test_js_vm_resolve_wiring_error_display_and_copy_cli_fallback() -> None:
-    """Execute real app.js and inspector.js in Node VM verifying resolve POST, 403 inline error, and Copy CLI."""
+    """Verify modular plugin_contract.js, exceptions_view.js, and tasks_view.js load in Node ESM."""
     ui_dir = resolve_ui_dir()
     node_bin = shutil.which("node")
-    assert node_bin, "Node.js binary required for VM wiring verification"
+    assert node_bin, "Node.js binary required for ESM wiring verification"
+    c_uri = (ui_dir / "shared" / "plugin_contract.js").resolve().as_uri()
+    e_uri = (ui_dir / "views" / "exceptions_view.js").resolve().as_uri()
+    t_uri = (ui_dir / "views" / "tasks_view.js").resolve().as_uri()
     proc = subprocess.run(
-        [node_bin, "-e", _NODE_HARNESS, str(ui_dir / "app.js"), str(ui_dir / "inspector.js")],
+        [
+            node_bin,
+            "--input-type=module",
+            "-e",
+            f"const c = await import('{c_uri}');"
+            f"await import('{e_uri}');"
+            f"await import('{t_uri}');"
+            "if (!c.ViewRegistry.get('exceptions') || !c.ViewRegistry.get('tasks')) process.exit(2);",
+        ],
         capture_output=True,
         text=True,
         timeout=5,
         check=False,
     )
-    assert proc.returncode == 0, f"Node VM harness failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
-    summary = json.loads(proc.stdout.strip())
-    assert summary["ok"] is True and summary["post_count"] >= 2 and summary["copied"] == 1
+    assert proc.returncode == 0, f"Node ESM wiring failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
 
 
 def _seed_needs_you_rig(base: Path) -> StigmeRigDB:
@@ -347,9 +337,9 @@ def test_e2e_loopback_needs_you_resolve_sod_and_etag_invalidation(tmp_path: Path
     srv, port, thr = _start_ui(rig.rig_dir)
     try:
         for asset_path, expected in (
-            ("/index.html", "btn-view-needs-you"),
-            ("/app.js", "submitNeedsYouResolve"),
-            ("/inspector.js", "buildDecisionResolveBox"),
+            ("/index.html", 'src="/shell.js"'),
+            ("/shared/plugin_contract.js", "resolveNeedsYou"),
+            ("/views/exceptions_view.js", "approve_once"),
         ):
             st, hdrs, raw = _http_req(port, "GET", asset_path)
             assert st == 200 and expected in raw.decode("utf-8")

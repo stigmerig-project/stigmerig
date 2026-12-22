@@ -19,7 +19,7 @@ import sqlite3
 import sys
 import threading
 import time
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, Sequence
 import urllib.parse
 
 from stigmerig import __version__
@@ -42,11 +42,18 @@ from stigmerig.ui_actions import (
     query_task_events,
     resolve_event_cols,
 )
+from stigmerig.ui_federation import (
+    build_epics_payload,
+    build_projects_payload,
+    validate_federate_rig_dir,
+)
 
 logger = logging.getLogger(__name__)
 DEFAULT_UI_PORT = 8765
 MAX_POST_BODY_BYTES = 1_048_576
 MAX_CUSTOM_THEME_BYTES = 262_144
+_SSE_TICKET_TTL_SEC = 30.0
+_MAX_SSE_TICKETS = 64
 _MAX_SSE_CLIENTS = 16
 _SSE_SLOTS = threading.BoundedSemaphore(_MAX_SSE_CLIENTS)
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -68,6 +75,8 @@ class ServerHooks:
     status_mover: Optional[Callable[[str, str, str, str], tuple[int, str]]] = None
     resolve_context_path: Optional[Callable[[Optional[str]], Optional[Path]]] = None
     snapshot_hook: Optional[Callable[[sqlite3.Connection], dict[str, Any]]] = None
+    federated_snapshot: Optional[Callable[[], dict[str, Any]]] = None
+    federate_rigs: tuple[Path, ...] = ()
     custom_theme_path: Optional[Path] = None
     ui_dir: Optional[Path] = None
 
@@ -450,15 +459,16 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
         self._send_json(code, payload)
 
     def _check_sse_token(self, parsed: urllib.parse.ParseResult) -> bool:
-        expected = getattr(getattr(self, "server", None), "csrf_token", None)
-        if not expected:
+        qs = urllib.parse.parse_qs(parsed.query)
+        ticket = qs.get("ticket", [""])[0]
+        if not ticket:
             return False
-        provided = urllib.parse.parse_qs(parsed.query).get("token", [""])[0]
-        return bool(provided) and hmac.compare_digest(str(provided), str(expected))
+        consume = getattr(getattr(self, "server", None), "consume_sse_ticket", None)
+        return bool(consume) and bool(consume(str(ticket)))
 
     def _handle_events_stream(self, parsed: urllib.parse.ParseResult) -> None:
         if not self._check_sse_token(parsed):
-            self._send_json(403, {"error": "Invalid or missing SSE token"})
+            self._send_json(403, {"error": "Invalid or expired SSE ticket"})
             return
         if not _SSE_SLOTS.acquire(blocking=False):
             self._send_json(503, {"error": "SSE connection limit reached"})
@@ -565,49 +575,92 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
             return
         self._send_json(200, build_telemetry_summary(self._rig_dir(), task_filter=self._hooks().task_filter))
 
+    def _handle_get_projects(self) -> None:
+        if self._has_sentinel_ancestor():
+            self._send_json(403, {"error": "Sentinel-protected rig is airgapped"})
+            return
+        rig_dir, hooks = self._rig_dir(), self._hooks()
+        fed_rigs = getattr(getattr(self, "server", None), "federate_rigs", ())
+        payload = build_projects_payload(rig_dir, fed_rigs, task_filter=hooks.task_filter)
+        etag = f'W/"{hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:24]}"'
+        if self._etag_matches(etag):
+            self._send_304(etag)
+            return
+        self._send_json(200, payload, etag=etag)
+
+    def _handle_get_epics(self, parsed: urllib.parse.ParseResult) -> None:
+        if self._has_sentinel_ancestor():
+            self._send_json(403, {"error": "Sentinel-protected rig is airgapped"})
+            return
+        repo_filter = (urllib.parse.parse_qs(parsed.query).get("repo") or [""])[0].strip() or None
+        rig_dir, hooks = self._rig_dir(), self._hooks()
+        fed_rigs = getattr(getattr(self, "server", None), "federate_rigs", ())
+        payload = build_epics_payload(rig_dir, fed_rigs, repo_filter=repo_filter, task_filter=hooks.task_filter)
+        etag = f'W/"{hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:24]}"'
+        if self._etag_matches(etag):
+            self._send_304(etag)
+            return
+        self._send_json(200, payload, etag=etag)
+
+    def _handle_post_sse_ticket(self) -> None:
+        issue = getattr(getattr(self, "server", None), "issue_sse_ticket", None)
+        if issue is None:
+            self._send_json(500, {"error": "SSE ticket issuer unavailable"})
+            return
+        self._send_json(200, {"ticket": issue(), "ttl_sec": int(_SSE_TICKET_TTL_SEC)})
+
     def _dispatch_api_get(self, parsed: urllib.parse.ParseResult) -> bool:
         path = parsed.path
         hooks = self._hooks()
         if path in (hooks.extra_get_handlers or {}):
             hooks.extra_get_handlers[path](self, parsed)
             return True
-        if path == "/api/health":
-            self._handle_health()
-        elif path == "/api/session":
-            self._handle_session()
-        elif path == "/api/telemetry/summary":
-            self._handle_get_telemetry_summary()
+        simple_routes: dict[str, Callable[[], None]] = {
+            "/api/health": self._handle_health,
+            "/api/session": self._handle_session,
+            "/api/projects": self._handle_get_projects,
+            "/api/telemetry/summary": self._handle_get_telemetry_summary,
+            "/api/needs-you": self._handle_get_needs_you,
+            "/api/custom-theme.css": self._handle_custom_theme,
+            "/api/tasks": self._handle_get_tasks,
+        }
+        if handler := simple_routes.get(path):
+            handler()
+            return True
+        if path == "/api/epics":
+            self._handle_get_epics(parsed)
         elif path in ("/api/doctor", "/api/nist-report", "/api/policy", "/api/bundle"):
-            srv = self.server
-            builders = {
-                "/api/doctor": build_doctor_payload,
-                "/api/nist-report": build_nist_report_payload,
-                "/api/policy": build_policy_payload,
-                "/api/bundle": lambda rd: build_bundle_payload(
-                    rd,
-                    raw_rig_dir=getattr(srv, "_raw_rig_dir", None),
-                    input_rig_dir=getattr(srv, "_input_rig_dir", None),
-                ),
-            }
-            self._handle_get_compliance_endpoint(parsed, builders[path])
-        elif path == "/api/needs-you":
-            self._handle_get_needs_you()
+            self._dispatch_compliance_get(parsed, path)
         elif path == "/api/press":
             self._handle_get_press(parsed)
-        elif path == "/api/custom-theme.css":
-            self._handle_custom_theme()
         elif path == "/api/events/stream":
             self._handle_events_stream(parsed)
         elif path.startswith("/api/review-card/"):
             self._handle_get_review_card(parsed)
         elif path == "/api/tasks/context":
             self._handle_get_task_context(parsed)
-        elif path == "/api/tasks":
-            with contextlib.closing(_open_readonly_or_rw_conn(self._rig_dir(), hooks)) as conn:
-                self._send_json(200, query_public_tasks(conn, hooks.task_filter))
         else:
             return False
         return True
+
+    def _handle_get_tasks(self) -> None:
+        hooks = self._hooks()
+        with contextlib.closing(_open_readonly_or_rw_conn(self._rig_dir(), hooks)) as conn:
+            self._send_json(200, query_public_tasks(conn, hooks.task_filter))
+
+    def _dispatch_compliance_get(self, parsed: urllib.parse.ParseResult, path: str) -> None:
+        srv = self.server
+        builders = {
+            "/api/doctor": build_doctor_payload,
+            "/api/nist-report": build_nist_report_payload,
+            "/api/policy": build_policy_payload,
+            "/api/bundle": lambda rd: build_bundle_payload(
+                rd,
+                raw_rig_dir=getattr(srv, "_raw_rig_dir", None),
+                input_rig_dir=getattr(srv, "_input_rig_dir", None),
+            ),
+        }
+        self._handle_get_compliance_endpoint(parsed, builders[path])
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
@@ -720,6 +773,8 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
             self._handle_post_edit(data)
         elif parsed.path == "/api/needs-you/resolve":
             self._handle_post_needs_you_resolve(data)
+        elif parsed.path == "/api/sse-ticket":
+            self._handle_post_sse_ticket()
         else:
             self._send_json(404, {"error": "Unknown POST endpoint"})
 
@@ -747,10 +802,35 @@ class StigmeRigUIServer(socketserver.ThreadingTCPServer):
         self._raw_rig_dir: Optional[Path] = Path(os.path.abspath(str(rig_dir))) if rig_dir else None
         self.rig_dir = Path(rig_dir).resolve() if rig_dir else resolve_rig_dir()
         self.hooks = hooks
+        raw_fed = getattr(hooks, "federate_rigs", ()) if hooks is not None else ()
+        self.federate_rigs: tuple[Path, ...] = tuple(Path(p).resolve() for p in raw_fed)
         self.csrf_token = csrf_token if csrf_token is not None else secrets.token_urlsafe(24)
         self.control_token = control_token if control_token is not None else secrets.token_urlsafe(24)
+        self._sse_tickets: dict[str, float] = {}
+        self._sse_ticket_lock = threading.Lock()
         self.started_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         super().__init__(server_address, RequestHandlerClass)
+
+    def issue_sse_ticket(self) -> str:
+        """Issue a bounded single-use SSE stream ticket valid for 30 seconds."""
+        now = time.monotonic()
+        with self._sse_ticket_lock:
+            expired = [tok for tok, exp in self._sse_tickets.items() if exp <= now]
+            for tok in expired:
+                self._sse_tickets.pop(tok, None)
+            while len(self._sse_tickets) >= _MAX_SSE_TICKETS:
+                oldest = next(iter(self._sse_tickets))
+                self._sse_tickets.pop(oldest, None)
+            ticket = secrets.token_urlsafe(24)
+            self._sse_tickets[ticket] = now + _SSE_TICKET_TTL_SEC
+            return ticket
+
+    def consume_sse_ticket(self, ticket: str) -> bool:
+        """Consume a single-use SSE stream ticket atomically if unexpired."""
+        now = time.monotonic()
+        with self._sse_ticket_lock:
+            exp = self._sse_tickets.pop(ticket, None)
+        return exp is not None and exp > now
 
 
 def create_ui_server(
@@ -759,13 +839,21 @@ def create_ui_server(
     *,
     hooks: Optional[ServerHooks] = None,
     control_token: Optional[str] = None,
+    federate_rigs: Sequence[Path] = (),
 ) -> StigmeRigUIServer:
     """Create a bound loopback StigmeRigUIServer instance."""
+    eff_hooks = hooks
+    if federate_rigs:
+        from dataclasses import replace
+
+        base = hooks if hooks is not None else ServerHooks()
+        merged = tuple(Path(p).resolve() for p in (*base.federate_rigs, *federate_rigs))
+        eff_hooks = replace(base, federate_rigs=merged)
     return StigmeRigUIServer(
         ("127.0.0.1", int(port)),
         StigmeRigUIHandler,
         rig_dir=rig_dir,
-        hooks=hooks,
+        hooks=eff_hooks,
         control_token=control_token,
     )
 
@@ -776,9 +864,16 @@ def run_ui_server(
     *,
     hooks: Optional[ServerHooks] = None,
     control_token: Optional[str] = None,
+    federate_rigs: Sequence[Path] = (),
 ) -> None:
     """Serve StigmeRig Kanban UI forever on 127.0.0.1."""
-    with create_ui_server(rig_dir=rig_dir, port=port, hooks=hooks, control_token=control_token) as httpd:
+    with create_ui_server(
+        rig_dir=rig_dir,
+        port=port,
+        hooks=hooks,
+        control_token=control_token,
+        federate_rigs=federate_rigs,
+    ) as httpd:
         bound_port = httpd.server_address[1]
         try:
             print(f"Serving StigmeRig UI at http://127.0.0.1:{bound_port}")
@@ -811,9 +906,16 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--port", type=int, default=DEFAULT_UI_PORT)
     parser.add_argument("--rig-dir", default=None)
     parser.add_argument("--control-token-file", default=None)
+    parser.add_argument("--federate", action="append", default=[], help="Read-only federated .stigmerig directory")
     args = parser.parse_args(argv)
     rig_dir = Path(args.rig_dir).resolve() if args.rig_dir else resolve_rig_dir()
-    run_ui_server(rig_dir=rig_dir, port=args.port, control_token=_read_control_token(args.control_token_file))
+    fed_rigs = [validate_federate_rig_dir(p) for p in args.federate]
+    run_ui_server(
+        rig_dir=rig_dir,
+        port=args.port,
+        control_token=_read_control_token(args.control_token_file),
+        federate_rigs=fed_rigs,
+    )
     return 0
 
 
