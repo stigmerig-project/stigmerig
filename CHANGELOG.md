@@ -3,6 +3,18 @@
 All notable public changes to StigmeRig are documented in this file.
 This project uses Semantic Versioning and keeps zero runtime dependencies (`dependencies = []`).
 
+## [0.14.0] - 2026-12-22
+
+### Added
+
+- **Antigravity MCP Plugin Installer (`mcp_plugin.py`, `skills_installer.py`, `guide.py`):** Added opt-in `--with-mcp-plugin` flag on `stigmerig install` (dry-run default, `--apply`, `--check`, `--uninstall`) writing `plugin.json`, `mcp_config.json`, and `assets/logo.svg` to `~/.gemini/config/plugins/stigmerig/` with sentinel and symlink/junction guards.
+- **Layer 2 Zero-Dependency OS Shortcut Launcher (`ui_shortcut.py`, `ui_lifecycle.py`, `ui/stigmerig.ico`):** Added `stigmerig ui install-shortcut` / `uninstall-shortcut` (dry-run default, `--apply`, `--desktop`, `--federate`) for Windows `.lnk` (via PowerShell env vars), macOS `.app`, and Linux `.desktop`. Allowed `--ensure --open --app-window` in `ui_lifecycle.py`.
+- **Desktop Native Feel Polish (`ui/manifest.json`, `ui/style.css`):** Added offline `64x64` `stigmerig.ico` to `manifest.json`, `overscroll-behavior: none`, and selective `user-select: none` on navigation chrome while keeping selectable inputs, code, hashes, and Press prose.
+
+### Fixed
+
+- **Antigravity Companion Entrypoints (`mcp_companion.py`):** Moved `aux_pane` and `global` entrypoints under `_meta["com.google.antigravity/ui"]` with display title `StigmeRig` while preserving standard SEP-1865 `_meta["ui"]["resourceUri"]`.
+
 ## [0.13.0] - 2026-12-22
 
 ### Added

@@ -34,6 +34,17 @@ html, body {
   font-size: 13px;
   line-height: 1.45;
   overflow-x: hidden;
+  overscroll-behavior: none;
+}
+
+.sr-header, .sr-nav, .sr-tab, .sr-chip, button {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+input, textarea, pre, code, .mono, .sr-press-prose {
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 button, input, select, textarea {

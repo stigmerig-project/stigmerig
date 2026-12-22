@@ -37,8 +37,13 @@ COMPANION_TOOL_SPECS: dict[str, dict[str, Any]] = {
             "ui": {
                 "resourceUri": COMPANION_APP_URI,
                 "visibility": ["model", "app"],
-                "entrypoints": ["aux_pane", "global"],
-            }
+            },
+            "com.google.antigravity/ui": {
+                "entrypoints": [
+                    {"type": "aux_pane", "title": "StigmeRig"},
+                    {"type": "global", "title": "StigmeRig"},
+                ]
+            },
         },
     },
     "companion_state": {
@@ -175,18 +180,83 @@ def _read_task_context(resolved_rig: Path, task_id: str) -> dict[str, Any]:
     return {"task_id": task_id, "title": str(row["title"] or task_id), "context_content": content}
 
 
+def _compact_press_journal(entry: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "epic_id": str(entry.get("epic_id") or entry.get("id") or ""),
+        "title": str(entry.get("title") or ""),
+        "counts": dict(entry.get("counts") or {}),
+        "open_follow_ups": list(entry.get("open_follow_ups") or ())[:5],
+        "friction_notes": list(entry.get("friction_notes") or ())[:5],
+    }
+
+
+def _compact_press_post(entry: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "task_id": str(entry.get("task_id") or entry.get("id") or ""),
+        "parent_id": entry.get("parent_id"),
+        "title": str(entry.get("title") or ""),
+        "status": str(entry.get("status") or ""),
+        "wait_state": str(entry.get("wait_state") or ""),
+        "summary": str(entry.get("summary") or "")[:400],
+        "audit_hash": entry.get("audit_hash"),
+    }
+
+
+def _compact_press_payload(scope: str, body: Mapping[str, Any], resolved_rig: Path) -> dict[str, Any]:
+    if scope == "front_page":
+        raw_journals = list(body.get("journals") or ())
+        compact_journals = [_compact_press_journal(j) for j in raw_journals[:16] if isinstance(j, Mapping)]
+        extra = max(0, len(raw_journals) - len(compact_journals))
+        return {
+            "tier": "front_page",
+            "repo_id": body.get("repo_id"),
+            "headline_counts": dict(body.get("headline_counts") or {}),
+            "budget_status": body.get("budget_status"),
+            "journals": compact_journals,
+            "truncated_epics": int(body.get("truncated_epics") or 0) + extra,
+        }
+    if scope == "journal":
+        raw_posts = list(body.get("posts") or body.get("entries") or ())
+        return {
+            "tier": "journal",
+            "repo_id": body.get("repo_id"),
+            "epic_id": body.get("epic_id"),
+            "title": body.get("title"),
+            "counts": dict(body.get("counts") or {}),
+            "posts": [_compact_press_post(p) for p in raw_posts[:24] if isinstance(p, Mapping)],
+        }
+    tid = str(body.get("task_id") or "").strip()
+    ctx = _read_task_context(resolved_rig, tid).get("context_content", "") if tid else ""
+    return {
+        "tier": "post",
+        "repo_id": body.get("repo_id"),
+        "task_id": tid,
+        "parent_id": body.get("parent_id"),
+        "title": body.get("title"),
+        "status": body.get("status"),
+        "summary": body.get("summary"),
+        "tradeoffs": list(body.get("tradeoffs") or ()),
+        "audit_hash": body.get("audit_hash"),
+        "markdown": str(body.get("markdown") or "")[:4000],
+        "context_content": str(ctx)[:12000],
+    }
+
+
 def _read_press_payload(resolved_rig: Path, arguments: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
     scope = str(arguments.get("scope") or "front_page").strip().lower()
     if scope not in ("front_page", "journal", "post"):
         return 400, {"error": f"Invalid press scope: {scope}"}
     qdb = resolved_rig / "queue.db"
     if not qdb.is_file() or _is_link_or_junction(qdb):
-        return 200, {"scope": scope, "recent_posts": [], "entries": []}
+        return 200, {"tier": scope, "journals": [], "posts": [], "entries": []}
     conn = open_readonly_sqlite(qdb)
     try:
-        return build_press_payload(conn, resolved_rig, scope=scope, target_id=arguments.get("id"))
+        code, body = build_press_payload(conn, resolved_rig, scope=scope, target_id=arguments.get("id"))
     finally:
         conn.close()
+    if code == 200 and isinstance(body, Mapping):
+        return 200, _compact_press_payload(scope, body, resolved_rig)
+    return code, body
 
 
 def dispatch_companion_tool(

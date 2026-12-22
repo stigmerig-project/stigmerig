@@ -269,23 +269,51 @@ button{font:inherit;color:inherit;background:none;border:none;cursor:pointer}
   function renderPress(root) {
     const p = state.press || {};
     if (state.pressScope === 'post') {
+      const nav = el('div', { className: 'cmp-row' },
+        el('strong', { text: p.title || state.pressId }),
+        el('div', { className: 'cmp-nav' },
+          p.parent_id ? el('button', { type: 'button', className: 'cmp-chip', text: 'Journal', on: { click: () => loadPress('journal', p.parent_id) } }) : null,
+          el('button', { type: 'button', className: 'cmp-chip', text: 'Front Page', on: { click: () => loadPress('front_page') } }),
+        ),
+      );
       root.appendChild(el('div', { className: 'cmp-card cmp-prose' },
-        el('div', { className: 'cmp-row' }, el('strong', { text: p.title || state.pressId }), el('button', { type: 'button', className: 'cmp-chip', text: 'Front Page', on: { click: () => loadPress('front_page') } })),
+        nav,
         el('input', { className: 'cmp-hash', value: String(p.audit_hash || p.entry_hash || 'unavailable'), readOnly: true }),
-        el('pre', { className: 'cmp-hash', text: String(p.context_content || 'Context.md unavailable.') }),
+        p.summary ? el('div', { text: String(p.summary) }) : null,
+        el('pre', { className: 'cmp-hash', text: String(p.context_content || p.markdown || 'Context.md unavailable.') }),
       ));
       return;
     }
-    const list = state.pressScope === 'journal' ? (p.entries || p.posts || []) : (p.recent_posts || p.posts || []);
-    const head = el('div', { className: 'cmp-row' }, el('strong', { text: state.pressScope === 'journal' ? ('Journal ' + state.pressId) : 'StigmeRig Press' }));
-    if (state.pressScope !== 'front_page') head.appendChild(el('button', { type: 'button', className: 'cmp-chip', text: 'Front Page', on: { click: () => loadPress('front_page') } }));
-    root.appendChild(head);
-    if (!list.length) { root.appendChild(el('div', { className: 'cmp-card muted', text: 'No Press entries yet.' })); return; }
-    list.slice(0, 16).forEach((entry) => {
-      const eid = entry.task_id || entry.id || '';
-      root.appendChild(el('button', { type: 'button', className: 'cmp-card', on: { click: () => loadPress('post', eid) } },
-        el('span', { className: 'mono', text: eid }),
-        el('span', { text: entry.title || entry.summary || eid }),
+    if (state.pressScope === 'journal') {
+      const posts = p.posts || p.entries || [];
+      root.appendChild(el('div', { className: 'cmp-row' },
+        el('strong', { text: (p.title || ('Journal ' + state.pressId)) }),
+        el('button', { type: 'button', className: 'cmp-chip', text: 'Front Page', on: { click: () => loadPress('front_page') } }),
+      ));
+      if (!posts.length) { root.appendChild(el('div', { className: 'cmp-card muted', text: 'No posts in this journal yet.' })); return; }
+      posts.slice(0, 24).forEach((entry) => {
+        const eid = entry.task_id || entry.id || '';
+        root.appendChild(el('button', { type: 'button', className: 'cmp-card', on: { click: () => loadPress('post', eid) } },
+          el('div', { className: 'cmp-row' }, el('span', { className: 'mono', text: eid }), el('span', { className: 'muted', text: entry.status || '' })),
+          el('span', { text: entry.title || entry.summary || eid }),
+        ));
+      });
+      return;
+    }
+    const journals = p.journals || [];
+    const hc = p.headline_counts || {};
+    root.appendChild(el('div', { className: 'cmp-row' },
+      el('strong', { text: 'StigmeRig Press' }),
+      el('span', { className: 'muted', text: (hc.epics || journals.length) + ' epics' }),
+    ));
+    if (!journals.length) { root.appendChild(el('div', { className: 'cmp-card muted', text: 'No Press entries yet.' })); return; }
+    journals.slice(0, 16).forEach((j) => {
+      const jid = j.epic_id || j.id || '';
+      const cnt = j.counts || {};
+      const stat = (cnt.done || 0) + '/' + (cnt.total || 0) + ' done';
+      root.appendChild(el('button', { type: 'button', className: 'cmp-card', on: { click: () => loadPress('journal', jid) } },
+        el('div', { className: 'cmp-row' }, el('span', { className: 'mono', text: jid }), el('span', { className: 'muted', text: stat })),
+        el('span', { text: j.title || jid }),
       ));
     });
   }

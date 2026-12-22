@@ -566,6 +566,8 @@ def add_install_parser(subparsers: Any) -> argparse.ArgumentParser:
     p_inst.add_argument("--check", action="store_true", help="Verify installed skill digests")
     p_inst.add_argument("--uninstall", action="store_true", help="Remove StigmeRig-managed skill directories")
     p_inst.add_argument("--with-ui-autostart", action="store_true", help="Opt-in: manage SessionStart UI autostart hooks")
+    p_inst.add_argument("--with-mcp-plugin", action="store_true", help="Opt-in: manage Antigravity MCP companion plugin")
+    p_inst.add_argument("--mcp-role", default=None, help="Explicit STIGMERIG_MCP_ROLE written to plugin mcp_config.json")
     p_inst.add_argument("--force", action="store_true", help="Allow overwriting or removing locally modified skills")
     p_inst.add_argument("--json", action="store_true", help="Emit JSON output")
     return p_inst
@@ -577,6 +579,10 @@ def _print_install_text(res: Dict[str, Any]) -> None:
         iv, bv = item.get("installed_version"), item.get("bundled_version")
         drift = f" @v{iv}!=v{bv}" if iv and bv and iv != bv and item.get("status") != "missing" else ""
         print(f"[{action}] {item['client']}:{item['skill']}{drift} -> {item['path']}")
+        if item.get("warning"):
+            print(f"[WARN] {item['warning']}")
+        if item.get("fix"):
+            print(f"Fix: {item['fix']}")
     for client, markers in res.get("pointer_suggestions", {}).items():
         hint = "add folderOpen task for 'python -m stigmerig ui --ensure --quiet'." if client == "vscode" else "add bounded StigmeRig ICM pointer block."
         print(f"[SUGGEST] Detected {client} ({', '.join(markers)}): {hint}")
@@ -604,6 +610,30 @@ def _run_ui_hook_action(args: argparse.Namespace, root: Path, res: Dict[str, Any
     res.setdefault("results", []).extend(hook_items)
 
 
+def _run_mcp_plugin_action(args: argparse.Namespace, root: Path, res: Dict[str, Any]) -> None:
+    """Append opt-in Antigravity MCP plugin inspection or mutation results."""
+    if not getattr(args, "with_mcp_plugin", False):
+        return
+    from stigmerig.mcp_plugin import sync_mcp_plugin
+
+    scan = scan_harnesses(root, scope=args.scope)
+    clients = _select_clients(scan, args.harness, args.scope)
+    dry_run = bool(getattr(args, "dry_run", False))
+    mcp_role = getattr(args, "mcp_role", None)
+    if getattr(args, "check", False):
+        items = sync_mcp_plugin(root, clients, action="check", mcp_role=mcp_role)
+        if any(it["status"] != "ok" for it in items):
+            res["ok"] = False
+    elif getattr(args, "uninstall", False):
+        act = "uninstall_apply" if (args.apply and not dry_run) else "uninstall_preview"
+        items = sync_mcp_plugin(root, clients, action=act)
+    elif (getattr(args, "apply", False) or getattr(args, "sync", False)) and not dry_run:
+        items = sync_mcp_plugin(root, clients, action="apply", mcp_role=mcp_role)
+    else:
+        items = sync_mcp_plugin(root, clients, action="preview", mcp_role=mcp_role)
+    res.setdefault("results", []).extend(items)
+
+
 def run_install_command(args: argparse.Namespace) -> int:
     """Execute `stigmerig install` safely without initializing databases."""
     root = Path(getattr(args, "root", ".")).resolve()
@@ -625,6 +655,7 @@ def run_install_command(args: argparse.Namespace) -> int:
                 mode = "preview"
             res = install_skills(root, pack=args.pack, harness=args.harness, scope=args.scope, mode=mode, force=bool(args.force))
         _run_ui_hook_action(args, root, res)
+        _run_mcp_plugin_action(args, root, res)
     except (ValueError, OSError) as exc:
         if getattr(args, "json", False):
             print(json.dumps({"ok": False, "error": str(exc)}, indent=2))

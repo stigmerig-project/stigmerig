@@ -63,7 +63,11 @@ def test_companion_tools_and_empty_args_open(tmp_path: Path) -> None:
     tools = _rpc(cfg, "tools/list")["result"]["tools"]
     assert len(tools) == 39
     by_name = {t["name"]: t for t in tools}
-    assert by_name["open_stigmerig_companion"]["_meta"]["ui"]["entrypoints"] == ["aux_pane", "global"]
+    assert by_name["open_stigmerig_companion"]["_meta"]["ui"]["resourceUri"] == "ui://stigmerig/companion.html"
+    assert by_name["open_stigmerig_companion"]["_meta"]["com.google.antigravity/ui"]["entrypoints"] == [
+        {"type": "aux_pane", "title": "StigmeRig"},
+        {"type": "global", "title": "StigmeRig"},
+    ]
 
     opened = _rpc(cfg, "tools/call", {"name": "open_stigmerig_companion", "arguments": {}})
     assert "error" not in opened and not opened["result"]["isError"]
@@ -111,3 +115,38 @@ def test_companion_html_static_invariants() -> None:
     for bad in ("inner" + "HTML", "outer" + "HTML", "insertAdjacent" + "HTML"):
         assert bad not in html
     assert mcp_companion.COMPANION_APP_URI == "ui://stigmerig/companion.html"
+    assert "p.journals" in html
+
+
+def test_companion_press_compacts_front_page_journal_and_post(tmp_path: Path) -> None:
+    rig = StigmeRigDB(rig_dir=tmp_path / ".stigmerig")
+    rig.init_rig(scaffold_icm=False)
+    for eidx in range(20):
+        eid = f"EPC-P{eidx:02d}"
+        rig.create_task(eid, f"Epic {eidx} with long summary " + ("word " * 10))
+        for tidx in range(3):
+            rig.create_task(f"TSK-P{eidx:02d}-{tidx}", f"Child task {tidx} " + ("detail " * 15), parent_id=eid)
+    cfg = _cfg(tmp_path)
+
+    fp_resp = _rpc(cfg, "tools/call", {"name": "companion_press", "arguments": {"scope": "front_page"}})
+    fp_text = fp_resp["result"]["content"][0]["text"]
+    assert len(fp_text.encode("utf-8")) < 32768
+    fp = json.loads(fp_text)
+    assert fp["tier"] == "front_page"
+    assert len(fp["journals"]) == 16
+    assert fp["truncated_epics"] >= 4
+    assert all("posts" not in j and "markdown" not in j for j in fp["journals"])
+
+    first_epic = fp["journals"][0]["epic_id"]
+    jr_resp = _rpc(cfg, "tools/call", {"name": "companion_press", "arguments": {"scope": "journal", "id": first_epic}})
+    jr = json.loads(jr_resp["result"]["content"][0]["text"])
+    assert jr["tier"] == "journal"
+    assert len(jr["posts"]) == 3
+
+    first_task = jr["posts"][0]["task_id"]
+    pt_resp = _rpc(cfg, "tools/call", {"name": "companion_press", "arguments": {"scope": "post", "id": first_task}})
+    pt = json.loads(pt_resp["result"]["content"][0]["text"])
+    assert pt["tier"] == "post"
+    assert pt["task_id"] == first_task
+    assert "title" in pt and "summary" in pt
+

@@ -30,8 +30,8 @@ StigmeRig runs locally on the Python 3.10+ standard library so multiple AI codin
 Install StigmeRig from GitHub with `pip` or `uv`:
 
 ```bash
-pip install "git+https://github.com/stigmerig-project/stigmerig.git@v0.13.0"
-uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v0.13.0"
+pip install "git+https://github.com/stigmerig-project/stigmerig.git@v0.14.0"
+uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v0.14.0"
 stigmerig --help
 ```
 
@@ -668,12 +668,42 @@ stigmerig ui stop
 - **Press Digests (`stigmerig press`)**: Emits `schema_version: 1` `front_page`, `journal`, or `post` JSON and markdown digests using `rules.sanitize_repo_id()`. Pass `--federate <rig_dir>` for airgap-safe multi-repo digests with worst-case `policy_status` and summed `mcp_rbac_deny`. Add `--strict` to exit `1` on `FAIL` policy or degraded audit chains.
 - **Escalation Precedents (`stigmerig escalation`)**: Exposes `list`, `resolve`, `promote`, `check`, `simulate` (dry-run), and `export --jsonl` backed by `escalation_precedents`. Enforces 60-day TTLs, fan-in (`> 5`) auto-demotion, monotonic `STIGMERIG_POLICY_CHAIN` / `policy.lock.json` (`floor_sha256`), `CODEOWNERS`, and optional `STIGMERIG_VERIFIED_PRINCIPAL`.
 
-## Native MCP Server (`stigmerig mcp`)
+## Native MCP Server and Companion App (`stigmerig mcp`)
 
-StigmeRig includes a zero-dependency `stdio` MCP server for host AI clients on Windows, macOS, and Linux.
-It exposes 34 typed planning, task, board, audit, gate, compliance, and read-only oversight tools without open ports or background daemons. Write escalation actions (`escalation resolve` and `escalation promote`) remain excluded from the MCP catalog.
+StigmeRig ships a zero-dependency `stdio` MCP server for host AI clients on Windows, macOS, and Linux.
+It exposes 39 tools on the `full` surface: 34 CLI-backed tools plus 5 SEP-1865 MCP App companion tools (`ui://stigmerig/companion.html`).
+Write escalation actions (`escalation resolve` and `escalation promote`) stay excluded from the CLI-backed catalog.
 
-### Windows Client Setup
+### Layer 1: Antigravity Plugin Companion (One Command)
+
+Install skills and the Antigravity MCP companion plugin together (preview by default; pass `--apply` to write):
+
+```bash
+stigmerig install --pack all --harness antigravity --root /path/to/repo --with-mcp-plugin --apply
+stigmerig install --pack all --harness antigravity --root /path/to/repo --with-mcp-plugin --mcp-role operator --apply
+stigmerig install --pack all --harness antigravity --root /path/to/repo --with-mcp-plugin --check
+stigmerig install --pack all --harness antigravity --with-mcp-plugin --uninstall --apply
+```
+
+On RBAC repos with `mcp.roles` in `rig.json`, pass `--mcp-role <role>` to set `STIGMERIG_MCP_ROLE`.
+The installer validates that `<role>` exists and warns if companion tools are missing (never editing `rig.json`).
+This writes `plugin.json`, `mcp_config.json`, and `assets/logo.svg` under `~/.gemini/config/plugins/stigmerig/`.
+Open **StigmeRig** from the side-pane `+` menu or left sidebar after refreshing MCP servers.
+
+### Layer 2: Desktop Launcher Shortcut (No Browser Tab Needed)
+
+Create a Start Menu shortcut on Windows, an app bundle on macOS, or a `.desktop` entry on Linux:
+
+```bash
+stigmerig ui install-shortcut --rig-dir .stigmerig
+stigmerig ui install-shortcut --rig-dir .stigmerig --apply
+stigmerig ui install-shortcut --rig-dir .stigmerig --desktop --apply
+stigmerig ui uninstall-shortcut --apply
+```
+
+Each shortcut runs `stigmerig ui --ensure --open --app-window` over loopback `127.0.0.1` with zero new runtime dependencies.
+
+### Windows Client Setup (Claude Code / Desktop / Cursor / VS Code)
 
 Set `PYTHONUTF8` to `1` and pass an absolute `--root` path because host MCP clients inherit their own working directory:
 
@@ -693,7 +723,7 @@ mcp_servers:
       PYTHONUTF8: "1"
 ```
 
-### macOS and Linux Client Setup
+### macOS and Linux Client Setup (Claude / Cursor / VS Code)
 
 ```json
 {

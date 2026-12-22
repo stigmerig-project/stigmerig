@@ -32,7 +32,7 @@ GUIDE_TOPICS: Dict[str, Dict[str, Any]] = {
     "install": {
         "summary": "Scan clients and install or sync skills.",
         "commands": ["stigmerig install", "stigmerig install --pack all --apply", "stigmerig install --check"],
-        "flags": ["--pack", "--harness", "--scope", "--root", "--dry-run", "--apply", "--sync", "--check", "--uninstall", "--with-ui-autostart", "--force", "--json"],
+        "flags": ["--pack", "--harness", "--scope", "--root", "--dry-run", "--apply", "--sync", "--check", "--uninstall", "--with-ui-autostart", "--with-mcp-plugin", "--mcp-role", "--force", "--json"],
         "exit_codes": {"0": "Preview or operation succeeded", "1": "Drift, local modification, or unsafe path"},
         "json_keys": ["ok", "mode", "detected", "actions", "skills"],
     },

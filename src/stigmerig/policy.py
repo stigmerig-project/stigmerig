@@ -327,11 +327,12 @@ def _check_teams_section(raw: Mapping[str, Any], issues: List[Dict[str, str]]) -
 
 
 def _check_mcp_tool_names(tools: Sequence[str], field: str, issues: List[Dict[str, str]]) -> set[str]:
+    from stigmerig.mcp_plugin import COMPANION_REQUIRED_TOOLS
     from stigmerig.mcp_tools import TOOL_SPECS
 
     valid: set[str] = set()
     for name in tools:
-        if name not in TOOL_SPECS:
+        if name not in TOOL_SPECS and name not in COMPANION_REQUIRED_TOOLS:
             _add_issue(issues, "FAIL", "unknown_mcp_tool", field, "Unknown MCP tool name in policy list")
         else:
             valid.add(name)
@@ -1347,6 +1348,19 @@ _STARTER_TEAM_ROLES: Dict[str, List[str]] = {
         "stigmerig_secrets_scan",
         "stigmerig_nist_report",
     ],
+    "operator": [
+        "open_stigmerig_companion",
+        "companion_state",
+        "companion_resolve",
+        "companion_get_context",
+        "companion_press",
+        "stigmerig_guide",
+        "stigmerig_task_list",
+        "stigmerig_task_get",
+        "stigmerig_doctor",
+        "stigmerig_press",
+        "stigmerig_audit_verify",
+    ],
 }
 
 
@@ -1418,7 +1432,7 @@ def _prepare_rbac_migration(
     )
     teams_note = "preserved" if "allowed_teams" in existing else ",".join(team_list)
     mcp_ex = existing.get("mcp") if isinstance(existing.get("mcp"), Mapping) else {}
-    roles_note = "preserved" if "roles" in mcp_ex else "observer,builder,verifier"
+    roles_note = "preserved" if "roles" in mcp_ex else "observer,builder,verifier,operator"
     next_cmd = f"stigmerig policy migrate --to {target} --teams {','.join(team_list)}"
     if include_witness_anchor:
         next_cmd += " --witness-anchor"

@@ -432,6 +432,15 @@ def add_ui_parser(subparsers: Any) -> Any:
         p_act.add_argument("--federate", action="append", default=[], help=argparse.SUPPRESS if "argparse" in globals() else "Unsupported for status/stop")
         p_act.add_argument("--rig-dir", default=None, help="Explicit .stigmerig directory path")
         p_act.add_argument("--json", action="store_true", help="Emit JSON output")
+    for act in ("install-shortcut", "uninstall-shortcut"):
+        p_sc = ui_sub.add_parser(act, help=f"{act.replace('-', ' ').title()} OS launcher shortcut for chromeless UI")
+        p_sc.add_argument("--apply", action="store_true", help="Write or remove shortcut (default: dry-run preview)")
+        p_sc.add_argument("--dry-run", action="store_true", help="Preview shortcut paths without modifying disk")
+        p_sc.add_argument("--desktop", action="store_true", help="Also manage Desktop shortcut on Windows")
+        p_sc.add_argument("--federate", action="append", default=[], help="Read-only federated .stigmerig directory")
+        p_sc.add_argument("--allow-sentinel", action="store_true", help="Allow sentinel-guarded directories")
+        p_sc.add_argument("--rig-dir", default=None, help="Explicit .stigmerig directory path")
+        p_sc.add_argument("--json", action="store_true", help="Emit JSON output")
     return p_ui
 
 
@@ -461,8 +470,8 @@ def _validate_ui_args(args: Any) -> Optional[str]:
         return "--federate is not supported for status/stop"
     if hook and not ensure:
         return "--hook requires --ensure"
-    if app_win and (ensure or action in ("status", "stop")):
-        return "--app-window is only supported for foreground 'stigmerig ui'"
+    if app_win and action in ("status", "stop", "install-shortcut", "uninstall-shortcut"):
+        return "--app-window is not supported for this ui subcommand"
     if port is not None and (isinstance(port, bool) or not (1 <= int(port) <= 65535)):
         return "--port must be between 1 and 65535"
     return None
@@ -506,9 +515,32 @@ def _run_ensure_ui(args: Any, rig_dir: Path, is_hook: bool) -> int:
         res = {"ok": False, "error": str(exc)}
     if is_hook:
         return _emit_hook_result(res)
-    if res.get("ok") and getattr(args, "open", False) and res.get("url"):
-        _open_ui_browser(str(res["url"]), False)
+    if res.get("ok") and (getattr(args, "open", False) or getattr(args, "app_window", False)) and res.get("url"):
+        _open_ui_browser(str(res["url"]), bool(getattr(args, "app_window", False)))
     return _emit_cli_result(args, res, f"StigmeRig UI running at {res.get('url', '')}")
+
+
+def _run_shortcut_action(args: Any, rig_dir: Path, action: str) -> int:
+    from stigmerig.ui_shortcut import install_ui_shortcut, uninstall_ui_shortcut
+
+    do_apply = bool(getattr(args, "apply", False)) and not bool(getattr(args, "dry_run", False))
+    desktop = bool(getattr(args, "desktop", False))
+    if action == "uninstall-shortcut":
+        res = uninstall_ui_shortcut(apply=do_apply, desktop=desktop)
+        msg = f"Removed {len(res.get('removed', []))} shortcut(s)" if do_apply else f"Would remove: {', '.join(res.get('paths', [])) or 'none'}"
+        return _emit_cli_result(args, res, msg)
+    fed_rigs, fed_err = _resolve_federate_rigs(args)
+    if fed_err is not None:
+        return _emit_cli_result(args, {"ok": False, "error": fed_err}, "")
+    res = install_ui_shortcut(
+        rig_dir,
+        apply=do_apply,
+        desktop=desktop,
+        allow_sentinel=bool(getattr(args, "allow_sentinel", False)),
+        federate_rigs=fed_rigs,
+    )
+    label = "Installed" if do_apply else "Would install"
+    return _emit_cli_result(args, res, f"{label} shortcut: {', '.join(res.get('paths', []))}")
 
 
 def run_ui_command(args: Any) -> int:
@@ -531,6 +563,8 @@ def run_ui_command(args: Any) -> int:
     if action == "stop":
         res = stop_ui_server(rig_dir)
         return _emit_cli_result(args, res, "Stopped StigmeRig UI" if res.get("stopped") else "Already stopped")
+    if action in ("install-shortcut", "uninstall-shortcut"):
+        return _run_shortcut_action(args, rig_dir, action)
     if getattr(args, "ensure", False):
         return _run_ensure_ui(args, rig_dir, is_hook)
     return _run_foreground_ui(args, rig_dir)
