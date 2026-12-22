@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import contextlib
 import sqlite3
 import sys
 from pathlib import Path
@@ -224,10 +225,11 @@ def test_audit_witness_verify_min_entries_tampered_audit_db_fails_closed(
     rig.log_audit("TSK-3", "approve", "agent-b", "verified", payload="entry-3")
     capsys.readouterr()
 
-    with sqlite3.connect(str(rig.audit_db_path)) as conn:
-        conn.execute("DROP TRIGGER IF EXISTS prevent_audit_update")
-        conn.execute("UPDATE audit_log SET action = 'tampered' WHERE id = 1")
-        conn.commit()
+    with contextlib.closing(sqlite3.connect(str(rig.audit_db_path))) as conn:
+        with conn:
+            conn.execute("DROP TRIGGER IF EXISTS prevent_audit_update")
+            conn.execute("UPDATE audit_log SET action = 'tampered' WHERE id = 1")
+            conn.commit()
 
     rc = cli.main(
         [

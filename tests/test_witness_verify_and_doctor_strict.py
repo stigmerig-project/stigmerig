@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import contextlib
 import sqlite3
 import subprocess
 import sys
@@ -50,7 +51,7 @@ def _witness_rig_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
     rig.init_rig(scaffold_icm=False)
     rig.log_audit("TSK-WIT-1", "verify", "agent-1", "verified", payload="ok")
     for db_path in (rig.queue_db_path, rig.audit_db_path):
-        with sqlite3.connect(str(db_path)) as conn:
+        with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
     return repo
 
@@ -175,7 +176,7 @@ def test_verify_audit_witness_live_prefix_and_fail_closed_cases(tmp_path: Path, 
     assert ok_prefix["live_entries"] == ok_prefix["entries"] + 1
 
     # 7. Shrunk audit.db (e.g. rollback to an earlier valid snapshot with fewer entries) fails closed.
-    with sqlite3.connect(str(rig.audit_db_path)) as conn:
+    with contextlib.closing(sqlite3.connect(str(rig.audit_db_path))) as conn:
         conn.execute("DROP TRIGGER IF EXISTS prevent_audit_delete")
         conn.execute("DELETE FROM audit_log WHERE id > 1")
         conn.execute("UPDATE sqlite_sequence SET seq = 1 WHERE name = 'audit_log'")
@@ -251,7 +252,7 @@ def test_cli_doctor_strict_healthy_vs_warnings(
     db = StigmeRigDB(rig_dir=rig_dir)
     db.create_task("TSK-DOC-1", "Lease check task")
     assert db.claim_task("TSK-DOC-1", agent="worker-1") is True
-    with sqlite3.connect(str(db.queue_db_path)) as conn:
+    with contextlib.closing(sqlite3.connect(str(db.queue_db_path))) as conn:
         conn.execute("UPDATE tasks SET lease_until = '2020-01-01T00:00:00Z' WHERE id = 'TSK-DOC-1'")
         conn.commit()
 

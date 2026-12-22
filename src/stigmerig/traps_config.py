@@ -353,7 +353,7 @@ def _default_rig_config() -> Dict[str, Any]:
         "plan_review": {"independence_mode": "zero_episode"},
         "traps": {"registry_path": None},
         "scan": {
-            "exclude_dirs": (),
+            "exclude_dirs": (".git", ".worktrees", ".stigmerig", "node_modules", ".venv", "__pycache__"),
             "exclude_rel_prefixes": (),
             "sentinel_files": (),
             "ignore_files": (),

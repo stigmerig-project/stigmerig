@@ -1,4 +1,5 @@
 """Hermetic tests for DB upfront validation, evidence/trap guards, and WORM audit table checks."""
+import contextlib
 import concurrent.futures, hashlib, json, os, sqlite3, threading
 from pathlib import Path
 import pytest
@@ -292,11 +293,12 @@ def test_init_rig_rejects_legacy_audit_schema_without_entry_hash(tmp_path: Path)
     """Fail loudly when opening a legacy v1 audit_log table lacking entry_hash."""
     rig_dir = tmp_path / ".stigmerig"
     rig_dir.mkdir()
-    with sqlite3.connect(rig_dir / "audit.db") as conn:
-        conn.execute(
-            "CREATE TABLE audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT NOT NULL, previous_hash TEXT)"
-        )
-        conn.commit()
+    with contextlib.closing(sqlite3.connect(rig_dir / "audit.db")) as conn:
+        with conn:
+            conn.execute(
+                "CREATE TABLE audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT NOT NULL, previous_hash TEXT)"
+            )
+            conn.commit()
     db = StigmeRigDB(rig_dir)
     with pytest.raises(RuntimeError, match="Legacy audit_log schema detected"):
         db.init_rig(scaffold_icm=False)

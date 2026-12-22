@@ -1,4 +1,5 @@
 """Hermetic tests for TelemetryExporter schema guards, timestamp parsing, self-parent cycles, and markdown escaping."""
+import contextlib
 import json, re, sqlite3
 from pathlib import Path
 import pytest
@@ -9,16 +10,18 @@ from stigmerig.telemetry import TelemetryExporter, evaluate_western_electric_ban
 
 def test_get_events_missing_task_id_column_and_blank_rows(tmp_path: Path) -> None:
     (tmp_path / "nc").mkdir()
-    with sqlite3.connect(tmp_path / "nc" / "queue.db") as conn:
-        conn.execute("CREATE TABLE task_events (id INTEGER PRIMARY KEY, event_type TEXT, agent TEXT, timestamp TEXT)")
-        conn.execute("INSERT INTO task_events VALUES (1, 'created', 'W1', '2026-03-01T10:00:00Z')")
+    with contextlib.closing(sqlite3.connect(tmp_path / "nc" / "queue.db")) as conn:
+        with conn:
+            conn.execute("CREATE TABLE task_events (id INTEGER PRIMARY KEY, event_type TEXT, agent TEXT, timestamp TEXT)")
+            conn.execute("INSERT INTO task_events VALUES (1, 'created', 'W1', '2026-03-01T10:00:00Z')")
     exp_nc = TelemetryExporter(StigmeRigDB(rig_dir=tmp_path / "nc"))
     assert exp_nc.get_events() == [] and exp_nc.get_events("T1") == [] and exp_nc.compute_duration_metrics() == []
     assert "No events recorded" in exp_nc.generate_mermaid_sequence()
     (tmp_path / "bl").mkdir()
-    with sqlite3.connect(tmp_path / "bl" / "queue.db") as conn:
-        conn.execute("CREATE TABLE task_events (id INTEGER PRIMARY KEY, task_id TEXT, event_type TEXT, agent TEXT, timestamp TEXT)")
-        conn.executemany("INSERT INTO task_events (task_id, event_type, agent, timestamp) VALUES (?, 'created', 'W1', '2026-03-01T10:00:00Z')", [(None,), ("",), ("  \t\n ",), ("TSK-OK",)])
+    with contextlib.closing(sqlite3.connect(tmp_path / "bl" / "queue.db")) as conn:
+        with conn:
+            conn.execute("CREATE TABLE task_events (id INTEGER PRIMARY KEY, task_id TEXT, event_type TEXT, agent TEXT, timestamp TEXT)")
+            conn.executemany("INSERT INTO task_events (task_id, event_type, agent, timestamp) VALUES (?, 'created', 'W1', '2026-03-01T10:00:00Z')", [(None,), ("",), ("  \t\n ",), ("TSK-OK",)])
     exp_bl = TelemetryExporter(StigmeRigDB(rig_dir=tmp_path / "bl"))
     assert [e["task_id"] for e in exp_bl.get_events()] == ["TSK-OK"] == [m["task_id"] for m in exp_bl.compute_duration_metrics()]
     assert "Create TSK-OK" in exp_bl.generate_mermaid_sequence()

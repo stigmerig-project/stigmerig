@@ -7,6 +7,7 @@ import io
 import json
 import math
 from pathlib import Path
+import contextlib
 import sqlite3
 import sys
 from typing import Any, Dict, List
@@ -97,17 +98,19 @@ def test_get_task_usage_summary_strictly_read_only_without_table(tmp_path: Path)
     assert db.get_task_usage_summary() == expected_empty
     assert not db.queue_db_path.exists()
 
-    with sqlite3.connect(db.queue_db_path) as conn:
-        conn.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, parent_id TEXT)")
-        conn.execute("INSERT INTO tasks (id, parent_id) VALUES ('TSK-1', NULL)")
-        conn.commit()
+    with contextlib.closing(sqlite3.connect(db.queue_db_path)) as conn:
+        with conn:
+            conn.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, parent_id TEXT)")
+            conn.execute("INSERT INTO tasks (id, parent_id) VALUES ('TSK-1', NULL)")
+            conn.commit()
 
     assert db.get_task_usage_summary() == expected_empty
 
-    with sqlite3.connect(db.queue_db_path) as conn:
-        row = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_usage'"
-        ).fetchone()
+    with contextlib.closing(sqlite3.connect(db.queue_db_path)) as conn:
+        with conn:
+            row = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_usage'"
+            ).fetchone()
     assert row is None
 
 

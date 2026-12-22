@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import contextlib
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -33,10 +34,11 @@ def _run_cli(capsys: pytest.CaptureFixture[str], argv: list[str]) -> tuple[int, 
 def _tamper_audit_chain(rig: StigmeRigDB) -> None:
     rig.log_audit("TSK-AUD-1", "create", "agent-a", "verified", payload="first")
     rig.log_audit("TSK-AUD-2", "review", "agent-a", "verified", payload="second")
-    with sqlite3.connect(str(rig.audit_db_path)) as conn:
-        conn.execute("DROP TRIGGER IF EXISTS prevent_audit_update")
-        conn.execute("UPDATE audit_log SET previous_hash = ? WHERE id = 2", ("0" * 64,))
-        conn.commit()
+    with contextlib.closing(sqlite3.connect(str(rig.audit_db_path))) as conn:
+        with conn:
+            conn.execute("DROP TRIGGER IF EXISTS prevent_audit_update")
+            conn.execute("UPDATE audit_log SET previous_hash = ? WHERE id = 2", ("0" * 64,))
+            conn.commit()
 
 
 def _healthy_digest() -> dict[str, Any]:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import contextlib
 import sqlite3
 import sys
 from pathlib import Path
@@ -207,10 +208,11 @@ def test_cli_audit_report_witness_and_tamper_exit_1(
     assert wit_data["audit_chain"]["ok"] is True
 
     # Tamper directly with audit_log and verify CLI `audit witness` returns exit code 1.
-    with sqlite3.connect(str(rig.audit_db_path)) as conn:
-        conn.execute("DROP TRIGGER IF EXISTS prevent_audit_update")
-        conn.execute("UPDATE audit_log SET action = 'tampered_action' WHERE id = 1")
-        conn.commit()
+    with contextlib.closing(sqlite3.connect(str(rig.audit_db_path))) as conn:
+        with conn:
+            conn.execute("DROP TRIGGER IF EXISTS prevent_audit_update")
+            conn.execute("UPDATE audit_log SET action = 'tampered_action' WHERE id = 1")
+            conn.commit()
 
     rc_bad = cli.main(["--rig-dir", str(rig.rig_dir), "audit", "witness"])
     assert rc_bad == 1

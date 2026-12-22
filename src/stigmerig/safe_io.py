@@ -9,10 +9,10 @@ from pathlib import Path
 from typing import Any
 
 _MAX_SAFE_JSON_BYTES: int = 2 * 1024 * 1024
-_LINK_REPARSE_TAGS: tuple[int, ...] = (
+_LINK_REPARSE_TAGS: frozenset[int] = frozenset({
     getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
     getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
-)
+})
 
 
 def is_reparse_or_junction(path: Path) -> bool:

@@ -12,6 +12,8 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from stigmerig.safe_io import is_reparse_or_junction as _is_link
+
 SKILL_PACKS: Dict[str, Tuple[str, ...]] = {
     "core": ("stigmerig",),
     "workflows": ("stigmerig-plan-review", "stigmerig-sprint-batch", "stigmerig-retro", "stigmerig-pushback"),
@@ -34,10 +36,6 @@ _UI_AUTOSTART_CMD_MARKER = "stigmerig ui --ensure"
 
 _STAMP_RE = re.compile(r"^<!--\s*stigmerig:skill\s+sha256=([0-9a-f]{16})\s+version=([^\s>]+)\s*-->$")
 _FM_CLOSE_RE = re.compile(r"\A---\r?\n.*?\r?\n---\r?\n", re.DOTALL)
-
-
-def _is_link(path: Path) -> bool:
-    return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
 
 
 def _package_version() -> str:

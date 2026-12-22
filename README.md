@@ -30,8 +30,8 @@ StigmeRig runs locally on the Python 3.10+ standard library so multiple AI codin
 Install StigmeRig from GitHub with `pip` or `uv`:
 
 ```bash
-pip install "git+https://github.com/stigmerig-project/stigmerig.git@v0.10.0"
-uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v0.10.0"
+pip install "git+https://github.com/stigmerig-project/stigmerig.git@v0.11.0"
+uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v0.11.0"
 stigmerig --help
 ```
 

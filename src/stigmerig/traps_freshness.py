@@ -374,6 +374,18 @@ def _apply_freshness_mapping(
     return resolved_days, protected_globs
 
 
+def _load_freshness_dict(path: Path, label: str) -> Dict[str, Any]:
+    from stigmerig.safe_io import read_regular_nonlink_json
+
+    try:
+        raw = read_regular_nonlink_json(path)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Invalid {label} configuration in {path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(f"Invalid {label} configuration in {path}: expected JSON object")
+    return raw
+
+
 def _resolve_freshness_config(
     rig_dir: Optional[Path],
     targets_json: Optional[Path],
@@ -383,52 +395,22 @@ def _resolve_freshness_config(
     resolved_days = 180
     protected_globs: Tuple[str, ...] = ("**/migrations/**", "**/contracts/**")
 
-    if rig_dir is not None:
-        rig_cfg = Path(rig_dir) / "rig.json"
-        if rig_cfg.exists():
-            try:
-                from stigmerig.safe_io import read_regular_nonlink_json
-
-                raw_rig = read_regular_nonlink_json(rig_cfg)
-            except (OSError, ValueError) as exc:
-                raise ValueError(f"Invalid rig configuration in {rig_cfg}: {exc}") from exc
-            if not isinstance(raw_rig, dict):
-                raise ValueError(f"Invalid rig configuration in {rig_cfg}: expected JSON object")
-            resolved_days, protected_globs = _apply_freshness_mapping(
-                raw_rig,
-                str(rig_cfg),
-                platform_targets,
-                resolved_days,
-                protected_globs,
-            )
-
+    if rig_dir is not None and (rig_cfg := Path(rig_dir) / "rig.json").exists():
+        resolved_days, protected_globs = _apply_freshness_mapping(
+            _load_freshness_dict(rig_cfg, "rig"), str(rig_cfg), platform_targets, resolved_days, protected_globs,
+        )
     if targets_json is not None:
         t_path = Path(targets_json)
         if not t_path.exists():
             raise FileNotFoundError(f"Targets configuration file not found: {t_path}")
-        from stigmerig.safe_io import read_regular_nonlink_json
-
-        raw_targets = read_regular_nonlink_json(t_path)
-        if not isinstance(raw_targets, dict):
-            raise ValueError(f"Invalid targets configuration in {t_path}: expected JSON object")
         resolved_days, protected_globs = _apply_freshness_mapping(
-            raw_targets,
-            str(t_path),
-            platform_targets,
-            resolved_days,
-            protected_globs,
+            _load_freshness_dict(t_path, "targets"), str(t_path), platform_targets, resolved_days, protected_globs,
             allow_flat_targets=True,
         )
-
-    if stale_days is not None:
-        if isinstance(stale_days, bool) or not isinstance(stale_days, int) or stale_days < 1:
-            raise ValueError("stale_days must be a positive integer")
-        resolved_days = stale_days
-
-    if isinstance(resolved_days, bool) or not isinstance(resolved_days, int) or resolved_days < 1:
+    final_days = stale_days if stale_days is not None else resolved_days
+    if isinstance(final_days, bool) or not isinstance(final_days, int) or final_days < 1:
         raise ValueError("stale_days must be a positive integer")
-
-    return platform_targets, resolved_days, protected_globs
+    return platform_targets, final_days, protected_globs
 
 
 def _git_ls_files_proc(repo_root: Path) -> Optional[subprocess.CompletedProcess[str]]:

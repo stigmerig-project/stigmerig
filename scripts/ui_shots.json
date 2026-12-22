@@ -122,6 +122,33 @@
         { "type": "wait_for_selector", "selector": ".press-headline" },
         { "type": "wait_for_text", "selector": ".press-deck", "contains": "EPIC-100" }
       ]
+    },
+    {
+      "id": "ui-shortcuts-modal",
+      "filename": "stigmerig-ui-shortcuts-modal.png",
+      "theme": "obsidian",
+      "viewport": [1440, 900],
+      "actions": [
+        { "type": "press", "key": "?" },
+        { "type": "wait_for_selector", "selector": "#shortcuts-overlay:not(.hidden)" }
+      ]
+    },
+    {
+      "id": "ui-mobile-390",
+      "filename": "stigmerig-ui-mobile-390.png",
+      "theme": "obsidian",
+      "viewport": [390, 844],
+      "actions": []
+    },
+    {
+      "id": "ui-tablet-768",
+      "filename": "stigmerig-ui-tablet-768.png",
+      "theme": "daylight",
+      "viewport": [768, 900],
+      "actions": [
+        { "type": "click", "selector": "#btn-view-needs-you" },
+        { "type": "wait_for_selector", "selector": ".triage-card[data-task-id=\"API-103\"]" }
+      ]
     }
   ]
 }

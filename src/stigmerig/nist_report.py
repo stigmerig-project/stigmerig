@@ -18,12 +18,14 @@ from stigmerig.db_helpers import (
     GENESIS_HASH,
     SHA256_HEX_PATTERN,
     _GIT_ENV_STRIP,
+    _MAX_RIG_JSON_BYTES,
     _build_audit_detailed_from_snapshot,
     _has_rig_reparse_link,
     _is_reparse_link,
     _read_regular_nonlink_text,
     is_audit_chain_monkeypatched,
     open_sqlite_readonly,
+    verify_audit_prefix_readonly,
     verify_audit_snapshot_readonly,
 )
 from stigmerig.rules import SCHEMA_VERSION
@@ -108,7 +110,10 @@ def _build_witness_cache_key(
         return None
     wal_path = target / "audit.db-wal"
     packed_refs = git_entry / "packed-refs"
-    if _is_reparse_link(wal_path) or _is_reparse_link(packed_refs):
+    git_cfg = git_entry / "config"
+    rig_cfg = target / "rig.json"
+    policy_lock = target / "policy.lock.json"
+    if any(_is_reparse_link(p) for p in (wal_path, packed_refs, git_cfg, rig_cfg, policy_lock)):
         return None
     loose_sig = (0, 0, 0, 0)
     valid_tag = _extract_witness_anchor_tag(eff_witness)
@@ -125,6 +130,9 @@ def _build_witness_cache_key(
         str(audit.get("head_hash", "")),
         _stat_sig(wal_path),
         _stat_sig(packed_refs),
+        _stat_sig(git_cfg),
+        _stat_sig(rig_cfg),
+        _stat_sig(policy_lock),
         loose_sig,
     )
 
@@ -552,12 +560,89 @@ def render_nist_report_markdown(report: Mapping[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _read_policy_file_checked(path: Path, rig_path: Path) -> tuple[Optional[str], Optional[str]]:
+    if _is_reparse_link(path):
+        return None, f"Refusing symlink/reparse policy file: {path.name}"
+    if not os.path.lexists(path):
+        return None, None
+    text = _read_regular_nonlink_text(path, rig_path, max_bytes=_MAX_RIG_JSON_BYTES)
+    if text is None:
+        return None, f"Unreadable, non-regular, or oversized policy file: {path.name}"
+    return text, None
+
+
+def _collect_policy_digest(rig_dir: Path) -> Dict[str, Optional[str]]:
+    """Collect redacted SHA-256 digests of rig.json and policy.lock.json floor (fail-closed)."""
+    rig_path = Path(rig_dir)
+    if _is_reparse_link(rig_path):
+        return {"rig_json_sha256": None, "policy_lock_floor_sha256": None, "_error": "Refusing symlinked rig_dir"}
+    rig_text, rig_err = _read_policy_file_checked(rig_path / "rig.json", rig_path)
+    if rig_err:
+        return {"rig_json_sha256": None, "policy_lock_floor_sha256": None, "_error": rig_err}
+    rig_sha = hashlib.sha256(rig_text.encode("utf-8")).hexdigest() if rig_text is not None else None
+    lock_text, lock_err = _read_policy_file_checked(rig_path / "policy.lock.json", rig_path)
+    if lock_err:
+        return {"rig_json_sha256": rig_sha, "policy_lock_floor_sha256": None, "_error": lock_err}
+    floor_sha: Optional[str] = None
+    if lock_text is not None:
+        try:
+            lock_obj = json.loads(lock_text)
+        except (ValueError, RecursionError):
+            return {"rig_json_sha256": rig_sha, "policy_lock_floor_sha256": None, "_error": "Corrupt policy.lock.json"}
+        raw_floor = lock_obj.get("floor_sha256") if isinstance(lock_obj, dict) else None
+        if not isinstance(raw_floor, str) or not SHA256_HEX_PATTERN.fullmatch(raw_floor):
+            return {"rig_json_sha256": rig_sha, "policy_lock_floor_sha256": None, "_error": "Invalid policy.lock.json floor_sha256"}
+        floor_sha = raw_floor.lower()
+    return {"rig_json_sha256": rig_sha, "policy_lock_floor_sha256": floor_sha}
+
+
+def _verify_witness_policy_digest(rig_dir: Path, witness: Mapping[str, Any]) -> tuple[bool, str]:
+    """Verify optional policy_digest block; absent/None stays valid for v1 backward compatibility."""
+    if "policy_digest" not in witness or witness.get("policy_digest") is None:
+        return True, ""
+    expected = witness.get("policy_digest")
+    if not isinstance(expected, Mapping):
+        return False, "Invalid policy_digest object in witness"
+    live = _collect_policy_digest(rig_dir)
+    if live.get("_error"):
+        return False, f"Witness policy_digest check failed: {live['_error']}"
+    for key in ("rig_json_sha256", "policy_lock_floor_sha256"):
+        exp_val = expected.get(key)
+        if exp_val is None:
+            if live[key] is not None:
+                return False, f"Witness policy_digest.{key} missing for active policy file"
+            continue
+        if not isinstance(exp_val, str) or not SHA256_HEX_PATTERN.fullmatch(exp_val):
+            return False, f"Invalid witness policy_digest.{key} SHA-256 hex digest"
+        if live[key] is None or live[key].lower() != exp_val.lower():
+            return False, f"Witness policy_digest.{key} mismatch"
+    return True, ""
+
+
+def _verify_live_against_witness(resolved: Path, live: Mapping[str, Any], chain: Mapping[str, Any]) -> tuple[bool, bool, str]:
+    """Verify live audit.db matches witness chain digest at full length or historical prefix."""
+    w_entries, l_entries = int(chain["entries"]), int(live["entries"])
+    if l_entries < w_entries:
+        return False, False, f"Live audit.db shrank ({l_entries} < {w_entries})"
+    exp_merkle, exp_head = chain["merkle_root"].lower(), chain["head_hash"].lower()
+    if l_entries == w_entries:
+        if live["merkle_root"].lower() != exp_merkle or live["head_hash"].lower() != exp_head:
+            return False, False, "Live audit.db merkle_root or head_hash mismatch"
+        return True, False, ""
+    pfx = verify_audit_prefix_readonly(resolved, w_entries)
+    if not pfx["ok"]:
+        return False, True, f"Prefix verification failed: {pfx['message']}"
+    if pfx["merkle_root"].lower() != exp_merkle or pfx["head_hash"].lower() != exp_head:
+        return False, True, "Live audit.db historical prefix merkle_root or head_hash mismatch"
+    return True, True, ""
+
+
 def build_audit_witness(rig_dir: Path) -> Dict[str, Any]:
     """Emit externally anchorable Merkle witness JSON without raw payloads or local HMAC keys."""
     raw_rig = Path(rig_dir)
     target = raw_rig if _is_reparse_link(raw_rig) else raw_rig.resolve()
     audit = _collect_audit_head(target)
-    return {
+    witness: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "receipt_type": "stigmerig.audit.witness.v1",
         "generated_at": _utc_now_iso(),
@@ -573,6 +658,15 @@ def build_audit_witness(rig_dir: Path) -> Dict[str, Any]:
         },
         "anchor": None,
     }
+    policy_digest = _collect_policy_digest(target)
+    if policy_digest.get("_error"):
+        witness["policy_digest"] = {"error": policy_digest["_error"]}
+    elif any(v is not None for v in policy_digest.values()):
+        witness["policy_digest"] = {
+            "rig_json_sha256": policy_digest["rig_json_sha256"],
+            "policy_lock_floor_sha256": policy_digest["policy_lock_floor_sha256"],
+        }
+    return witness
 
 
 def validate_witness_tag_name(tag_name: str) -> str:
@@ -589,7 +683,7 @@ def validate_witness_tag_name(tag_name: str) -> str:
 def _run_witness_git(repo_root: Path, *git_args: str) -> subprocess.CompletedProcess[str]:
     clean_env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
     return subprocess.run(
-        ["git", "-c", "core.fsmonitor=false", *git_args],
+        ["git", "--no-replace-objects", "-c", "core.fsmonitor=false", *git_args],
         cwd=str(repo_root),
         env=clean_env,
         capture_output=True,
@@ -637,13 +731,16 @@ def anchor_witness_to_git_tag(
         raise PermissionError("Refusing symlink, junction, or gitfile .git entry")
     if not (repo_root / ".git").exists():
         raise FileNotFoundError(f"Not a git repository: {repo_root}")
-    note = json.dumps({
+    note_obj: Dict[str, Any] = {
         "receipt_type": "stigmerig.audit.witness.v1",
         "rig_id": str(witness.get("rig_id") or repo_root.name),
         "entries": chain["entries"],
         "head_hash": chain["head_hash"],
         "merkle_root": chain["merkle_root"],
-    }, separators=(",", ":"))
+    }
+    if isinstance(witness.get("policy_digest"), Mapping):
+        note_obj["policy_digest"] = dict(witness["policy_digest"])
+    note = json.dumps(note_obj, separators=(",", ":"))
     tag_flag = "-s" if sign else "-a"
     proc = _run_witness_git(repo_root, "tag", tag_flag, clean_tag, "-m", note)
     if proc.returncode != 0:
@@ -670,11 +767,17 @@ def anchor_witness_to_git_tag(
     }
 
 
-def _parse_tag_anchor_body(raw_stdout: str, clean_tag: str, expected_merkle: str) -> tuple[bool, str]:
+def _parse_tag_anchor_body(
+    raw_stdout: str,
+    clean_tag: str,
+    expected_merkle: str,
+    *,
+    expected_policy_digest: Optional[Mapping[str, Any]] = None,
+) -> tuple[bool, str]:
     raw_body = raw_stdout.split("\n\n", 1)[1] if "\n\n" in raw_stdout else ""
     try:
         parsed = json.loads(_strip_git_signature_block(raw_body))
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
         return False, f"Git tag '{clean_tag}' annotation is not valid JSON"
     if not isinstance(parsed, dict):
         return False, f"Git tag '{clean_tag}' annotation must be a JSON object"
@@ -682,6 +785,10 @@ def _parse_tag_anchor_body(raw_stdout: str, clean_tag: str, expected_merkle: str
         return False, f"Git tag '{clean_tag}' receipt_type mismatch"
     if str(parsed.get("merkle_root") or "").lower() != expected_merkle.lower():
         return False, f"Git tag '{clean_tag}' merkle_root mismatch"
+    tag_pd = parsed.get("policy_digest")
+    if tag_pd is not None:
+        if not isinstance(tag_pd, Mapping) or expected_policy_digest is None or dict(tag_pd) != dict(expected_policy_digest):
+            return False, f"Git tag '{clean_tag}' policy_digest mismatch"
     return True, ""
 
 
@@ -700,6 +807,7 @@ def _verify_git_tag_anchor(
     expected_merkle: str,
     *,
     require_signed: bool = False,
+    expected_policy_digest: Optional[Mapping[str, Any]] = None,
 ) -> tuple[bool, bool, str]:
     try:
         clean_tag = validate_witness_tag_name(str(anchor.get("ref") or ""))
@@ -711,7 +819,9 @@ def _verify_git_tag_anchor(
     proc = _run_witness_git(repo_root, "cat-file", "tag", target_ref)
     if proc.returncode != 0:
         return False, False, f"Git tag anchor not found or not annotated: {clean_tag}"
-    ok_body, body_err = _parse_tag_anchor_body(proc.stdout, clean_tag, expected_merkle)
+    ok_body, body_err = _parse_tag_anchor_body(
+        proc.stdout, clean_tag, expected_merkle, expected_policy_digest=expected_policy_digest,
+    )
     if not ok_body:
         return False, False, body_err
     if anchor.get("signed") is True or require_signed:
@@ -726,6 +836,7 @@ def _verify_witness_anchor_block(
     expected_merkle: str,
     *,
     require_signed: bool = False,
+    expected_policy_digest: Optional[Mapping[str, Any]] = None,
 ) -> tuple[bool, bool, bool, str]:
     if anchor is None:
         if require_signed:
@@ -733,7 +844,10 @@ def _verify_witness_anchor_block(
         return True, False, False, "unanchored_local"
     if not isinstance(anchor, Mapping) or anchor.get("kind") != "git_tag":
         return False, False, False, f"Unsupported anchor kind: {anchor!r}"
-    ok, signed_ok, msg = _verify_git_tag_anchor(repo_root, anchor, expected_merkle, require_signed=require_signed)
+    ok, signed_ok, msg = _verify_git_tag_anchor(
+        repo_root, anchor, expected_merkle,
+        require_signed=require_signed, expected_policy_digest=expected_policy_digest,
+    )
     return ok, ok, signed_ok, msg
 
 
@@ -774,13 +888,17 @@ def verify_audit_witness(
     if not live["exists"] or not live["ok"]:
         return {"ok": False, "prefix_only": False, "anchor_verified": False, "anchor_signed": False, "message": "Live audit.db missing or hash chain broken"}
     w_entries, l_entries = int(chain["entries"]), int(live["entries"])
-    if l_entries < w_entries:
-        return {"ok": False, "prefix_only": False, "anchor_verified": False, "anchor_signed": False, "message": f"Live audit.db shrank ({l_entries} < {w_entries})"}
-    prefix_only = l_entries > w_entries
-    if not prefix_only and (live["merkle_root"].lower() != chain["merkle_root"].lower() or live["head_hash"].lower() != chain["head_hash"].lower()):
-        return {"ok": False, "prefix_only": False, "anchor_verified": False, "anchor_signed": False, "message": "Live audit.db merkle_root or head_hash mismatch"}
+    ok_live, prefix_only, live_err = _verify_live_against_witness(resolved, live, chain)
+    if not ok_live:
+        return {"ok": False, "prefix_only": prefix_only, "anchor_verified": False, "anchor_signed": False, "message": live_err}
+    ok_pol, pol_err = _verify_witness_policy_digest(resolved, witness)
+    if not ok_pol:
+        return {"ok": False, "prefix_only": prefix_only, "anchor_verified": False, "anchor_signed": False, "message": pol_err}
+    raw_pd = witness.get("policy_digest")
+    exp_pd = raw_pd if isinstance(raw_pd, Mapping) else None
     ok_anc, anchor_ok, anchor_signed, anchor_msg = _verify_witness_anchor_block(
-        resolved.parent, witness.get("anchor"), chain["merkle_root"], require_signed=require_signed,
+        resolved.parent, witness.get("anchor"), chain["merkle_root"],
+        require_signed=require_signed, expected_policy_digest=exp_pd,
     )
     if not ok_anc:
         return {"ok": False, "prefix_only": prefix_only, "anchor_verified": False, "anchor_signed": False, "message": anchor_msg}

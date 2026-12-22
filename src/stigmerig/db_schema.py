@@ -17,11 +17,11 @@ from stigmerig.db_helpers import (
     DEFAULT_CONTEXT_TEMPLATE,
     DEFAULT_RIG_JSON_TEMPLATE,
     GENESIS_HASH,
-    _LINK_REPARSE_TAGS,
     _parse_icm_markers,
     _replace_icm_block,
     atomic_write_text as _dh_atomic_write_text,
 )
+from stigmerig.safe_io import is_reparse_or_junction as _safe_is_link
 
 
 def _db_attr(name: str, default: Any) -> Any:
@@ -30,18 +30,8 @@ def _db_attr(name: str, default: Any) -> Any:
     return getattr(mod, name, default) if mod is not None else default
 
 
-def _fallback_is_link(path: Path) -> bool:
-    if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
-        return True
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    return stat.S_ISLNK(st.st_mode) or (getattr(st, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS)
-
-
 def _is_link(path: Path) -> bool:
-    return bool(_db_attr("_is_link_or_junction", _fallback_is_link)(path))
+    return bool(_db_attr("_is_link_or_junction", _safe_is_link)(path))
 
 
 def _atomic_write(path: Path, text: str) -> None:

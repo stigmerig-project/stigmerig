@@ -19,7 +19,6 @@ from stigmerig.db_helpers import (
     TASK_ID_PATTERN,
     VERIFY_ONLY_ARCHETYPES,
     WORKFLOW_RAILS,
-    _LINK_REPARSE_TAGS,
     _is_self_approval,
     _validate_diff_metrics,
     atomic_write_text as _dh_atomic_write_text,
@@ -31,6 +30,7 @@ from stigmerig.db_helpers import (
     validate_team_slug,
 )
 from stigmerig.rules import ClosureReceipt, validate_closure_receipt
+from stigmerig.safe_io import is_reparse_or_junction as _safe_is_link
 
 
 def _db_attr(name: str, default: Any) -> Any:
@@ -47,18 +47,8 @@ def _now_iso() -> str:
     return str(_db_attr("utc_now_iso", _fallback_utc_now_iso)())
 
 
-def _fallback_is_link(path: Path) -> bool:
-    if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
-        return True
-    try:
-        st = _stdlib_os.lstat(path)
-    except OSError:
-        return False
-    return stat.S_ISLNK(st.st_mode) or (getattr(st, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS)
-
-
 def _is_link(path: Path) -> bool:
-    return bool(_db_attr("_is_link_or_junction", _fallback_is_link)(path))
+    return bool(_db_attr("_is_link_or_junction", _safe_is_link)(path))
 
 
 def _atomic_write(path: Path, text: str) -> None:

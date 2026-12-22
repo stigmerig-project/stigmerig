@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import contextlib
 import sqlite3
 import sys
 import threading
@@ -340,10 +341,11 @@ def test_cli_audit_verify_witness_tampered_audit_db(
     wit_path = tmp_path / "witness.json"
     wit_path.write_text(json.dumps(build_audit_witness(rig.rig_dir)), encoding="utf-8")
 
-    with sqlite3.connect(str(rig.audit_db_path)) as conn:
-        conn.execute("DROP TRIGGER IF EXISTS prevent_audit_update")
-        conn.execute("UPDATE audit_log SET action = 'tampered-action' WHERE id = 1")
-        conn.commit()
+    with contextlib.closing(sqlite3.connect(str(rig.audit_db_path))) as conn:
+        with conn:
+            conn.execute("DROP TRIGGER IF EXISTS prevent_audit_update")
+            conn.execute("UPDATE audit_log SET action = 'tampered-action' WHERE id = 1")
+            conn.commit()
 
     rc = cli.main(["--rig-dir", str(rig.rig_dir), "audit", "verify", "--witness", str(wit_path), "--json"])
     assert rc == 1
@@ -396,11 +398,12 @@ def test_cli_audit_verify_witness_mismatched_merkle_or_shrunk_entries(
     # 3. Live audit.db rolled back to 1 valid entry against 2-entry witness
     valid_wit_path = tmp_path / "valid_wit.json"
     valid_wit_path.write_text(json.dumps(witness), encoding="utf-8")
-    with sqlite3.connect(str(rig.audit_db_path)) as conn:
-        conn.execute("DROP TRIGGER IF EXISTS prevent_audit_delete")
-        conn.execute("DELETE FROM audit_log WHERE id > 1")
-        conn.execute("UPDATE sqlite_sequence SET seq = 1 WHERE name = 'audit_log'")
-        conn.commit()
+    with contextlib.closing(sqlite3.connect(str(rig.audit_db_path))) as conn:
+        with conn:
+            conn.execute("DROP TRIGGER IF EXISTS prevent_audit_delete")
+            conn.execute("DELETE FROM audit_log WHERE id > 1")
+            conn.execute("UPDATE sqlite_sequence SET seq = 1 WHERE name = 'audit_log'")
+            conn.commit()
 
     rc_shrunk = cli.main(["--rig-dir", str(rig.rig_dir), "audit", "verify", "--witness", str(valid_wit_path), "--json"])
     assert rc_shrunk == 1

@@ -10,7 +10,102 @@
     paletteOpen: false,
     paletteIdx: 0,
     paletteItems: [],
+    shortcutsOpen: false,
+    prevFocusEl: null,
   };
+
+  const VIEW_SHORTCUTS = [
+    { key: '1', label: 'View: Tasks', id: 'btn-view-tasks' },
+    { key: '2', label: 'View: Epics', id: 'btn-view-epics' },
+    { key: '3', label: 'View: Needs You', id: 'btn-view-needs-you' },
+    { key: '4', label: 'View: Press', id: 'btn-view-press' },
+    { key: '5', label: 'View: Compliance', id: 'btn-view-compliance' },
+  ];
+
+  const SHORTCUT_GROUPS = [
+    {
+      title: 'Navigation',
+      rows: [
+        ['J / Down', 'Select next card'],
+        ['K / Up', 'Select previous card'],
+        ['Enter', 'Open task inspector'],
+      ],
+    },
+    {
+      title: 'Views',
+      rows: [
+        ['1 / 2', 'Tasks / Epics'],
+        ['3 / 4', 'Needs You / Press'],
+        ['5', 'Compliance'],
+      ],
+    },
+    {
+      title: 'Actions',
+      rows: [
+        ['Ctrl+K / /', 'Open command palette'],
+        ['Right-Click', 'Card action menu'],
+      ],
+    },
+    {
+      title: 'Overlays',
+      rows: [
+        ['?', 'Toggle keyboard shortcuts'],
+        ['Esc', 'Close overlay or blur input'],
+      ],
+    },
+  ];
+
+  function isEditableTarget(target) {
+    if (!target) return false;
+    const tag = target.tagName || '';
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(target.isContentEditable);
+  }
+
+  function clickViewButton(btnId) {
+    const btn = document.getElementById(btnId);
+    if (btn) btn.click();
+  }
+
+  function renderShortcutsBody() {
+    const body = document.getElementById('shortcuts-body');
+    if (!body) return;
+    body.replaceChildren();
+    SHORTCUT_GROUPS.forEach(group => {
+      const card = el('section', 'shortcut-group');
+      card.appendChild(el('h4', 'shortcut-group-title', group.title));
+      group.rows.forEach(([keys, desc]) => {
+        const row = el('div', 'shortcut-row');
+        row.append(el('span', 'shortcut-desc', desc), el('span', 'kbd shortcut-key', keys));
+        card.appendChild(row);
+      });
+      body.appendChild(card);
+    });
+  }
+
+  function openShortcuts() {
+    const ov = document.getElementById('shortcuts-overlay');
+    if (!ov) return;
+    if (st.paletteOpen) closePalette();
+    st.prevFocusEl = document.activeElement;
+    renderShortcutsBody();
+    st.shortcutsOpen = true;
+    ov.classList.remove('hidden');
+    document.getElementById('shortcuts-close')?.focus();
+  }
+
+  function closeShortcuts() {
+    const ov = document.getElementById('shortcuts-overlay');
+    if (ov) ov.classList.add('hidden');
+    st.shortcutsOpen = false;
+    const restore = st.prevFocusEl;
+    st.prevFocusEl = null;
+    if (restore && typeof restore.focus === 'function') restore.focus();
+  }
+
+  function toggleShortcuts() {
+    if (st.shortcutsOpen) closeShortcuts();
+    else openShortcuts();
+  }
 
   function ui() {
     return window.StigmeRigUI;
@@ -385,12 +480,16 @@
   function buildPaletteItems(query) {
     const q = String(query || '').trim().toLowerCase();
     const items = [];
+    VIEW_SHORTCUTS.forEach(v => {
+      items.push({ label: v.label, kind: `key:${v.key}`, run: () => clickViewButton(v.id) });
+    });
     ui().getThemes().forEach(th => {
       items.push({ label: `Theme: Switch to ${th.label}`, kind: 'cmd', run: () => ui().setTheme(th.id) });
     });
     items.push({ label: 'Board: Toggle Done Rail', kind: 'cmd', run: () => ui().toggleColumn('done') });
     items.push({ label: 'Board: Toggle Canceled Rail', kind: 'cmd', run: () => ui().toggleColumn('canceled') });
     items.push({ label: 'Board: Sync / Refresh Queue', kind: 'cmd', run: () => ui().refresh() });
+    items.push({ label: 'Help: Keyboard Shortcuts', kind: 'key:?', run: () => openShortcuts() });
     ui().getTasks().forEach(t => {
       items.push({
         label: `${t.id}: ${t.title || ''}`,
@@ -522,6 +621,17 @@
   }
 
   function handleBoardNavKey(e) {
+    if (e.key === '?') {
+      e.preventDefault();
+      toggleShortcuts();
+      return;
+    }
+    const viewHit = VIEW_SHORTCUTS.find(v => v.key === e.key);
+    if (viewHit && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      clickViewButton(viewHit.id);
+      return;
+    }
     if (e.key === '/') {
       e.preventDefault();
       openPalette();
@@ -542,12 +652,19 @@
   function handleGlobalKeydown(e) {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
+      if (st.shortcutsOpen) closeShortcuts();
       openPalette();
       return;
     }
     if (st.paletteOpen && handlePaletteKeys(e)) return;
-    const tag = (e.target && e.target.tagName) || '';
-    if (tag === 'INPUT' || tag === 'TEXTAREA') {
+    if (st.shortcutsOpen) {
+      if (e.key === 'Escape' || e.key === '?') {
+        e.preventDefault();
+        closeShortcuts();
+      }
+      return;
+    }
+    if (isEditableTarget(e.target)) {
       if (e.key === 'Escape') e.target.blur();
       return;
     }
@@ -581,6 +698,10 @@
     document.getElementById('btn-cmd')?.addEventListener('click', openPalette);
     document.getElementById('palette-overlay')?.addEventListener('click', e => {
       if (e.target && e.target.id === 'palette-overlay') closePalette();
+    });
+    document.getElementById('shortcuts-close')?.addEventListener('click', closeShortcuts);
+    document.getElementById('shortcuts-overlay')?.addEventListener('click', e => {
+      if (e.target && e.target.id === 'shortcuts-overlay') closeShortcuts();
     });
     document.getElementById('palette-input')?.addEventListener('input', e => {
       st.paletteIdx = 0;

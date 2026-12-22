@@ -41,10 +41,7 @@ SHA256_HEX_PATTERN: re.Pattern[str] = re.compile(r"^[0-9a-fA-F]{64}$")
 
 TIER_B_AUDIT_MARKERS: frozenset[str] = frozenset({"entry_hash", "payload_hash", "verification_status"})
 
-_LINK_REPARSE_TAGS: frozenset[int] = frozenset({
-    getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
-    getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
-})
+from stigmerig.safe_io import _LINK_REPARSE_TAGS, is_reparse_or_junction as _is_reparse_link
 
 _ASCII_UINT_RE: re.Pattern[str] = re.compile(r"^[0-9]+$")
 
@@ -584,10 +581,16 @@ _GIT_ENV_STRIP: frozenset[str] = frozenset({
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_COMMON_DIR",
     "GIT_EXTERNAL_DIFF",
+    "GIT_CONFIG",
     "GIT_CONFIG_GLOBAL",
     "GIT_CONFIG_SYSTEM",
     "GIT_CONFIG_COUNT",
     "GIT_CONFIG_PARAMETERS",
+    "GIT_EXEC_PATH",
+    "GIT_NAMESPACE",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_GRAFT_FILE",
+    "GIT_SHALLOW_FILE",
 })
 
 _parse_rig_governance_scalars = _traps_mod._parse_rig_governance_scalars
@@ -793,13 +796,6 @@ def select_next_claimable_task(
 load_rig_config = _traps_mod.load_rig_config
 
 _CODEOWNERS_CANDIDATES: Tuple[str, ...] = ("CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS")
-
-
-def _is_reparse_link(path: Path) -> bool:
-    """Return True when path is a POSIX symlink or Windows reparse junction."""
-    from stigmerig.safe_io import is_reparse_or_junction
-
-    return is_reparse_or_junction(path)
 
 
 _MAX_TELEMETRY_FILE_BYTES: int = 1_048_576
@@ -1393,6 +1389,34 @@ def verify_audit_snapshot_readonly(
     if cache is not None:
         cache[key] = result
     return result
+
+
+def verify_audit_prefix_readonly(rig_dir: Path, prefix_entries: int) -> Dict[str, Any]:
+    """Verify live audit.db hash chain and return head/Merkle root at exact entry prefix length."""
+    if isinstance(prefix_entries, bool) or not isinstance(prefix_entries, int) or prefix_entries < 0:
+        return {"ok": False, "entries": 0, "live_entries": 0, "head_hash": "", "merkle_root": "", "message": "Invalid prefix_entries"}
+    snap, chain_ok, msg = verify_audit_snapshot_readonly(rig_dir, use_cache=False)
+    if not chain_ok or snap is None:
+        return {"ok": False, "entries": 0, "live_entries": 0, "head_hash": "", "merkle_root": "", "message": msg}
+    rows = snap["rows"]
+    live_entries = len(rows)
+    if live_entries < prefix_entries:
+        return {
+            "ok": False, "entries": prefix_entries, "live_entries": live_entries,
+            "head_hash": "", "merkle_root": "", "message": f"Live audit.db shrank ({live_entries} < {prefix_entries})",
+        }
+    if prefix_entries == 0:
+        return {
+            "ok": True, "entries": 0, "live_entries": live_entries,
+            "head_hash": GENESIS_HASH, "merkle_root": GENESIS_HASH, "message": "Empty prefix verified",
+        }
+    hcol = snap["hash_col"]
+    prefix_hashes = [str(r[hcol]) for r in rows[:prefix_entries]]
+    return {
+        "ok": True, "entries": prefix_entries, "live_entries": live_entries,
+        "head_hash": prefix_hashes[-1], "merkle_root": compute_audit_merkle_root(prefix_hashes),
+        "message": f"Verified prefix of {prefix_entries} audit entries",
+    }
 
 
 def _read_budget_rig_dict(raw_rig: Path, *, fail_closed: bool) -> Optional[Dict[str, Any]]:

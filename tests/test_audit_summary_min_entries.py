@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import contextlib
 import sqlite3
 import sys
 from pathlib import Path
@@ -157,10 +158,11 @@ def test_audit_summary_tampered_chain_with_min_entries_fails(
     """Tampered chain with --min-entries 0 or 1 yields ok=False, entries=0, min_entries_ok=False."""
     rig = _init_rig_db(tmp_path, f"tampered_{floor}")
     _seed_entries(rig, 2)
-    with sqlite3.connect(str(rig.audit_db_path)) as conn:
-        conn.execute("DROP TRIGGER IF EXISTS prevent_audit_update")
-        conn.execute("UPDATE audit_log SET previous_hash = ? WHERE id = 2", ("0" * 64,))
-        conn.commit()
+    with contextlib.closing(sqlite3.connect(str(rig.audit_db_path))) as conn:
+        with conn:
+            conn.execute("DROP TRIGGER IF EXISTS prevent_audit_update")
+            conn.execute("UPDATE audit_log SET previous_hash = ? WHERE id = 2", ("0" * 64,))
+            conn.commit()
 
     rc_json = cli.main(
         ["--rig-dir", str(rig.rig_dir), "audit", "summary", "--min-entries", str(floor), "--json"]
@@ -196,9 +198,10 @@ def test_audit_summary_corrupt_or_missing_table_with_min_entries_fails_cleanly(
     if mode == "corrupt_bytes":
         rig.audit_db_path.write_bytes(b"NOT_A_VALID_SQLITE_DB")
     else:
-        with sqlite3.connect(str(rig.audit_db_path)) as conn:
-            conn.execute("DROP TABLE audit_log;")
-            conn.commit()
+        with contextlib.closing(sqlite3.connect(str(rig.audit_db_path))) as conn:
+            with conn:
+                conn.execute("DROP TABLE audit_log;")
+                conn.commit()
 
     rc_json = cli.main(
         ["--rig-dir", str(rig.rig_dir), "audit", "summary", "--min-entries", str(floor), "--json"]

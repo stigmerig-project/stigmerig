@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import contextlib
 import sqlite3
 import subprocess
 import sys
@@ -389,23 +390,24 @@ def _seed_tier_a_audit_db(rig_a_dir: Path) -> tuple[str, str]:
     rig_a_dir.mkdir(parents=True)
     h1 = hashlib.sha256(b"tier-a-entry-1").hexdigest()
     h2 = hashlib.sha256(b"tier-a-entry-2").hexdigest()
-    with sqlite3.connect(str(rig_a_dir / "audit.db")) as conn:
-        conn.execute(
-            "CREATE TABLE audit_log ("
-            "id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT, actor TEXT, "
-            "task_id TEXT, action TEXT, previous_hash TEXT, hash TEXT NOT NULL)"
-        )
-        conn.execute(
-            "INSERT INTO audit_log (timestamp, actor, task_id, action, previous_hash, hash) "
-            "VALUES ('2026-01-01T00:00:00Z', 'agent-1', 'T-1', 'create', ?, ?)",
-            (GENESIS_HASH, h1),
-        )
-        conn.execute(
-            "INSERT INTO audit_log (timestamp, actor, task_id, action, previous_hash, hash) "
-            "VALUES ('2026-01-01T00:01:00Z', 'agent-1', 'T-1', 'done', ?, ?)",
-            (h1, h2),
-        )
-        conn.commit()
+    with contextlib.closing(sqlite3.connect(str(rig_a_dir / "audit.db"))) as conn:
+        with conn:
+            conn.execute(
+                "CREATE TABLE audit_log ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT, actor TEXT, "
+                "task_id TEXT, action TEXT, previous_hash TEXT, hash TEXT NOT NULL)"
+            )
+            conn.execute(
+                "INSERT INTO audit_log (timestamp, actor, task_id, action, previous_hash, hash) "
+                "VALUES ('2026-01-01T00:00:00Z', 'agent-1', 'T-1', 'create', ?, ?)",
+                (GENESIS_HASH, h1),
+            )
+            conn.execute(
+                "INSERT INTO audit_log (timestamp, actor, task_id, action, previous_hash, hash) "
+                "VALUES ('2026-01-01T00:01:00Z', 'agent-1', 'T-1', 'done', ?, ?)",
+                (h1, h2),
+            )
+            conn.commit()
     return h1, h2
 
 
@@ -414,8 +416,9 @@ def test_nist_collect_audit_head_supports_tier_b_and_tier_a_in_single_pass(
 ) -> None:
     """_collect_audit_head verifies both Tier B and Tier A audit schemas in one read-only pass."""
     rig_b = _make_rig(tmp_path, "tier_b_head", entries=2)
-    with sqlite3.connect(str(rig_b.audit_db_path)) as conn:
-        rows_b = conn.execute("SELECT id, entry_hash FROM audit_log ORDER BY id ASC").fetchall()
+    with contextlib.closing(sqlite3.connect(str(rig_b.audit_db_path))) as conn:
+        with conn:
+            rows_b = conn.execute("SELECT id, entry_hash FROM audit_log ORDER BY id ASC").fetchall()
     hashes_b = [r[1] for r in rows_b]
 
     opens: list[str] = []

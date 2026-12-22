@@ -34,16 +34,6 @@ def _catches_import_error(node: ast.Try) -> bool:
     return False
 
 
-def _collect_guarded_imports(tree: ast.AST) -> set[int]:
-    guarded: set[int] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Try) and _catches_import_error(node):
-            for stmt in node.body:
-                if isinstance(stmt, (ast.Import, ast.ImportFrom)):
-                    guarded.add(id(stmt))
-    return guarded
-
-
 def _check_import_node(node: ast.AST, rel: str, out: List[Dict[str, Any]]) -> None:
     if isinstance(node, ast.Import):
         for alias in node.names:
@@ -63,16 +53,28 @@ def _check_import_node(node: ast.AST, rel: str, out: List[Dict[str, Any]]) -> No
                 _add_violation(out, rel, node.lineno, f"{mod}.{alias.name}")
 
 
-def _check_node(node: ast.AST, rel: str, guarded: set[int], out: List[Dict[str, Any]]) -> None:
-    if isinstance(node, (ast.Import, ast.ImportFrom)):
+def _walk_node(node: ast.AST, rel: str, guarded: set[int], out: List[Dict[str, Any]]) -> None:
+    if len(out) >= _MAX_VIOLATIONS:
+        return
+    if isinstance(node, ast.Try) and _catches_import_error(node):
+        for stmt in node.body:
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                guarded.add(id(stmt))
+    elif isinstance(node, (ast.Import, ast.ImportFrom)):
         if id(node) not in guarded:
             _check_import_node(node, rel, out)
+        return
     elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
         pair = (node.value.id, node.attr)
         if pair in _DENY_ATTRS:
             _add_violation(out, rel, node.lineno, f"{pair[0]}.{pair[1]}")
     elif isinstance(node, ast.Name) and node.id in _DENY_NAMES:
         _add_violation(out, rel, node.lineno, node.id)
+        return
+    for child in ast.iter_child_nodes(node):
+        _walk_node(child, rel, guarded, out)
+        if len(out) >= _MAX_VIOLATIONS:
+            return
 
 
 def _scan_file(path: Path, root: Path, out: List[Dict[str, Any]]) -> None:
@@ -89,11 +91,7 @@ def _scan_file(path: Path, root: Path, out: List[Dict[str, Any]]) -> None:
         return
     if not _DENY_FAST_RE.search(src):
         return
-    guarded = _collect_guarded_imports(tree)
-    for node in ast.walk(tree):
-        _check_node(node, rel, guarded, out)
-        if len(out) >= _MAX_VIOLATIONS:
-            return
+    _walk_node(tree, rel, set(), out)
 
 
 def check_python_compat(target: Path | str) -> Dict[str, Any]:

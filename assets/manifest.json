@@ -38,6 +38,18 @@
       "stigmerig-ui-press.png": [
         1440,
         900
+      ],
+      "stigmerig-ui-shortcuts-modal.png": [
+        1440,
+        900
+      ],
+      "stigmerig-ui-mobile-390.png": [
+        390,
+        844
+      ],
+      "stigmerig-ui-tablet-768.png": [
+        768,
+        900
       ]
     },
     "renderer": "chromium-playwright",
@@ -46,15 +58,18 @@
       "scripts/build_ui_screenshots.py"
     ]
   },
-  "timestamp": "2026-12-18T17:50:32.257556+00:00",
+  "timestamp": "2026-12-22T11:46:01.718882+00:00",
   "files": {
     "stigmerig-logo.svg": "70b7d49882dee784782412f79bab8683060db795aed29535d2cd6d781010e382",
     "stigmerig-avatar.png": "0c728d0a73695a772405f36dfd5b3033da38ccc4a67ab5eb739e94b7095788eb",
     "stigmerig-social-preview.png": "c1c117958673588476c281109ed2d3e4e92dc0f6f02efde536eda5abb816c879",
     "stigmerig-architecture.png": "c3c4aade7ac3a7e12c256a5bb165823db987976fecc57cdc36f69f8bfc4e1359",
-    "stigmerig-ui-daylight.png": "73a97c7d5abfc5f76ca8bc09bdd2085c4d15dfa5880e3e7eedfc02474853ae40",
-    "stigmerig-ui-obsidian.png": "cca9f0bafdaf35cc68ab3df3add7fcd99374a6b53380a6332eba21a2a0155546",
-    "stigmerig-ui-needs-you.png": "63bfa11fea16c5bc00d0207fd797de5328f844bbb9f0b370922cccd0f7288321",
-    "stigmerig-ui-press.png": "dfba497675d36846ef5f05bb41f1e0a4ac7d16364567b9f5a808443cdc19315f"
+    "stigmerig-ui-daylight.png": "2216931ac9bedfce8c7717c7b189c1798f1559849bc37ee2468b148d5372f969",
+    "stigmerig-ui-obsidian.png": "38ff8480d320206ab3227765c68f92942b148330395f3d74a6b1bbc237c54b15",
+    "stigmerig-ui-needs-you.png": "018f9dc72a0178e7d33493c348a1fdb12702524810657e3cf08486b8f16ebd24",
+    "stigmerig-ui-press.png": "611b58f7cd661974958b9ed38d072e2a2d033f0ed2a07eee95e8d4c3c51592d6",
+    "stigmerig-ui-shortcuts-modal.png": "41fcdacf639644f17cd734336e34a15c9e682f686cc4adc3706c325aba636088",
+    "stigmerig-ui-mobile-390.png": "b9db9ed4f96cc6f1b3912476a2f4077cb6ddef79c583f85890490106e68d699a",
+    "stigmerig-ui-tablet-768.png": "f520ee2427d315fce309bd02174005a46d905a743076d86aaaacd5c816e60274"
   }
 }

@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import contextlib
 import sqlite3
 import subprocess
 import sys
@@ -182,10 +183,11 @@ def test_chain_only_valid_tampered_and_min_entries(tmp_path: Path) -> None:
     assert neg_resp["result"]["isError"] is True
     assert "Traceback" not in neg_resp["result"]["content"][0]["text"]
 
-    with sqlite3.connect(str(db.audit_db_path)) as conn:
-        conn.execute("DROP TRIGGER IF EXISTS prevent_audit_update")
-        conn.execute("UPDATE audit_log SET action = 'tampered' WHERE id = 1")
-        conn.commit()
+    with contextlib.closing(sqlite3.connect(str(db.audit_db_path))) as conn:
+        with conn:
+            conn.execute("DROP TRIGGER IF EXISTS prevent_audit_update")
+            conn.execute("UPDATE audit_log SET action = 'tampered' WHERE id = 1")
+            conn.commit()
 
     _, tamp_zero = _parse_inproc_json(_rpc(cfg, {"min_entries": 0}, req_id=14), expect_error=True)
     assert tamp_zero["ok"] is False and tamp_zero["chain_ok"] is False and tamp_zero["min_entries_ok"] is False

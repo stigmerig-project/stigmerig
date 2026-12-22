@@ -1153,3 +1153,162 @@ html, body {
   font-family: var(--font-mono);
   font-size: 11px;
 }
+
+/* Keyboard Shortcuts Dialog (OKLCH tokens only, Cowan <= 4 groups) */
+.shortcuts-dialog {
+  width: 600px;
+  max-width: 92vw;
+  gap: 14px;
+  transition: transform 160ms ease, opacity 160ms ease;
+}
+
+.shortcuts-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.shortcuts-header h3 {
+  font-family: var(--font-display);
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.shortcuts-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.shortcut-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+}
+
+.shortcut-group-title {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--accent-strong);
+}
+
+.shortcut-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+}
+
+.shortcut-desc {
+  color: var(--ink-secondary);
+}
+
+.shortcut-key {
+  flex-shrink: 0;
+  color: var(--ink-primary);
+}
+
+@media (max-width: 960px) {
+  .top-bar {
+    height: auto;
+    flex-wrap: wrap;
+    padding: 8px 12px;
+    gap: 8px;
+  }
+  .brand-group {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .cmd-trigger {
+    order: 3;
+    flex: 1 1 100%;
+    min-width: 0;
+    max-width: none;
+    white-space: nowrap;
+  }
+  .controls-group {
+    flex-wrap: wrap;
+    gap: 6px;
+    max-width: 100%;
+  }
+  .segmented {
+    overflow-x: auto;
+    max-width: 100%;
+  }
+  .seg-btn {
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .sub-strip {
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 12px;
+  }
+  .status-bar {
+    height: auto;
+    min-height: 28px;
+    padding: 6px 12px;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .status-bar > div:last-child {
+    display: none;
+  }
+}
+
+@media (max-width: 640px) {
+  .shortcuts-grid {
+    grid-template-columns: 1fr;
+  }
+  .brand-group {
+    flex: 1 1 100%;
+  }
+  .rig-badge {
+    max-width: 180px;
+  }
+  .controls-group {
+    width: 100%;
+  }
+  .segmented {
+    width: 100%;
+  }
+  .cmd-trigger,
+  .backpressure-pill,
+  .seg-btn,
+  .icon-btn,
+  .chip,
+  .btn-primary,
+  .btn-ghost {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  .triage-card,
+  .press-card,
+  .press-headline {
+    padding: 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shortcuts-dialog,
+  .palette,
+  .dialog-box,
+  .card,
+  .seg-btn,
+  .btn-primary,
+  .btn-ghost {
+    transition: none !important;
+    animation: none !important;
+  }
+}

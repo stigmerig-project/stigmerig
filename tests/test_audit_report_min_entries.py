@@ -6,6 +6,7 @@ from contextlib import redirect_stdout
 import hashlib
 import io
 import json
+import contextlib
 import sqlite3
 import sys
 from pathlib import Path
@@ -123,11 +124,12 @@ def test_tail_truncation_detection_cli_floor(
     rig = _init_enterprise_rig(tmp_path, "tail_trunc", target_entries=3)
     assert rig.verify_audit_chain_detailed()["entries"] == 3
 
-    with sqlite3.connect(str(rig.audit_db_path)) as conn:
-        conn.execute("DROP TRIGGER IF EXISTS prevent_audit_delete")
-        conn.execute("DELETE FROM audit_log WHERE id = (SELECT MAX(id) FROM audit_log)")
-        conn.execute("UPDATE sqlite_sequence SET seq = (SELECT COUNT(*) FROM audit_log) WHERE name = 'audit_log'")
-        conn.commit()
+    with contextlib.closing(sqlite3.connect(str(rig.audit_db_path))) as conn:
+        with conn:
+            conn.execute("DROP TRIGGER IF EXISTS prevent_audit_delete")
+            conn.execute("DELETE FROM audit_log WHERE id = (SELECT MAX(id) FROM audit_log)")
+            conn.execute("UPDATE sqlite_sequence SET seq = (SELECT COUNT(*) FROM audit_log) WHERE name = 'audit_log'")
+            conn.commit()
 
     rc_au9, au9_payload = _run_report_json(rig.rig_dir, capsys, "--require-control", AU9_CONTROL)
     assert rc_au9 == 0
@@ -152,10 +154,11 @@ def test_tampered_chain_overrides_min_entries_zero(
 ) -> None:
     """Tampered audit_log payload row fails --min-entries 0 with chain_ok=False and min_entries_ok=False."""
     rig = _init_enterprise_rig(tmp_path, "tampered", target_entries=3)
-    with sqlite3.connect(str(rig.audit_db_path)) as conn:
-        conn.execute("DROP TRIGGER IF EXISTS prevent_audit_update")
-        conn.execute("UPDATE audit_log SET payload_hash = ? WHERE id = 1", ("0" * 64,))
-        conn.commit()
+    with contextlib.closing(sqlite3.connect(str(rig.audit_db_path))) as conn:
+        with conn:
+            conn.execute("DROP TRIGGER IF EXISTS prevent_audit_update")
+            conn.execute("UPDATE audit_log SET payload_hash = ? WHERE id = 1", ("0" * 64,))
+            conn.commit()
 
     rc, payload = _run_report_json(rig.rig_dir, capsys, "--min-entries", "0")
     assert rc == 1

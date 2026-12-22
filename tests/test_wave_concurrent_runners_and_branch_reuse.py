@@ -4,6 +4,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import shutil
+import contextlib
 import sqlite3
 import subprocess
 import threading
@@ -50,8 +51,9 @@ def release_rig_template(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path
     db = StigmeRigDB(rig_dir=repo / ".stigmerig")
     db.init_rig(scaffold_icm=False)
     for db_path in (db.queue_db_path, db.audit_db_path):
-        with sqlite3.connect(str(db_path)) as conn:
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+            with conn:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
     return repo, main_sha
 
 

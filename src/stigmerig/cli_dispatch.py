@@ -2032,16 +2032,16 @@ def _run_press_command(args: argparse.Namespace, rig: Any, write_output: Any = N
         raw_digest = build_front_page_digest(tasks, events_by_task, friction, telem, repo_id=repo_id)
         is_json = bool(getattr(args, "json", False)) or getattr(args, "format", "json") == "json"
         raw_limit = getattr(args, "limit", None)
+        limit = 4 if raw_limit is None else raw_limit
+        limited = apply_front_page_limit(raw_digest, limit)
         if is_json:
-            limit = 4 if raw_limit is None else raw_limit
-            limited = apply_front_page_limit(raw_digest, limit)
             digest = compact_front_page_json(
                 limited,
                 include_markdown=bool(getattr(args, "include_markdown", False)),
                 include_posts=bool(getattr(args, "include_posts", False)),
             )
         else:
-            digest = apply_front_page_limit(raw_digest, raw_limit)
+            digest = limited
     elif args.scope == "journal":
         if not args.id:
             raise ValueError("--id is required for --scope journal")

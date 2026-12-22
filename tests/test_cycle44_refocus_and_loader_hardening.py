@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import contextlib
 import sqlite3
 import subprocess
 import sys
@@ -52,27 +53,28 @@ def _run_refocus_subprocess(rig_dir: Path, extra_args: list[str]) -> tuple[int, 
 def _create_legacy_rig_without_team(rig_dir: Path) -> None:
     rig_dir.mkdir(parents=True, exist_ok=True)
     (rig_dir / "audit.db").write_bytes(b"")
-    with sqlite3.connect(str(rig_dir / "queue.db")) as conn:
-        conn.execute(
-            """
-            CREATE TABLE tasks (
-                id TEXT PRIMARY KEY,
-                title TEXT NOT NULL,
-                status TEXT NOT NULL,
-                priority INTEGER NOT NULL DEFAULT 100,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                parent_id TEXT
+    with contextlib.closing(sqlite3.connect(str(rig_dir / "queue.db"))) as conn:
+        with conn:
+            conn.execute(
+                """
+                CREATE TABLE tasks (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    priority INTEGER NOT NULL DEFAULT 100,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    parent_id TEXT
+                )
+                """
             )
-            """
-        )
-        conn.execute(
-            """
-            INSERT INTO tasks (id, title, status, priority, created_at, updated_at, parent_id)
-            VALUES ('TSK-LEG-1', 'Legacy task', 'todo', 10, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL)
-            """
-        )
-        conn.commit()
+            conn.execute(
+                """
+                INSERT INTO tasks (id, title, status, priority, created_at, updated_at, parent_id)
+                VALUES ('TSK-LEG-1', 'Legacy task', 'todo', 10, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL)
+                """
+            )
+            conn.commit()
 
 
 def _run_cli_inproc(capsys: pytest.CaptureFixture[str], argv: list[str]) -> tuple[int, str, str]:
@@ -161,10 +163,11 @@ def test_refocus_fails_cleanly_on_missing_dbs_or_non_base_tasks_table(
     view_rig = tmp_path / "view_rig" / ".stigmerig"
     view_rig.mkdir(parents=True)
     (view_rig / "audit.db").write_bytes(b"")
-    with sqlite3.connect(str(view_rig / "queue.db")) as conn:
-        conn.execute("CREATE TABLE raw_t (id TEXT, status TEXT)")
-        conn.execute("CREATE VIEW tasks AS SELECT id, status FROM raw_t")
-        conn.commit()
+    with contextlib.closing(sqlite3.connect(str(view_rig / "queue.db"))) as conn:
+        with conn:
+            conn.execute("CREATE TABLE raw_t (id TEXT, status TEXT)")
+            conn.execute("CREATE VIEW tasks AS SELECT id, status FROM raw_t")
+            conn.commit()
     rc_view, _out, err_view = _run_cli_inproc(
         capsys, ["--rig-dir", str(view_rig), "refocus", "--no-git", "--json"]
     )

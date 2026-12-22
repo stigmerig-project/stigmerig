@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import contextlib
 import sqlite3
 import sys
 from pathlib import Path
@@ -235,7 +236,7 @@ def test_audit_summary_control_char_and_timestamp_sanitization(
     secret_payload = "SECRET_PAYLOAD_SHOULD_NOT_APPEAR"
     payload_hash = hashlib.sha256(secret_payload.encode("utf-8")).hexdigest()
     ctrl_action = "ctrl\x1b[31m\n\t\x00_" + ("q" * 80)
-    with sqlite3.connect(str(rig.audit_db_path)) as conn:
+    with contextlib.closing(sqlite3.connect(str(rig.audit_db_path))) as conn:
         conn.execute(
             """
             INSERT INTO audit_log (
@@ -286,7 +287,7 @@ def test_audit_summary_tampered_chain_fails_cleanly(
     rig.log_audit("TSK-2", "review", "agent-1", "verified", payload="second")
 
     # Tamper with row 2's previous_hash to break the chain link.
-    with sqlite3.connect(str(rig.audit_db_path)) as conn:
+    with contextlib.closing(sqlite3.connect(str(rig.audit_db_path))) as conn:
         conn.execute("DROP TRIGGER IF EXISTS prevent_audit_update")
         conn.execute("UPDATE audit_log SET previous_hash = ? WHERE id = 2", ("0" * 64,))
         conn.commit()
@@ -347,7 +348,7 @@ def test_audit_summary_corrupt_db_fails_cleanly(
 
     # 2. Valid SQLite DB missing audit_log table.
     rig_missing_tbl = _init_rig_db(tmp_path, "missing_table")
-    with sqlite3.connect(str(rig_missing_tbl.audit_db_path)) as conn:
+    with contextlib.closing(sqlite3.connect(str(rig_missing_tbl.audit_db_path))) as conn:
         conn.execute("DROP TABLE audit_log;")
         conn.commit()
 

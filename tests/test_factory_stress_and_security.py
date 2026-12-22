@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import re
+import contextlib
 import sqlite3
 import threading
 from pathlib import Path
@@ -305,10 +306,11 @@ def test_cli_error_paths_fail_closed(tmp_path: Path, capsys: pytest.CaptureFixtu
     assert "[ERROR]" in err and "--limit" in err
 
     # 4) audit verify --json on tampered DB -> exits 1 with ok: false
-    with sqlite3.connect(str(db.audit_db_path)) as conn:
-        conn.execute("DROP TRIGGER IF EXISTS prevent_audit_update")
-        conn.execute("UPDATE audit_log SET payload_hash = '0000000000000000000000000000000000000000000000000000000000000000' WHERE id = 1")
-        conn.commit()
+    with contextlib.closing(sqlite3.connect(str(db.audit_db_path))) as conn:
+        with conn:
+            conn.execute("DROP TRIGGER IF EXISTS prevent_audit_update")
+            conn.execute("UPDATE audit_log SET payload_hash = '0000000000000000000000000000000000000000000000000000000000000000' WHERE id = 1")
+            conn.commit()
 
     rc, out, _ = _run_cli(
         capsys,

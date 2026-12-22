@@ -99,10 +99,7 @@ _RUST_CHAR_LITERAL_RE: re.Pattern[str] = re.compile(
     r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]{1,6}\}|.)|[^'\\\r\n])'"
 )
 
-_LINK_REPARSE_TAGS: frozenset[int] = frozenset({
-    getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
-    getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
-})
+from stigmerig.safe_io import _LINK_REPARSE_TAGS, is_reparse_or_junction as _is_link_or_junction
 
 from stigmerig.traps_packs import OPT_IN_TRAP_PACKS, STARTER_TRAP_PACKS, _NON_TEST_CODE_GLOBS
 
@@ -113,17 +110,6 @@ _BUNDLED_TRAP_PATTERNS: frozenset[str] = frozenset(
     for trap in traps_seq
     if trap.get("trigger_pattern")
 )
-
-
-def _is_link_or_junction(path: Path) -> bool:
-    """Return True if path is a symbolic link or Windows junction/reparse mount."""
-    if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
-        return True
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    return stat.S_ISLNK(st.st_mode) or (getattr(st, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS)
 
 
 def _atomic_write_text(path: Path, content: str) -> None:

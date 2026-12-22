@@ -312,7 +312,7 @@ def _run_git_bytes(args: list[str], repo_root: Path) -> subprocess.CompletedProc
     """Execute git command with stripped git env vars and raw byte output."""
     clean_env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
     return subprocess.run(
-        ["git", "-C", str(repo_root), "-c", "core.fsmonitor=false", *args],
+        ["git", "-C", str(repo_root), "--no-replace-objects", "-c", "core.fsmonitor=false", *args],
         capture_output=True,
         env=clean_env,
         check=False,
@@ -325,7 +325,11 @@ def compute_working_tree_digest(repo_root: str | Path) -> Tuple[str, str]:
     head_proc = _run_git_bytes(["rev-parse", "--verify", "HEAD"], root)
     head_sha = head_proc.stdout.decode("utf-8", errors="replace").strip() if head_proc.returncode == 0 else ""
 
-    diff_args = ["diff", "HEAD", "--binary"] if head_sha else ["diff", "--binary"]
+    diff_args = (
+        ["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--binary"]
+        if head_sha
+        else ["diff", "--no-ext-diff", "--no-textconv", "--binary"]
+    )
     diff_proc = _run_git_bytes(diff_args, root)
     untracked_proc = _run_git_bytes(["ls-files", "--others", "--exclude-standard"], root)
 

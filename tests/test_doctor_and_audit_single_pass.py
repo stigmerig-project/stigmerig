@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import contextlib
 import sqlite3
 import subprocess
 import sys
@@ -35,14 +36,15 @@ def _build_audit_case(tmp_path: Path, kind: str) -> StigmeRigDB:
     if kind in ("valid", "min_fail_valid"):
         return _make_rig(tmp_path, kind, entries=2 if kind == "valid" else 1)
     rig = _make_rig(tmp_path, kind, entries=2)
-    with sqlite3.connect(str(rig.audit_db_path)) as conn:
-        conn.execute("DROP TRIGGER IF EXISTS prevent_audit_update")
-        if kind in ("tampered", "min_fail_tampered"):
-            conn.execute("UPDATE audit_log SET previous_hash = ? WHERE id = 2", ("0" * 64,))
-        elif kind == "non_contiguous":
-            conn.execute("UPDATE audit_log SET id = 3 WHERE id = 2")
-            conn.execute("UPDATE sqlite_sequence SET seq = 2 WHERE name = 'audit_log'")
-        conn.commit()
+    with contextlib.closing(sqlite3.connect(str(rig.audit_db_path))) as conn:
+        with conn:
+            conn.execute("DROP TRIGGER IF EXISTS prevent_audit_update")
+            if kind in ("tampered", "min_fail_tampered"):
+                conn.execute("UPDATE audit_log SET previous_hash = ? WHERE id = 2", ("0" * 64,))
+            elif kind == "non_contiguous":
+                conn.execute("UPDATE audit_log SET id = 3 WHERE id = 2")
+                conn.execute("UPDATE sqlite_sequence SET seq = 2 WHERE name = 'audit_log'")
+            conn.commit()
     return rig
 
 
@@ -213,9 +215,10 @@ def test_doctor_legacy_rig_without_task_usage_reports_budget_ok(tmp_path: Path) 
         encoding="utf-8",
     )
     (rig.rig_dir / "traps.json").write_text('{"version": 1, "traps": []}\n', encoding="utf-8")
-    with sqlite3.connect(str(rig.queue_db_path)) as conn:
-        conn.execute("DROP TABLE IF EXISTS task_usage")
-        conn.commit()
+    with contextlib.closing(sqlite3.connect(str(rig.queue_db_path))) as conn:
+        with conn:
+            conn.execute("DROP TABLE IF EXISTS task_usage")
+            conn.commit()
 
     report = run_rig_doctor(rig.rig_dir)
     pol = report["policy_and_hygiene"]

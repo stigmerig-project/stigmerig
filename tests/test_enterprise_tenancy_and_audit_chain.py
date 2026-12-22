@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import contextlib
 import sqlite3
 import sys
 from pathlib import Path
@@ -120,7 +121,7 @@ def test_multi_team_tasks_and_legacy_db_compatibility(
     # Legacy queue.db without a `team` column returns [] for non-default team and rows for 'default'.
     legacy_dir = tmp_path / "legacy" / ".stigmerig"
     legacy_dir.mkdir(parents=True)
-    with sqlite3.connect(str(legacy_dir / "queue.db")) as conn:
+    with contextlib.closing(sqlite3.connect(str(legacy_dir / "queue.db"))) as conn:
         conn.execute(
             """
             CREATE TABLE tasks (
@@ -204,7 +205,7 @@ def test_verify_audit_chain_detailed_and_cli_tamper_detection(
     assert cli_payload["merkle_root"] == detail["merkle_root"]
 
     # Tamper directly with row 1 in audit.db and verify failure in both DB and CLI.
-    with sqlite3.connect(str(rig.audit_db_path)) as conn:
+    with contextlib.closing(sqlite3.connect(str(rig.audit_db_path))) as conn:
         conn.execute("DROP TRIGGER IF EXISTS prevent_audit_update")
         conn.execute("UPDATE audit_log SET action = 'tampered_action' WHERE id = 1")
         conn.commit()

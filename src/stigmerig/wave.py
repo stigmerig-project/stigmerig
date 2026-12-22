@@ -277,6 +277,16 @@ def _invalid_meta(agent: Any, *extra: Any) -> bool:
 
 
 def _symbolic_head(repo_path: Path) -> str:
+    head_file = _git_dir(repo_path) / "HEAD"
+    try:
+        if head_file.is_file() and not _is_reparse_link(head_file):
+            raw = head_file.read_text(encoding="utf-8").strip()
+            if raw.startswith("ref: "):
+                return raw[5:].strip()
+            if raw:
+                return ""
+    except OSError:
+        pass
     res = subprocess.run(["git", "symbolic-ref", "-q", "HEAD"], cwd=str(repo_path), capture_output=True, text=True)
     return res.stdout.strip() if res.returncode == 0 else ""
 
@@ -653,7 +663,7 @@ class WaveRunner:
         return worktree_path, worktree_path, clean_id, target_branch
 
     @staticmethod
-    def _parse_batched_git_paths(porcelain_z: bytes, numstat_text: str) -> List[str]:
+    def _parse_batched_git_paths(porcelain_z: bytes, numstat_text: str = "") -> List[str]:
         """Parse git status --porcelain -z and git diff --cached --numstat failing closed on malformed entries."""
         touched: set[str] = set()
         tokens = porcelain_z.split(b"\x00")
@@ -694,9 +704,8 @@ class WaveRunner:
             raise RuntimeError(f"Worktree '{worktree_path}' has in-progress git operation: {wt_op}")
         subprocess.run(["git", "add", "--all", "--", *_WORKTREE_EXCLUDE_PATHSPECS], cwd=str(worktree_path), capture_output=True, check=True)
         st_proc = subprocess.run(["git", "status", "--porcelain", "-z", "--", *_WORKTREE_EXCLUDE_PATHSPECS], cwd=str(worktree_path), capture_output=True, check=True)
-        ns_proc = subprocess.run(["git", "diff", "--cached", "--numstat", "--", *_WORKTREE_EXCLUDE_PATHSPECS], cwd=str(worktree_path), capture_output=True, text=True, check=True)
         committed_proc = subprocess.run(["git", "diff", "--name-only", f"refs/heads/{target_branch}...{expected_ref}"], cwd=str(self.worktree_mgr.repo_root), capture_output=True, text=True, check=True)
-        touched = set(self._parse_batched_git_paths(st_proc.stdout, ns_proc.stdout))
+        touched = set(self._parse_batched_git_paths(st_proc.stdout))
         touched.update(line.strip() for line in committed_proc.stdout.splitlines() if line.strip())
         return sorted(touched), None
 

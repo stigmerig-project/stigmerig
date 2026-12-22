@@ -3,6 +3,24 @@
 All notable public changes to StigmeRig are documented in this file.
 This project uses Semantic Versioning and keeps zero runtime dependencies (`dependencies = []`).
 
+## [0.11.0] - 2026-12-22
+
+### Security
+
+- **Fail-Closed Witness Verification & Policy Binding (`db_helpers.py`, `nist_report.py`):** Added `verify_audit_prefix_readonly` to reject prefix equivocation attacks, embedded `policy_digest` inside annotated/signed git tag notes, failed closed on corrupt/symlinked/oversized `rig.json` and `policy.lock.json` (`_MAX_RIG_JSON_BYTES`), included policy and `.git/config` stat signatures in `_WITNESS_CACHE`, and added `--no-replace-objects` plus expanded `GIT_*` env stripping (`GIT_CONFIG`, `GIT_EXEC_PATH`, `GIT_NAMESPACE`, `GIT_REPLACE_REF_BASE`, `GIT_GRAFT_FILE`, `GIT_SHALLOW_FILE`).
+- **Pushback & Gitops Hardening (`pushback.py`, `gitops.py`, `traps_config.py`):** Pinned `_has_recent_checkpoint` to the main repository whenever it is a real `.git` directory (`R2-H01`), rejected symlink/junction/gitfile `.git` entries, normalized `..` paths via `posixpath.normpath`, enforced strict schema validation and a 30s TTL on non-git topology caches, added `--no-replace-objects`, `--no-ext-diff`, and `--no-textconv` to `compute_working_tree_digest` (`R2-H02`), and supplied safe default `scan.exclude_dirs`.
+- **TRAP-005 Test Hygiene (`tests/`):** Wrapped all 44 `sqlite3.connect` calls across 25 test files with `contextlib.closing()` (`44 -> 0` violations).
+
+### Added
+
+- **Keyboard Shortcuts & Responsive UI (`ui/`):** Added zero-`innerHTML` `1`-`5` view shortcuts, an accessible 4-group `?` keyboard shortcuts modal, editable-target guards, palette view actions, responsive `960px`/`640px` OKLCH media queries (`0px` horizontal overflow, `>= 44x44px` mobile touch targets), and 3 new deterministic Playwright screenshots (`shortcuts-modal`, `mobile-390`, `tablet-768`).
+- **CLI Latency Contracts (`tests/test_cli_ergonomics.py`):** Protected cold `--help` (`SystemExit(0)` parity) and `refocus --no-git --json` latency contracts.
+
+### Performance & Refactoring
+
+- **Fast `--help`, Single-Pass `pycompat`, & Fewer Git Spawns (`cli.py`, `cli_dispatch.py`, `pycompat.py`, `wave.py`):** Added a lazy top-level `--help` fast path (`344.1 ms -> 129.8 ms` cold median), capped `press --format markdown` front page to 4 epics, replaced the double `ast.walk` in `pycompat.py` with a single-pass walker (`1163.5 ms -> 1072.7 ms`), and dropped 2 redundant `git.exe` spawns per worktree stage in `wave.py`.
+- **Subtractive Consolidation (`safe_io.py`, `traps_freshness.py`, `telemetry.py`, `ui_actions.py`):** Consolidated duplicate `_LINK_REPARSE_TAGS` and `_is_link_or_junction` guards onto leaf `safe_io.py` (`-38` net LOC) and simplified 3 `CC=15` units (`traps_freshness.py` `15->9`, `telemetry.py` `15->11`, `ui_actions.py` `15->13`; `-53` net LOC).
+
 ## [0.10.0] - 2026-12-21
 
 ### Added

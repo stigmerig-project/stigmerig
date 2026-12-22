@@ -108,6 +108,8 @@
         <span class="kbd">J</span>/<span class="kbd">K</span> select &nbsp;
         <span class="kbd">Enter</span> inspect &nbsp;
         <span class="kbd">Ctrl+K</span> palette &nbsp;
+        <span class="kbd">1</span>-<span class="kbd">5</span> views &nbsp;
+        <span class="kbd">?</span> shortcuts &nbsp;
         <span class="kbd">Right-Click</span> actions &nbsp;
         <span class="kbd">Esc</span> unwind
       </div>
@@ -130,6 +132,16 @@
     <div class="palette" role="dialog" aria-label="Command Palette">
       <input type="text" class="palette-input" id="palette-input" placeholder="Search task ID, title, tag, or command (e.g. 'theme', 'done')..." />
       <div class="palette-list" id="palette-list"></div>
+    </div>
+  </div>
+
+  <div class="overlay hidden" id="shortcuts-overlay">
+    <div class="dialog-box shortcuts-dialog" role="dialog" aria-modal="true" aria-label="Keyboard Shortcuts">
+      <div class="shortcuts-header">
+        <h3>Keyboard Shortcuts</h3>
+        <button class="btn-ghost" id="shortcuts-close" type="button" title="Close (Esc)">Esc</button>
+      </div>
+      <div class="shortcuts-grid" id="shortcuts-body"></div>
     </div>
   </div>
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import contextlib
 import sqlite3
 import sys
 from pathlib import Path
@@ -154,17 +155,18 @@ def test_nist_collect_audit_head_survives_tampered_row_id(
     """_collect_audit_head handles id=None or id='abc' without TypeError/ValueError."""
     rig_dir = tmp_path / f"tampered_{tampered_id}" / ".stigmerig"
     rig_dir.mkdir(parents=True)
-    with sqlite3.connect(str(rig_dir / "audit.db")) as conn:
-        conn.execute(
-            "CREATE TABLE audit_log (id, timestamp TEXT, actor TEXT, "
-            "task_id TEXT, action TEXT, previous_hash TEXT, hash TEXT NOT NULL)"
-        )
-        conn.execute(
-            "INSERT INTO audit_log (id, timestamp, actor, task_id, action, previous_hash, hash) "
-            "VALUES (?, '2026-01-01T00:00:00Z', 'a', 'T-1', 'create', ?, ?)",
-            (tampered_id, GENESIS_HASH, "a" * 64),
-        )
-        conn.commit()
+    with contextlib.closing(sqlite3.connect(str(rig_dir / "audit.db"))) as conn:
+        with conn:
+            conn.execute(
+                "CREATE TABLE audit_log (id, timestamp TEXT, actor TEXT, "
+                "task_id TEXT, action TEXT, previous_hash TEXT, hash TEXT NOT NULL)"
+            )
+            conn.execute(
+                "INSERT INTO audit_log (id, timestamp, actor, task_id, action, previous_hash, hash) "
+                "VALUES (?, '2026-01-01T00:00:00Z', 'a', 'T-1', 'create', ?, ?)",
+                (tampered_id, GENESIS_HASH, "a" * 64),
+            )
+            conn.commit()
 
     head = nist_report._collect_audit_head(rig_dir)
     assert head == {

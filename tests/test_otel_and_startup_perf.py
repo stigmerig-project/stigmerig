@@ -6,6 +6,7 @@ from contextlib import redirect_stdout
 import io
 import json
 from pathlib import Path
+import contextlib
 import sqlite3
 import sys
 from types import SimpleNamespace
@@ -57,17 +58,19 @@ def test_export_otel_genai_spans_read_only_when_table_absent(tmp_path: Path) -> 
     assert exporter.export_otel_genai_spans() == expected_empty
     assert not rig.queue_db_path.exists()
 
-    with sqlite3.connect(rig.queue_db_path) as conn:
-        conn.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, parent_id TEXT)")
-        conn.execute("INSERT INTO tasks (id, parent_id) VALUES ('TSK-1', NULL)")
-        conn.commit()
+    with contextlib.closing(sqlite3.connect(rig.queue_db_path)) as conn:
+        with conn:
+            conn.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, parent_id TEXT)")
+            conn.execute("INSERT INTO tasks (id, parent_id) VALUES ('TSK-1', NULL)")
+            conn.commit()
 
     assert exporter.export_otel_genai_spans() == expected_empty
 
-    with sqlite3.connect(rig.queue_db_path) as conn:
-        row = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_usage'"
-        ).fetchone()
+    with contextlib.closing(sqlite3.connect(rig.queue_db_path)) as conn:
+        with conn:
+            row = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_usage'"
+            ).fetchone()
     assert row is None
 
 

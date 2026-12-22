@@ -482,52 +482,31 @@ class TelemetryExporter:
 
     def compute_duration_metrics(self, events: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
         """Compute execution durations per task."""
-        events = self.get_events() if events is None else events
         tasks_map: Dict[str, Dict[str, Optional[datetime.datetime]]] = {}
-
-        for ev in events:
+        first_only = frozenset({"created", "claimed"})
+        tracked = frozenset({"created", "claimed", "review", "completed"})
+        for ev in self.get_events() if events is None else events:
             t_id = str(ev.get("task_id") or "").strip()
             if not t_id:
                 continue
-            e_type = ev["event_type"]
+            slot = tasks_map.setdefault(t_id, {"created": None, "claimed": None, "review": None, "completed": None})
             ts = _try_parse_iso(ev.get("timestamp"))
-
-            if t_id not in tasks_map:
-                tasks_map[t_id] = {"created": None, "claimed": None, "review": None, "completed": None}
-            if ts is None:
-                continue
-
-            if e_type == "created" and not tasks_map[t_id]["created"]:
-                tasks_map[t_id]["created"] = ts
-            elif e_type == "claimed" and not tasks_map[t_id]["claimed"]:
-                tasks_map[t_id]["claimed"] = ts
-            elif e_type == "review":
-                tasks_map[t_id]["review"] = ts
-            elif e_type == "completed":
-                tasks_map[t_id]["completed"] = ts
+            e_type = ev["event_type"]
+            if ts is not None and e_type in tracked and (e_type not in first_only or slot[e_type] is None):
+                slot[e_type] = ts
 
         metrics: List[Dict[str, Any]] = []
-        for t_id, data in tasks_map.items():
-            t_created = data["created"]
-            t_claimed = data["claimed"]
-            t_review = data["review"]
-            t_completed = data["completed"]
-
-            wait_sec = self._non_negative_delta(t_claimed, t_created)
-            exec_sec = self._non_negative_delta(t_completed, t_claimed)
-            review_sec = self._non_negative_delta(t_completed, t_review)
-            total_sec = self._non_negative_delta(t_completed, t_created)
-
+        for t_id, d in tasks_map.items():
             entry: Dict[str, Any] = {
                 "task_id": t_id,
-                "wait_seconds": wait_sec,
-                "exec_seconds": exec_sec,
-                "total_seconds": total_sec,
+                "wait_seconds": self._non_negative_delta(d["claimed"], d["created"]),
+                "exec_seconds": self._non_negative_delta(d["completed"], d["claimed"]),
+                "total_seconds": self._non_negative_delta(d["completed"], d["created"]),
             }
+            review_sec = self._non_negative_delta(d["completed"], d["review"])
             if review_sec is not None:
                 entry["review_seconds"] = review_sec
             metrics.append(entry)
-
         return metrics
 
     @staticmethod

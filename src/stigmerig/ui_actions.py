@@ -221,47 +221,33 @@ def build_review_card(
         return 404, {"error": "Task not found"}
     task = dict(row)
     meta = _extract_review_payload(query_task_events(cur, task_id))
-    dm = meta["diff_metrics"] if isinstance(meta.get("diff_metrics"), dict) else {}
-    cfg = load_rig_config(rig_dir)
-    max_rev = int(cfg.get("max_pending_review") or 3)
-    pending = _count_visible_pending_review(cur, task_filter)
-    hf_tags = {str(t).strip().lower() for t in (cfg.get("high_friction_tags") or ())}
-    risk_tags = [t.strip() for t in str(task.get("tags") or "").split(",") if t.strip().lower() in hf_tags]
-    ev_paths = meta["evidence_paths"]
+    dm = meta.get("diff_metrics") if isinstance(meta.get("diff_metrics"), dict) else {}
     gr = meta.get("gate_receipt") if isinstance(meta.get("gate_receipt"), dict) else {}
+    cfg = load_rig_config(rig_dir)
     tags_list = [t.strip() for t in str(task.get("tags") or "").split(",") if t.strip()]
+    hf_tags = {str(t).strip().lower() for t in (cfg.get("high_friction_tags") or ())}
+    risk_tags = [t for t in tags_list if t.lower() in hf_tags]
+    ev_paths = meta["evidence_paths"]
+    status = str(task.get("status") or "")
     return 200, {
-        "schema_version": SCHEMA_VERSION,
-        "task_id": task_id,
-        "title": str(task.get("title") or ""),
-        "status": str(task.get("status") or ""),
-        "wait_state": classify_wait_state(str(task.get("status") or ""), tags_list),
+        "schema_version": SCHEMA_VERSION, "task_id": task_id, "title": str(task.get("title") or ""),
+        "status": status, "wait_state": classify_wait_state(status, tags_list),
         "summary": meta["summary"] or f"Task {task_id} awaiting review verification.",
-        "tradeoffs": meta["tradeoffs"],
-        "closure_reason": meta["closure_reason"],
-        "verification_cmd": meta["verification_cmd"],
+        "tradeoffs": meta["tradeoffs"], "closure_reason": meta["closure_reason"], "verification_cmd": meta["verification_cmd"],
         "gates": {
-            "secrets": bool(gr.get("secrets", False)),
-            "traps": bool(gr.get("traps", False)),
-            "health_diff": bool(gr.get("health_diff", False)),
-            "test_lock": bool(gr.get("test_lock", False)),
+            **{k: bool(gr.get(k, False)) for k in ("secrets", "traps", "health_diff", "test_lock")},
             "verified_source": str(gr.get("source") or "unverified"),
-            "evidence_attached": bool(ev_paths),
-            "evidence_paths": ev_paths[:6],
+            "evidence_attached": bool(ev_paths), "evidence_paths": ev_paths[:6],
         },
         "diff": {
             "net_loc_delta": _safe_diff_int(dm, "net_loc_delta", allow_negative=True),
-            "lines_added": _safe_diff_int(dm, "lines_added"),
-            "lines_deleted": _safe_diff_int(dm, "lines_deleted"),
-            "files_deleted": _safe_diff_int(dm, "files_deleted"),
+            **{k: _safe_diff_int(dm, k) for k in ("lines_added", "lines_deleted", "files_deleted")},
             "touched_files": meta["touched_paths"][:12],
         },
         "risk": {
-            "high_friction": bool(risk_tags),
-            "risk_tags": risk_tags,
-            "claimed_by": task.get("claimed_by"),
-            "pending_review_count": pending,
-            "max_pending_review": max_rev,
+            "high_friction": bool(risk_tags), "risk_tags": risk_tags, "claimed_by": task.get("claimed_by"),
+            "pending_review_count": _count_visible_pending_review(cur, task_filter),
+            "max_pending_review": int(cfg.get("max_pending_review") or 3),
         },
     }
 

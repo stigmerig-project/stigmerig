@@ -145,13 +145,9 @@ _RIG_LOCKS_GUARD = threading.Lock()
 _RIG_LOCKS: Dict[str, threading.RLock] = {}
 
 def _is_link_or_junction(path: Path) -> bool:
-    if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
-        return True
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    return stat.S_ISLNK(st.st_mode) or (getattr(st, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS)
+    from stigmerig.safe_io import is_reparse_or_junction
+
+    return is_reparse_or_junction(path)
 
 def _atomic_write_text(path: Path, content: str) -> None:
     from stigmerig.db_helpers import atomic_write_text

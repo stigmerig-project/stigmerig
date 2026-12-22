@@ -66,3 +66,28 @@ def test_task_submit_terse_json_and_exit_codes(tmp_path: Path, capsys: pytest.Ca
     with pytest.raises(SystemExit) as exc:
         cli.main(["--rig-dir", str(rig_dir), "task", "submit", "--id", "TSK-SUB1", "--agent", "b", "--summary", "s", "--format", "xml"])
     assert exc.value.code == 2
+
+
+def test_cold_help_and_refocus_nogit_latency_contract(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+    import time
+
+    t0 = time.perf_counter()
+    p_help = subprocess.run([sys.executable, "-m", "stigmerig", "--help"], capture_output=True, text=True, check=False)
+    help_ms = (time.perf_counter() - t0) * 1000.0
+    assert p_help.returncode == 0
+    assert "Daily Loop" in p_help.stdout
+    assert help_ms < 400.0, f"Cold --help exceeded 400ms budget: {help_ms:.1f}ms"
+
+    rig_dir = tmp_path / ".stigmerig"
+    StigmeRigDB(rig_dir=rig_dir).init_rig(scaffold_icm=False)
+    t1 = time.perf_counter()
+    p_ref = subprocess.run(
+        [sys.executable, "-m", "stigmerig", "--rig-dir", str(rig_dir), "refocus", "--no-git", "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    ref_ms = (time.perf_counter() - t1) * 1000.0
+    assert p_ref.returncode == 0
+    assert json.loads(p_ref.stdout)
+    assert ref_ms < 1000.0, f"refocus --no-git exceeded 1000ms CI-safe budget: {ref_ms:.1f}ms"

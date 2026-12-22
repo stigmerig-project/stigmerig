@@ -12,24 +12,14 @@ import tempfile
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from stigmerig.safe_io import (
+    _LINK_REPARSE_TAGS,
+    is_reparse_or_junction as _is_link,
+)
+
 CACHE_SCHEMA_VERSION: int = 1
 _MAX_WALK_DEPTH: int = 64
 MAX_VIOLATIONS_PER_FILE: int = 500
-_LINK_REPARSE_TAGS: frozenset[int] = frozenset({
-    getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
-    getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
-})
-
-
-def _is_link(path: Path) -> bool:
-    """Return True if path is a symbolic link or Windows junction."""
-    if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
-        return True
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    return stat.S_ISLNK(st.st_mode) or (getattr(st, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS)
 
 
 def compute_registry_sha(registry_paths: Sequence[Path]) -> str:

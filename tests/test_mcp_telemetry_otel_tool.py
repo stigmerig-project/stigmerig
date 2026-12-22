@@ -6,6 +6,7 @@ from contextlib import redirect_stdout
 import io
 import json
 from pathlib import Path
+import contextlib
 import sqlite3
 import subprocess
 import sys
@@ -191,10 +192,11 @@ def test_initialized_readonly_spans_default_and_governance(tmp_path: Path) -> No
     assert valid_chain["stigmerig.audit_chain.ok"] == {"boolValue": True}
     assert valid_chain["stigmerig.audit_chain.status"] == {"stringValue": "valid"}
 
-    with sqlite3.connect(str(rig.audit_db_path)) as conn:
-        conn.execute("DROP TRIGGER IF EXISTS prevent_audit_update")
-        conn.execute("UPDATE audit_log SET action = 'tampered_action' WHERE id = 1")
-        conn.commit()
+    with contextlib.closing(sqlite3.connect(str(rig.audit_db_path))) as conn:
+        with conn:
+            conn.execute("DROP TRIGGER IF EXISTS prevent_audit_update")
+            conn.execute("UPDATE audit_log SET action = 'tampered_action' WHERE id = 1")
+            conn.commit()
 
     _, gov_tampered = _parse_inproc_json(_rpc(cfg, {"include_governance": True}, req_id=12))
     tampered_spans = _spans_from_payload(gov_tampered)

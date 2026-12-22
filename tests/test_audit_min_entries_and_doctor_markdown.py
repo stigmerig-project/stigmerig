@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import contextlib
 import sqlite3
 import sys
 from pathlib import Path
@@ -63,11 +64,12 @@ def test_audit_verify_min_entries_detects_tail_truncation(
     rig.log_audit("TSK-3", "approve", "agent-b", "verified", payload="three")
     capsys.readouterr()
 
-    with sqlite3.connect(str(rig.audit_db_path)) as conn:
-        conn.execute("DROP TRIGGER IF EXISTS prevent_audit_delete")
-        conn.execute("DELETE FROM audit_log WHERE id = 3")
-        conn.execute("UPDATE sqlite_sequence SET seq = 2 WHERE name = 'audit_log'")
-        conn.commit()
+    with contextlib.closing(sqlite3.connect(str(rig.audit_db_path))) as conn:
+        with conn:
+            conn.execute("DROP TRIGGER IF EXISTS prevent_audit_delete")
+            conn.execute("DELETE FROM audit_log WHERE id = 3")
+            conn.execute("UPDATE sqlite_sequence SET seq = 2 WHERE name = 'audit_log'")
+            conn.commit()
 
     rc_bare = cli.main(["--rig-dir", str(rig.rig_dir), "audit", "verify"])
     assert rc_bare == 0
@@ -213,10 +215,11 @@ def test_audit_verify_min_entries_tampered_db_and_witness_combination(
     assert "Witness verification PASSED" in err_txt
 
     # Tampered DB + --min-entries 1 -> chain_ok=False, min_entries_ok=False
-    with sqlite3.connect(str(rig_wit.audit_db_path)) as conn:
-        conn.execute("DROP TRIGGER IF EXISTS prevent_audit_update")
-        conn.execute("UPDATE audit_log SET action = 'tampered' WHERE id = 1")
-        conn.commit()
+    with contextlib.closing(sqlite3.connect(str(rig_wit.audit_db_path))) as conn:
+        with conn:
+            conn.execute("DROP TRIGGER IF EXISTS prevent_audit_update")
+            conn.execute("UPDATE audit_log SET action = 'tampered' WHERE id = 1")
+            conn.commit()
 
     rc_tamper = cli.main(["--rig-dir", str(rig_wit.rig_dir), "audit", "verify", "--min-entries", "1", "--json"])
     assert rc_tamper == 1

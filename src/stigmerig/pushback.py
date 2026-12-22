@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import posixpath
 import subprocess
 import time
 from typing import Any, Dict, List, Optional, Sequence
@@ -64,6 +65,17 @@ def _read_recent_churn_files(repo_root: Path, rel_paths: Sequence[str]) -> list[
     return sorted(recent & targets)
 
 
+def _is_valid_topology_cache(cached: Any, pkg_key: str, tree_digest: str) -> bool:
+    if not isinstance(cached, dict):
+        return False
+    if cached.get("pkg_root") != pkg_key or cached.get("working_tree_digest") != tree_digest:
+        return False
+    adj = cached.get("adj")
+    if not isinstance(adj, dict) or not isinstance(cached.get("has_cycles"), bool):
+        return False
+    return all(isinstance(k, str) and isinstance(v, list) and all(isinstance(n, str) for n in v) for k, v in adj.items())
+
+
 def _load_or_build_topology(
     rig_dir: Path,
     pkg_root: Path,
@@ -75,11 +87,13 @@ def _load_or_build_topology(
     pkg_key = str(pkg_root.resolve())
     if cache_path.is_file() and not _is_link_or_junction(cache_path):
         try:
-            from stigmerig.safe_io import read_regular_nonlink_json
+            fresh_enough = bool(tree_digest) or (time.time() - cache_path.stat().st_mtime < 30.0)
+            if fresh_enough:
+                from stigmerig.safe_io import read_regular_nonlink_json
 
-            cached = read_regular_nonlink_json(cache_path)
-            if cached.get("pkg_root") == pkg_key and cached.get("working_tree_digest") == tree_digest:
-                return cached.get("adj", {}), bool(cached.get("has_cycles", False)), False
+                cached = read_regular_nonlink_json(cache_path)
+                if _is_valid_topology_cache(cached, pkg_key, tree_digest):
+                    return cached["adj"], cached["has_cycles"], False
         except (OSError, ValueError):
             pass
 
@@ -88,7 +102,7 @@ def _load_or_build_topology(
     has_cycles = bool(compute_topology_metrics(graph).get("cycles"))
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     adj = {node: sorted(graph.successors(node)) for node in sorted(graph.nodes())}
-    if not _is_link_or_junction(cache_path):
+    if not _is_link_or_junction(rig_dir) and not _is_link_or_junction(cache_path):
         _atomic_write_text(
             cache_path,
             json.dumps(
@@ -204,19 +218,73 @@ def _check_active_task_contradiction(
     return False
 
 
+def _is_real_git_dir(path: Path) -> bool:
+    """Return True when path/.git is a real directory (not a symlink, junction, or gitfile)."""
+    git_entry = path / ".git"
+    return git_entry.is_dir() and not _is_link_or_junction(git_entry)
+
+
+def _find_nearest_git_root(repo_root: Path, norm_paths: Sequence[str]) -> Optional[Path]:
+    """Return shared nested .git dir above ALL targets, repo_root if git-backed, or None."""
+    root = repo_root.resolve()
+    candidates: list[Optional[Path]] = []
+    for raw in norm_paths:
+        cur = (root / raw).resolve()
+        if not cur.is_relative_to(root):
+            candidates.append(None)
+            continue
+        probe = cur if cur.is_dir() else cur.parent
+        found: Optional[Path] = None
+        while probe != root and probe.is_relative_to(root):
+            if _is_real_git_dir(probe):
+                found = probe
+                break
+            probe = probe.parent
+        candidates.append(found)
+    if candidates and all(c is not None for c in candidates) and len(set(candidates)) == 1:
+        return candidates[0]
+    return root if _is_real_git_dir(root) else None
+
+
 def _resolve_nested_git_context(
     repo_root: Path,
     pkg_root: Path,
     norm_paths: Sequence[str],
 ) -> tuple[Path, list[str]]:
-    """Use pkg_root as git_root when targets live inside a nested git repository."""
-    if pkg_root == repo_root or not (pkg_root / ".git").exists():
-        return repo_root, list(norm_paths)
+    """Use nested .git root when repo_root is non-git and targets share one; otherwise repo_root."""
+    root = repo_root.resolve()
+    git_root = _find_nearest_git_root(root, norm_paths)
+    if git_root is None and pkg_root != root and _is_real_git_dir(pkg_root):
+        git_root = pkg_root.resolve()
+    if git_root is None or git_root == root:
+        return root, list(norm_paths)
     rel_list: list[str] = []
     for p in norm_paths:
-        abs_p = (repo_root / p).resolve()
-        rel_list.append(abs_p.relative_to(pkg_root).as_posix() if abs_p.is_relative_to(pkg_root) else p)
-    return pkg_root, rel_list
+        abs_p = (root / p).resolve()
+        rel_list.append(abs_p.relative_to(git_root).as_posix() if abs_p.is_relative_to(git_root) else p)
+    return git_root, rel_list
+
+
+def _resolve_git_signals(
+    repo_root: Path,
+    pkg_root: Path,
+    norm_paths: Sequence[str],
+    touches_hf: bool,
+) -> tuple[Optional[Path], list[str], Optional[str], Optional[str], bool]:
+    resolved_git, git_rel_paths = _resolve_nested_git_context(repo_root, pkg_root, norm_paths)
+    git_root: Optional[Path] = resolved_git if _is_real_git_dir(resolved_git) else None
+    git_skipped: Optional[str] = None if git_root is not None else "no_git_root"
+    git_root_rel = None if git_root is None else ("." if git_root == repo_root else git_root.relative_to(repo_root).as_posix())
+    cp_root = repo_root if _is_real_git_dir(repo_root) else git_root
+    hf_no_cp = bool(touches_hf and (cp_root is None or not _has_recent_checkpoint(cp_root)))
+    return git_root, git_rel_paths, git_skipped, git_root_rel, hf_no_cp
+
+
+def _normalize_target_path(raw: str) -> str:
+    cleaned = posixpath.normpath(str(raw).strip().replace("\\", "/"))
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return "" if cleaned == "." else cleaned
 
 
 def run_pushback_check(
@@ -228,50 +296,46 @@ def run_pushback_check(
     budget_ms: float = _DEFAULT_TOPOLOGY_BUDGET_MS,
 ) -> Dict[str, Any]:
     """Run deterministic pushback tripwires and record pushback_triggered when fired."""
-    resolved_rig = Path(rig_dir).resolve()
+    raw_rig = Path(rig_dir)
+    if _is_link_or_junction(raw_rig):
+        raise PermissionError(f"Refusing symlink or junction rig directory: {raw_rig}")
+    resolved_rig = raw_rig.resolve()
     repo_root = resolved_rig.parent.resolve()
-    norm_paths = [str(p).strip().replace("\\", "/").lstrip("./") for p in paths if str(p).strip()]
-    cfg = load_rig_config(resolved_rig)
-    hf_globs = cfg.get("high_friction_globs") or ()
+    norm_paths = [p for raw in paths if (p := _normalize_target_path(raw))]
+    hf_globs = load_rig_config(resolved_rig).get("high_friction_globs") or ()
     touches_hf = any(_match_segment_glob(p, g) for p in norm_paths for g in hf_globs)
-    hf_no_cp = bool(touches_hf and not _has_recent_checkpoint(repo_root))
 
     pkg_root = find_nearest_package_root(repo_root, norm_paths)
-    git_root, git_rel_paths = _resolve_nested_git_context(repo_root, pkg_root, norm_paths)
-    _, tree_digest = compute_working_tree_digest(git_root) if (git_root / ".git").exists() else ("", "")
+    git_root, git_rel_paths, git_skipped, git_root_rel, hf_no_cp = _resolve_git_signals(
+        repo_root, pkg_root, norm_paths, touches_hf
+    )
+    _, tree_digest = compute_working_tree_digest(git_root) if git_root is not None else ("", "")
     topo, cached_cycles, over_budget = _load_or_build_topology(resolved_rig, pkg_root, tree_digest, budget_ms)
-    blast_count, has_cycles = (0, False) if over_budget else _blast_metrics_from_topology(topo, pkg_root, git_root, git_rel_paths, cached_cycles)
-    churn_files = _read_recent_churn_files(git_root, git_rel_paths)
-    contradicts = _check_active_task_contradiction(resolved_rig, norm_paths, task_id)
-
+    blast_count, has_cycles = (
+        (0, False)
+        if over_budget
+        else _blast_metrics_from_topology(topo, pkg_root, git_root or repo_root, git_rel_paths, cached_cycles)
+    )
+    churn_files = _read_recent_churn_files(git_root, git_rel_paths) if git_root is not None else []
     verdict = evaluate_pushback_tripwires(
         TripwireSignals(
             blast_radius_count=blast_count,
             has_cycles=has_cycles,
             recent_churn_files=churn_files,
-            contradicts_active_task=contradicts,
+            contradicts_active_task=_check_active_task_contradiction(resolved_rig, norm_paths, task_id),
             high_friction_without_checkpoint=hf_no_cp,
             new_subsystem=new_subsystem,
         )
     )
-    tripwires = list(verdict.tripwires)
-    if over_budget:
-        tripwires.append("topology_skipped")
+    tripwires = [*verdict.tripwires, "topology_skipped"] if over_budget else list(verdict.tripwires)
     if verdict.triggered and (resolved_rig / "audit.db").is_file():
-        db = StigmeRigDB(rig_dir=resolved_rig)
-        db.log_audit(
-            task_id=task_id or "PREFLIGHT",
-            action="pushback_triggered",
-            agent="pushback-engine",
-            verification_status="triggered",
-            payload=json.dumps({"tripwires": tripwires, "paths": norm_paths[:10]}),
+        StigmeRigDB(rig_dir=resolved_rig).log_audit(
+            task_id=task_id or "PREFLIGHT", action="pushback_triggered", agent="pushback-engine",
+            verification_status="triggered", payload=json.dumps({"tripwires": tripwires, "paths": norm_paths[:10]}),
         )
     return {
-        "schema_version": verdict.schema_version,
-        "triggered": verdict.triggered,
-        "tripwires": tripwires,
-        "recommended_action": verdict.recommended_action,
-        "blast_radius_count": blast_count,
-        "churn_files": churn_files,
-        "topology_skipped": over_budget,
+        "schema_version": verdict.schema_version, "triggered": verdict.triggered, "tripwires": tripwires,
+        "recommended_action": verdict.recommended_action, "blast_radius_count": blast_count,
+        "churn_files": churn_files, "topology_skipped": over_budget,
+        "git_root_rel": git_root_rel, "git_skipped": git_skipped,
     }

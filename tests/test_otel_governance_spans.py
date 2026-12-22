@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import re
+import contextlib
 import sqlite3
 import subprocess
 import sys
@@ -179,10 +180,11 @@ def test_audit_chain_otel_span_valid_and_tampered(tmp_path: Path) -> None:
     assert valid_attrs["stigmerig.audit_chain.status"] == {"stringValue": "valid"}
 
     # Tamper directly with audit_log row 1 to break the hash chain.
-    with sqlite3.connect(str(rig.audit_db_path)) as conn:
-        conn.execute("DROP TRIGGER IF EXISTS prevent_audit_update")
-        conn.execute("UPDATE audit_log SET action = 'tampered_action' WHERE id = 1")
-        conn.commit()
+    with contextlib.closing(sqlite3.connect(str(rig.audit_db_path))) as conn:
+        with conn:
+            conn.execute("DROP TRIGGER IF EXISTS prevent_audit_update")
+            conn.execute("UPDATE audit_log SET action = 'tampered_action' WHERE id = 1")
+            conn.commit()
 
     broken_exported = exporter.export_otel_genai_spans(include_governance=True)
     broken_spans = [s for s in _spans_from_export(broken_exported) if s["name"] == "stigmerig.audit_chain"]
