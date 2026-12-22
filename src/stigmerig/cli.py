@@ -1086,6 +1086,7 @@ def _add_doctor_parser(subparsers: Any) -> Any:
     p_doc.add_argument("--dry-run", action="store_true", default=False, dest="dry_run", help="Preview --fix actions without modifying disk")
     p_doc.add_argument("--check-skills", action="store_true", default=False, dest="check_skills", help="Include read-only installed skill drift and version check")
     p_doc.add_argument("--release-check", action="store_true", default=False, dest="release_check", help="Run read-only release parity, pin, lease, and gh auth checks")
+    p_doc.add_argument("--check-python-compat", action="store_true", default=False, dest="check_python_compat", help="Run offline Python >=3.10 AST check (requires --release-check)")
     p_doc.add_argument("--markdown", action="store_true", default=False, help="Emit redacted 4-chunk GitHub/PR-ready Markdown triage report")
     p_doc.add_argument("--strict", action="store_true", default=False, help="Exit 1 on warnings as well as critical issues")
     p_doc.add_argument("--output", default=None, help="Output file path (prints to stdout if omitted)")
@@ -1151,16 +1152,28 @@ def _handle_doctor_release_check(args: argparse.Namespace) -> int:
         getattr(args, "output", None) is not None,
     )):
         raise ValueError("--release-check cannot be combined with other doctor mode flags or --output")
-    res = run_doctor_release_check(_resolve_rig_dir_light(args.rig_dir))
+    res = run_doctor_release_check(
+        _resolve_rig_dir_light(args.rig_dir),
+        check_python_compat=bool(getattr(args, "check_python_compat", False)),
+    )
     print(json.dumps(res, indent=2) if bool(getattr(args, "json", False)) else format_doctor_release_check_text(res))
     return 0 if res["ok"] else 1
+
+
+def _validate_doctor_compat_and_release(args: argparse.Namespace) -> Optional[int]:
+    if bool(getattr(args, "release_check", False)):
+        return _handle_doctor_release_check(args)
+    if bool(getattr(args, "check_python_compat", False)):
+        raise ValueError("--check-python-compat requires --release-check")
+    return None
 
 
 def _run_doctor_cli(args: argparse.Namespace) -> int:
     from stigmerig.doctor import format_doctor_fix_text, run_rig_doctor, run_rig_doctor_fix
 
-    if bool(getattr(args, "release_check", False)):
-        return _handle_doctor_release_check(args)
+    rel_rc = _validate_doctor_compat_and_release(args)
+    if rel_rc is not None:
+        return rel_rc
     as_json, as_compact = bool(getattr(args, "json", False)), bool(getattr(args, "compact", False))
     fix_preview, do_fix = bool(getattr(args, "fix_preview", False)), bool(getattr(args, "fix", False))
     dry_run, as_markdown = bool(getattr(args, "dry_run", False)), bool(getattr(args, "markdown", False))

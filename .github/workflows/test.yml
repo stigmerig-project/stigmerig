@@ -3,6 +3,7 @@ name: Test Suite
 on:
   push:
     branches: [ main ]
+    tags: [ "v*" ]
     paths-ignore:
       - "**.md"
       - "assets/**"
@@ -58,6 +59,7 @@ jobs:
           python -m stigmerig health topology --root src/stigmerig --include-lazy-imports --fail-on-cycles
           python -m stigmerig secrets scan
 
-      - name: Run pytest verification suite
+      - name: Run pytest verification suite (two-speed)
         run: |
-          pytest tests -v
+          pytest tests -n 2 --dist=worksteal -m "not serial" -v
+          pytest tests -n 0 -m serial -v

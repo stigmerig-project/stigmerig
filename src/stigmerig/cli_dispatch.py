@@ -569,6 +569,7 @@ _DOCTOR_BOOL_FLAGS: dict[str, str] = {
     "--dry-run": "dry_run",
     "--check-skills": "check_skills",
     "--release-check": "release_check",
+    "--check-python-compat": "check_python_compat",
     "--markdown": "markdown",
     "--strict": "strict",
 }
@@ -799,12 +800,40 @@ def _handle_version_bump(args: Any, raw_rig: Path, ws_root: Path, cfg: Any) -> i
     return 0
 
 
+def _handle_version_manifest(args: Any, raw_rig: Path, ws_root: Path) -> int:
+    import json
+    from stigmerig.versioning import build_release_manifest
+
+    as_json = bool(getattr(args, "json", False))
+    manifest = build_release_manifest(
+        ws_root,
+        witness_path=getattr(args, "witness", None),
+        rig_dir=raw_rig,
+    )
+    rendered = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
+    out_path = getattr(args, "output", None)
+    if out_path:
+        Path(out_path).write_text(rendered, encoding="utf-8")
+    if as_json:
+        print(rendered)
+    else:
+        _emit_version_payload(
+            manifest,
+            [f"VERSION MANIFEST v{manifest['version']} files={len(manifest['files'])} bytes={len(rendered.encode('utf-8'))}"],
+            False,
+        )
+    return 0
+
+
 def run_version_command(args: Any, raw_rig: Path) -> int:
-    """Execute `stigmerig version check|next|bump` without touching DB unless bump --apply."""
+    """Execute `stigmerig version check|next|bump|manifest` without touching DB unless bump --apply."""
     as_json = bool(getattr(args, "json", False))
     try:
-        ws_root, cfg = _load_version_context(raw_rig)
         sub = getattr(args, "subcommand", None)
+        if sub == "manifest":
+            ws_root = raw_rig.resolve().parent if raw_rig.name == ".stigmerig" else Path.cwd()
+            return _handle_version_manifest(args, raw_rig, ws_root)
+        ws_root, cfg = _load_version_context(raw_rig)
         if sub == "check":
             return _handle_version_check(args, ws_root, cfg)
         if sub == "next":
@@ -864,8 +893,9 @@ def _fast_parse_gate(rig_dir: Optional[str], tail: Sequence[str]) -> Optional[Si
     opts: dict[str, Any] = {
         "changed": False, "staged": False, "full": False, "json": False,
         "compact": False, "progress": False, "entropy": False, "policy_check": False,
-        "verify_red": None, "runner": "auto",
-        "task": None, "rig_dir": rig_dir, "command": "gate",
+        "verify_red": None, "ci_record": False, "ci_watch": False, "provider": "local",
+        "ref": "", "timeout": 1200.0, "agent": None,
+        "runner": "auto", "task": None, "rig_dir": rig_dir, "command": "gate",
     }
     flag_map = {
         "--changed": "changed", "--staged": "staged", "--full": "full",
@@ -990,6 +1020,7 @@ def _register_inline_stateless_parser(cmd: str, subparsers: Any) -> bool:
         p_doc.add_argument("--dry-run", action="store_true", default=False, dest="dry_run")
         p_doc.add_argument("--check-skills", action="store_true", default=False, dest="check_skills")
         p_doc.add_argument("--release-check", action="store_true", default=False, dest="release_check")
+        p_doc.add_argument("--check-python-compat", action="store_true", default=False, dest="check_python_compat")
         p_doc.add_argument("--markdown", action="store_true", default=False)
         p_doc.add_argument("--strict", action="store_true", default=False)
         p_doc.add_argument("--output", default=None)

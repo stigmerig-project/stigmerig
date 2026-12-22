@@ -55,6 +55,7 @@ _EXTRA_TOP_KEYS: frozenset[str] = frozenset({
     "require_distinct_model_family",
     "repo_id",
     "versioning",
+    "ci",
 })
 _SECTION_ALLOWED_KEYS: Mapping[str, frozenset[str]] = {
     "traps": frozenset({"registry_path"}),
@@ -68,6 +69,10 @@ _SECTION_ALLOWED_KEYS: Mapping[str, frozenset[str]] = {
     "versioning": frozenset({
         "scheme", "tag_prefix", "bump_source", "pre_1_0_policy",
         "require_human_for", "require_changelog_entry", "changelog_path", "targets",
+    }),
+    "ci": frozenset({
+        "provider", "repo", "require_remote", "required_workflows",
+        "require_clean_tree", "digest_max_bytes",
     }),
 }
 _VERIFY_ARCHETYPES: frozenset[str] = frozenset({"unit_tester", "prose_auditor", "policy_gatekeeper", "security_reviewer"})
@@ -213,6 +218,71 @@ def _check_versioning_section(raw: Mapping[str, Any], issues: List[Dict[str, str
         load_versioning_config({"versioning": {k: v for k, v in block.items() if k not in ("targets", "changelog_path")}})
     except ValueError as exc:
         _add_issue(issues, "FAIL", "versioning_invalid_field", "versioning", str(exc))
+
+
+_CI_REPO_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*$", re.ASCII)
+_CI_PROVIDERS: frozenset[str] = frozenset({"local", "github"})
+_CI_WORKFLOW_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*\.ya?ml$", re.ASCII)
+
+
+def ci_policy(cfg: Mapping[str, Any]) -> Dict[str, Any]:
+    """Return normalized opt-in rig.json ci configuration with safe defaults."""
+    raw = cfg.get("ci") if isinstance(cfg, Mapping) and isinstance(cfg.get("ci"), dict) else {}
+    wfs = raw.get("required_workflows")
+    return {
+        "provider": raw.get("provider", "local"),
+        "repo": raw.get("repo", ""),
+        "require_remote": bool(raw.get("require_remote", False)),
+        "required_workflows": list(wfs) if isinstance(wfs, list) else ["test.yml"],
+        "require_clean_tree": True if "require_clean_tree" not in raw else bool(raw.get("require_clean_tree")),
+        "digest_max_bytes": raw.get("digest_max_bytes", 2048),
+    }
+
+
+def reject_local_receipt(cfg: Mapping[str, Any], provider: str) -> bool:
+    """Return True when policy forbids non-remote CI receipts (fail-closed)."""
+    norm = str(provider or "").strip().lower()
+    if norm == "github":
+        return False
+    return bool(ci_policy(cfg).get("require_remote", False)) or _guess_current_profile(cfg) == "enterprise"
+
+
+def _check_ci_workflows(val: Any, issues: List[Dict[str, str]]) -> None:
+    if not isinstance(val, list) or not (1 <= len(val) <= 5):
+        _add_issue(issues, "FAIL", "ci_invalid_field", "ci.required_workflows", "required_workflows must list 1-5 .yml files")
+        return
+    for idx, item in enumerate(val):
+        if not isinstance(item, str) or not _CI_WORKFLOW_RE.fullmatch(item):
+            _add_issue(issues, "FAIL", "ci_invalid_field", f"ci.required_workflows[{idx}]", "workflow name must end with .yml")
+
+
+def _check_ci_scalars(block: Mapping[str, Any], issues: List[Dict[str, str]]) -> None:
+    if "provider" in block and block["provider"] not in _CI_PROVIDERS:
+        _add_issue(issues, "FAIL", "ci_invalid_field", "ci.provider", "ci.provider must be 'local' or 'github'")
+    repo = block.get("repo")
+    if "repo" in block and (not isinstance(repo, str) or (repo != "" and not _CI_REPO_RE.fullmatch(repo))):
+        _add_issue(issues, "FAIL", "ci_invalid_field", "ci.repo", "ci.repo must match owner/repo or be empty")
+    for flag in ("require_remote", "require_clean_tree"):
+        if flag in block and not isinstance(block[flag], bool):
+            _add_issue(issues, "FAIL", "ci_invalid_field", f"ci.{flag}", f"ci.{flag} must be a boolean")
+    if "digest_max_bytes" in block:
+        dmb = block["digest_max_bytes"]
+        if isinstance(dmb, bool) or not isinstance(dmb, int) or not (256 <= dmb <= 2048):
+            _add_issue(issues, "FAIL", "ci_invalid_field", "ci.digest_max_bytes", "ci.digest_max_bytes must be int in [256, 2048]")
+
+
+def _check_ci_section(raw: Mapping[str, Any], issues: List[Dict[str, str]]) -> None:
+    if "ci" not in raw or raw["ci"] is None:
+        return
+    block = raw["ci"]
+    if not isinstance(block, dict):
+        _add_issue(issues, "FAIL", "ci_invalid_field", "ci", "'ci' must be a JSON object")
+        return
+    _check_ci_scalars(block, issues)
+    if "required_workflows" in block:
+        _check_ci_workflows(block["required_workflows"], issues)
+    if _guess_current_profile(raw) == "enterprise" and block.get("require_remote") is not True:
+        _add_issue(issues, "FAIL", "ci_enterprise_requires_remote", "ci.require_remote", "enterprise profile requires ci.require_remote=true")
 
 
 def _check_budgets_section(raw: Mapping[str, Any], issues: List[Dict[str, str]]) -> None:
@@ -530,6 +600,7 @@ def _validate_raw_policy_dict(raw: Dict[str, Any], rig_dir: Path) -> List[Dict[s
     _check_model_family_coherence(raw, issues)
     _check_escalation_section(raw, issues)
     _check_versioning_section(raw, issues)
+    _check_ci_section(raw, issues)
     return issues
 
 
@@ -648,8 +719,10 @@ def validate_rig_policy(
     issues = _validate_raw_policy_dict(raw, resolved)
     _check_policy_lock_file(resolved, issues)
     has_fail = any(i["level"] == "FAIL" for i in issues)
+    has_ci_fail = any(i["level"] == "FAIL" and i["code"].startswith("ci_") for i in issues)
     status = "FAIL" if has_fail else ("WARN" if issues else "PASS")
-    base = {"ok": not has_fail, "exit_code": 1 if has_fail else 0, "status": status, "rig_json": True, "issues": issues, "summary": _summarize_policy(raw, resolved, issues)}
+    exit_code = 2 if has_ci_fail else (1 if has_fail else 0)
+    base = {"ok": not has_fail, "exit_code": exit_code, "status": status, "rig_json": True, "issues": issues, "summary": _summarize_policy(raw, resolved, issues)}
     return _finalize_policy_result(base, resolved, issues, strict, include_escalation)
 
 

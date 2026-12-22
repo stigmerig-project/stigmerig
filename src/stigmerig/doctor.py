@@ -817,7 +817,19 @@ def _check_release_gh_auth() -> Dict[str, str]:
     return {"id": "gh_auth", "status": "ok", "detail": "gh authenticated"}
 
 
-def run_doctor_release_check(rig_dir: Path) -> Dict[str, Any]:
+def _check_release_python_compat(repo_root: Path) -> Dict[str, Any]:
+    from stigmerig.pycompat import check_python_compat
+
+    src_dir = repo_root / "src"
+    target = src_dir if src_dir.is_dir() else repo_root
+    res = check_python_compat(target)
+    if res["ok"]:
+        return {"id": "python_compat", "status": "ok", "detail": f"files={res['files_checked']} elapsed_ms={res['elapsed_ms']}"}
+    first = (res.get("violations") or [{}])[0]
+    return {"id": "python_compat", "status": "fail", "detail": f"{len(res['violations'])} issue(s), e.g. {first.get('path')}:{first.get('line')} ({first.get('rule')})"}
+
+
+def run_doctor_release_check(rig_dir: Path, *, check_python_compat: bool = False) -> Dict[str, Any]:
     """Run fast read-only release parity checks with overlapped gh probe."""
     import concurrent.futures
     import time
@@ -850,6 +862,8 @@ def run_doctor_release_check(rig_dir: Path) -> Dict[str, Any]:
             skill_chk = {"id": "skill_stamp_drift", "status": "warn", "detail": f"skipped: {type(exc).__name__}"}
         gh_chk = gh_fut.result()
     checks = [editable_chk, readme_chk, lease_chk, gh_chk, skill_chk]
+    if check_python_compat:
+        checks.append(_check_release_python_compat(repo_root))
     ok = not any(c["status"] == "fail" for c in checks)
     return {
         "schema_version": "1.0",

@@ -1025,6 +1025,13 @@ def add_gate_parser(subparsers: Any) -> argparse.ArgumentParser:
     grp.add_argument("--staged", action="store_true", default=False, help="Check git-staged files only")
     grp.add_argument("--full", action="store_true", default=False, help="Scan configured default_targets with warm cache")
     grp.add_argument("--verify-red", default=None, dest="verify_red", help="Validate a Red-First failing test receipt file")
+    ci_grp = p_gate.add_mutually_exclusive_group()
+    ci_grp.add_argument("--ci-record", action="store_true", default=False, dest="ci_record", help="Write Stage 1 local ci_verified WORM audit receipt")
+    ci_grp.add_argument("--ci-watch", action="store_true", default=False, dest="ci_watch", help="Watch GitHub CI run for ref and record ci_verified on green")
+    p_gate.add_argument("--provider", default="local", choices=("local",), help="CI receipt provider for --ci-record (default: local)")
+    p_gate.add_argument("--ref", default="", help="Commit SHA or git ref for --ci-watch")
+    p_gate.add_argument("--timeout", type=float, default=1200.0, help="Polling timeout in seconds for --ci-watch (default: 1200)")
+    p_gate.add_argument("--agent", default=None, help="Verifier identity recorded on ci_verified receipts")
     p_gate.add_argument("--runner", default="auto", choices=("auto", "pytest", "go", "cargo", "vitest"), help="Test runner format for --verify-red (default: auto)")
     p_gate.add_argument("--task", default=None, help="Optional task ID for test-lock and high-friction tag checks")
     p_gate.add_argument("--json", action="store_true", default=False, help="Emit structured JSON truth table")
@@ -1094,6 +1101,154 @@ def _format_gate_text(report: Mapping[str, Any]) -> str:
     return format_gate_blocked_cowan(report)
 
 
+def _load_gate_rig_cfg(rig_dir: Path) -> Dict[str, Any]:
+    import json
+    from stigmerig.safe_io import read_regular_nonlink_text
+
+    cfg_path = rig_dir / "rig.json"
+    if not cfg_path.is_file():
+        return {}
+    try:
+        text = read_regular_nonlink_text(cfg_path)
+        data = json.loads(text)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _git_capture(ws_root: Path, *git_args: str) -> tuple[int, str]:
+    import os
+    import subprocess
+
+    env = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith("GIT_")
+    }
+    try:
+        proc = subprocess.run(
+            ["git", *git_args],
+            cwd=str(ws_root),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
+        return proc.returncode, (proc.stdout or "").strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return 2, ""
+
+
+def _record_ci_audit_row(rig_dir: Path, task_id: str, agent: str, receipt: Mapping[str, Any]) -> str:
+    import json
+    from stigmerig.db import StigmeRigDB
+
+    payload = json.dumps(dict(receipt), sort_keys=True, separators=(",", ":"))
+    return StigmeRigDB(rig_dir).log_audit(
+        task_id=task_id,
+        action="ci_verified",
+        agent=agent,
+        verification_status="verified",
+        payload=payload,
+    )
+
+
+def run_gate_ci_record(rig_dir: Path, provider: str = "local", agent: Optional[str] = None) -> Dict[str, Any]:
+    """Write a Stage 1 fail-closed local ci_verified WORM audit receipt."""
+    from datetime import datetime, timezone
+    from stigmerig.policy import ci_policy, reject_local_receipt
+
+    eff_agent = str(agent or "").strip()
+    if not eff_agent:
+        return {"ok": False, "exit_code": 2, "provider": provider, "error": "--agent is required for --ci-record", "fix": "Pass --agent <verifier-id>"}
+    cfg = _load_gate_rig_cfg(rig_dir)
+    if reject_local_receipt(cfg, provider):
+        return {
+            "ok": False,
+            "exit_code": 2,
+            "provider": provider,
+            "error": "local CI receipts are rejected by enterprise/require_remote policy",
+            "fix": "Use 'stigmerig gate --ci-watch' instead",
+        }
+    ws_root = Path(rig_dir).resolve().parent
+    if ci_policy(cfg).get("require_clean_tree", True):
+        rc_st, st_out = _git_capture(ws_root, "status", "--porcelain")
+        if rc_st != 0 or st_out:
+            return {"ok": False, "exit_code": 2, "provider": provider, "error": "working tree must be clean for --ci-record", "fix": "Commit or stash changes before recording CI receipt"}
+    rc_h, head_sha = _git_capture(ws_root, "rev-parse", "HEAD")
+    rc_t, tree_sha = _git_capture(ws_root, "rev-parse", "HEAD^{tree}")
+    if rc_h != 0 or rc_t != 0 or not head_sha or not tree_sha:
+        return {"ok": False, "exit_code": 2, "provider": provider, "error": "unable to resolve HEAD or tree SHA", "fix": "Run inside a git repository with at least one commit"}
+    run_id = f"local-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+    receipt = {"head_sha": head_sha, "tree_sha": tree_sha, "run_id": run_id, "provider": provider, "verifier_id": eff_agent}
+    entry_hash = _record_ci_audit_row(rig_dir, "CI-LOCAL", eff_agent, receipt)
+    return {"ok": True, "exit_code": 0, "provider": provider, "receipt": receipt, "entry_hash": entry_hash}
+
+
+def run_gate_ci_watch(rig_dir: Path, ref: str = "", timeout_s: float = 1200.0, agent: Optional[str] = None) -> Dict[str, Any]:
+    """Run Stage 2 GitHub CI watcher and append ci_verified WORM row on green."""
+    from stigmerig.ci_watch import watch_github_ci
+    from stigmerig.policy import ci_policy
+
+    cfg = _load_gate_rig_cfg(rig_dir)
+    cpol = ci_policy(cfg)
+    ws_root = Path(rig_dir).resolve().parent
+    res = watch_github_ci(
+        ref=ref,
+        repo=str(cpol.get("repo") or ""),
+        workflows=cpol.get("required_workflows") or ("test.yml",),
+        timeout_s=timeout_s,
+        digest_max_bytes=int(cpol.get("digest_max_bytes", 2048)),
+        cwd=ws_root,
+    )
+    if res.get("exit_code") != 0:
+        return {**res, "provider": "github"}
+    watched_sha = str(res.get("head_sha", "")).strip().lower()
+    rc_h, cur_head = _git_capture(ws_root, "rev-parse", "HEAD")
+    rc_t, tree_sha = _git_capture(ws_root, "rev-parse", "HEAD^{tree}")
+    if rc_h != 0 or cur_head.lower() != watched_sha or rc_t != 0 or not tree_sha:
+        return {
+            "ok": False,
+            "exit_code": 2,
+            "status": "fail_closed",
+            "provider": "github",
+            "reason": "HEAD drift or unreadable tree_sha before recording ci_verified receipt",
+            "head_sha": watched_sha,
+            "run_id": str(res.get("run_id", "")),
+            "digest": "",
+        }
+    eff_agent = str(agent or "").strip() or "ci/github"
+    receipt = {
+        "head_sha": watched_sha,
+        "tree_sha": tree_sha,
+        "run_id": str(res.get("run_id", "")),
+        "provider": "github",
+        "verifier_id": eff_agent,
+    }
+    entry_hash = _record_ci_audit_row(rig_dir, "CI-REMOTE", eff_agent, receipt)
+    return {**res, "provider": "github", "receipt": receipt, "entry_hash": entry_hash}
+
+
+def _emit_ci_result(res: Mapping[str, Any], as_json: bool, as_compact: bool) -> int:
+    import json
+
+    if as_json:
+        print(json.dumps(dict(res), separators=(",", ":")) if as_compact else json.dumps(dict(res), indent=2))
+    else:
+        status = "PASS" if res.get("ok") else "FAIL"
+        lines = [f"GATE-CI [{status}] provider={_clean_gate_line(res.get('provider', 'local'))}"]
+        if res.get("ok"):
+            rcpt = res.get("receipt") or {}
+            lines.append(f"  run_id={_clean_gate_line(rcpt.get('run_id', ''))} head={_clean_gate_line(str(rcpt.get('head_sha', ''))[:12])}")
+        else:
+            lines.append(f"  {_clean_gate_line(res.get('error') or res.get('reason') or 'ci gate failed')}")
+            lines.append(f"  Fix: {_clean_gate_line(res.get('fix', 'stigmerig gate --ci-watch'))}")
+        print("\n".join(lines[:4]))
+    return int(res.get("exit_code", 0 if res.get("ok") else 2))
+
+
 def run_gate_command(args: argparse.Namespace, rig_dir: Path) -> int:
     """Execute `stigmerig gate` CLI command and return process exit code."""
     import json
@@ -1102,6 +1257,17 @@ def run_gate_command(args: argparse.Namespace, rig_dir: Path) -> int:
     as_json = bool(getattr(args, "json", False))
     if as_compact and not as_json:
         raise ValueError("--compact requires --json")
+    if bool(getattr(args, "ci_record", False)):
+        res = run_gate_ci_record(rig_dir, provider=str(getattr(args, "provider", "local")), agent=getattr(args, "agent", None))
+        return _emit_ci_result(res, as_json, as_compact)
+    if bool(getattr(args, "ci_watch", False)):
+        res = run_gate_ci_watch(
+            rig_dir,
+            ref=str(getattr(args, "ref", "") or ""),
+            timeout_s=float(getattr(args, "timeout", 1200.0)),
+            agent=getattr(args, "agent", None),
+        )
+        return _emit_ci_result(res, as_json, as_compact)
     verify_red = getattr(args, "verify_red", None)
     if verify_red is not None:
         ws_root = Path(rig_dir).resolve().parent

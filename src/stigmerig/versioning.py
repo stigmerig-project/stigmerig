@@ -851,6 +851,80 @@ def read_commits_since(ws_root: Path, last_tag: Optional[str]) -> list[tuple[str
     return records
 
 
+def _read_audit_head_hash(rig_dir: Optional[Path]) -> str:
+    if rig_dir is None:
+        return ""
+    audit_db = rig_dir / "audit.db"
+    if not audit_db.is_file() or is_reparse_or_junction(audit_db):
+        return ""
+    from contextlib import closing
+    import sqlite3
+
+    try:
+        ro_uri = f"file:{audit_db.resolve().as_posix()}?mode=ro"
+        with closing(sqlite3.connect(ro_uri, uri=True)) as conn:
+            row = conn.execute("SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1").fetchone()
+            return str(row[0]) if row and row[0] else ""
+    except sqlite3.DatabaseError:
+        return ""
+
+
+def _read_project_version(repo_root: Path) -> str:
+    pyproj = repo_root / "pyproject.toml"
+    if not pyproj.is_file():
+        return "0.0.0"
+    m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', pyproj.read_text(encoding="utf-8", errors="replace"))
+    return m.group(1) if m else "0.0.0"
+
+
+def _collect_manifest_files(repo_root: Path) -> list[dict[str, str]]:
+    candidates: list[Path] = []
+    pyproj = repo_root / "pyproject.toml"
+    if pyproj.is_file():
+        candidates.append(pyproj)
+    src_pkg = repo_root / "src" / "stigmerig"
+    if src_pkg.is_dir():
+        candidates.extend(sorted(src_pkg.glob("*.py")))
+    items: list[dict[str, str]] = []
+    for p in sorted(set(candidates)):
+        items.append({
+            "path": p.relative_to(repo_root).as_posix(),
+            "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
+        })
+    return items
+
+
+def build_release_manifest(
+    repo_root: Path | str,
+    witness_path: Optional[Path | str] = None,
+    rig_dir: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    """Build a deterministic stdlib SHA-256 release manifest (<8192 bytes)."""
+    root = Path(repo_root).resolve()
+    eff_rig = Path(rig_dir) if rig_dir is not None else (root / ".stigmerig")
+    head_sha = _run_git(root, "rev-parse", "HEAD").strip()
+    tree_sha = _run_git(root, "rev-parse", "HEAD^{tree}").strip()
+    manifest: dict[str, Any] = {
+        "schema_version": "1.0",
+        "version": _read_project_version(root),
+        "head_sha": head_sha,
+        "tree_sha": tree_sha,
+        "files": _collect_manifest_files(root),
+        "audit_head_hash": _read_audit_head_hash(eff_rig),
+    }
+    if witness_path is not None:
+        wp = Path(witness_path)
+        if not wp.is_file() or is_reparse_or_junction(wp):
+            raise ValueError(f"Missing or unsafe witness file: {wp}")
+        if wp.stat().st_size > 1024 * 1024:
+            raise ValueError(f"Witness file exceeds 1 MiB limit: {wp}")
+        manifest["witness_sha256"] = hashlib.sha256(wp.read_bytes()).hexdigest()
+    raw = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    if len(raw) >= 8192:
+        raise ValueError(f"Release manifest exceeds 8192 byte cap ({len(raw)} bytes)")
+    return manifest
+
+
 def add_version_parser(subparsers: Any) -> None:
     """Register `stigmerig version` subcommands (`check`, `next`, `bump`)."""
     p_ver = subparsers.add_parser("version", help="Check, compute, and deterministically bump versions")
@@ -872,6 +946,11 @@ def add_version_parser(subparsers: Any) -> None:
     p_bmp.add_argument("--confirm-major", action="store_true", default=False, help="Acknowledge human-hold bump")
     p_bmp.add_argument("--task", default=None, help="Optional task ID for audit ledger entry")
     p_bmp.add_argument("--json", action="store_true", default=False, help="Emit structured JSON")
+
+    p_man = ver_sub.add_parser("manifest", help="Emit deterministic SHA-256 release manifest (<8192 bytes)")
+    p_man.add_argument("--output", default=None, help="Optional output file path for manifest JSON")
+    p_man.add_argument("--witness", default=None, help="Optional signed audit witness JSON to hash")
+    p_man.add_argument("--json", action="store_true", default=False, help="Emit structured JSON")
 
 
 def format_version_cowan_text(lines: Sequence[str]) -> str:

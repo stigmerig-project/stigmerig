@@ -3,6 +3,20 @@
 All notable public changes to StigmeRig are documented in this file.
 This project uses Semantic Versioning and keeps zero runtime dependencies (`dependencies = []`).
 
+## [0.10.0] - 2026-12-21
+
+### Added
+
+- **Opt-In CI Policy & Enterprise Local-Receipt Guard (`policy.py`):** Added opt-in `rig.json` `"ci"` block validation (`provider`, `repo`, `require_remote`, `required_workflows`, `require_clean_tree`, `digest_max_bytes`), `ci_policy()`, and `reject_local_receipt()`.
+- **Offline Python 3.10 Compatibility Checker (`pycompat.py`, `doctor.py`):** Added opt-in `stigmerig doctor --release-check --check-python-compat` using `ast.parse(..., feature_version=(3, 10))` plus a guarded 3.11+ stdlib denylist, keeping default `--release-check` under `400 ms`.
+- **Stage 1 & Stage 2 CI Receipts (`gate.py`, `ci_watch.py`, `cli.py`, `cli_dispatch.py`):** Added `gate --ci-record --provider local --agent <id>` and `gate --ci-watch [--ref <sha|tag>] [--timeout <sec>]` writing `ci_verified` entries to the WORM SHA-256 `audit.db` chain with `<2 KB` regex-allowlisted failure digests, ANSI/control/bidi stripping, and post-poll TOCTOU HEAD/clean re-verification.
+- **Deterministic Release Manifest (`versioning.py`, `cli_dispatch.py`, `guide.py`, `docs/SOLO_TO_ENTERPRISE.md`):** Added `stigmerig version manifest [--output <file>] [--witness <file>] --json` emitting a deterministic SHA-256 manifest under `8,192` bytes, with updated guide L2 topics and graduation docs.
+- **CI Workflow Hardening (`.github/workflows/test.yml`):** Added `tags: ["v*"]` push trigger and two-speed pytest split (`-n 2 --dist=worksteal -m "not serial"` plus `-n 0 -m serial`).
+
+### Security
+
+- Hardened `ci_watch.py`, `policy.py`, `gate.py`, and `versioning.py` with `cwd` forwarding, `GIT_*` env stripping, `--end-of-options` guards, ASCII regex validation, digits-only run IDs, read-only SQLite URI opens, non-symlink/size-bounded witness handling, and `contextlib.closing()` (`TRAP-005`).
+
 ## [0.9.1] - 2026-12-21
 
 ### Fixed

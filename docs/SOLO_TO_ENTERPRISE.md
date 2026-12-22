@@ -7,7 +7,8 @@ Start with zero configuration as a solo developer. Add team, budget, security, a
 - Initialize a local rig: `stigmerig init` (or `stigmerig init --profile solo`).
 - Keep `rig.json` minimal with no tenant locks and no budget halts.
 - Run `stigmerig doctor --compact` (or `--guided`, `--fix-preview`, `--fix --dry-run`, `--check-skills`, `--markdown`) to check databases and skills.
-- Run `stigmerig doctor --release-check --json` (`<400 ms`) to check editable version parity, version targets, expired leases, `gh` auth, and skill stamps.
+- Run `stigmerig doctor --release-check --json` (`<400 ms`) to check editable version parity, version targets, expired leases, `gh` auth, and skill stamps. Add `--check-python-compat` for offline Python `>=3.10` AST validation.
+- Record Stage 1 local release verification offline with `stigmerig gate --ci-record --provider local --agent <id> --json` (clean tree required; writes WORM `ci_verified` receipt).
 - Use `stigmerig doctor --guided` for read-only plain-English repair cards (`--output` blocked, zero disk writes). Blocked `gate` and `policy check` plain-text outputs also include single-line `Fix:` remediation hints.
 - Apply allowlisted idempotent fixes safely with `stigmerig doctor --fix` after previewing changes.
 - Re-stamp drifted unmodified skills with `stigmerig install --pack all --sync` (preview drift via `--check`).
@@ -49,6 +50,8 @@ Start with zero configuration as a solo developer. Add team, budget, security, a
 - Pass `--witness witness.json` to `stigmerig audit report` to verify signed `SP 800-53 AU-10` anchoring.
 - Verify chain and receipt together with `stigmerig audit verify --witness witness.json --json` (or MCP `stigmerig_audit_verify`). Add `--min-entries 1` (or on `audit witness --verify`) to block truncation.
 - Add `stigmerig gate --changed --policy-check --json` in CI to enforce `rig.json` policy beside secrets, traps, and health checks.
+- Watch remote GitHub Actions runs with `stigmerig gate --ci-watch [--ref <sha|tag>] [--timeout <sec>] --json` (writes WORM `ci_verified` on green; emits `<2 KB` allowlisted pytest node IDs on red).
+- Emit a deterministic SHA-256 release manifest with `stigmerig version manifest [--output release-manifest.json] [--witness witness.json] --json` (`<8192` bytes).
 - Anchor `witness.json` externally via one optional operator recipe below to close `SP 800-53 AU-10`. For a copy-paste GitHub Actions workflow covering GPG or SSH witness signing and fleet checks, see [docs/CI_SIGNED_WITNESS_RECIPE.md](CI_SIGNED_WITNESS_RECIPE.md).
 
 ### Optional Operator Witness Anchoring Recipes
