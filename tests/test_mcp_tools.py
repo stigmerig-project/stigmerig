@@ -30,6 +30,8 @@ EXPECTED_TOOLS = {
     "stigmerig_task_approve",
     "stigmerig_task_done",
     "stigmerig_task_fail",
+    "stigmerig_task_cancel",
+    "stigmerig_task_defer",
     "stigmerig_audit_log",
     "stigmerig_board_sync",
     "stigmerig_secrets_scan",
@@ -60,6 +62,8 @@ JSON_TOOLS = {
     "stigmerig_plan_phases",
     "stigmerig_plan_advance",
     "stigmerig_task_claim",
+    "stigmerig_task_cancel",
+    "stigmerig_task_defer",
     "stigmerig_secrets_scan",
     "stigmerig_traps_scan",
     "stigmerig_traps_verify_receipt",
@@ -92,6 +96,8 @@ MINIMAL_VALID_ARGS: dict[str, dict] = {
     "stigmerig_task_approve": {"id": "TSK-1", "verifier": "reviewer-b"},
     "stigmerig_task_done": {"id": "TSK-1", "agent": "coder-a"},
     "stigmerig_task_fail": {"id": "TSK-1", "agent": "coder-a", "reason": "Blocked"},
+    "stigmerig_task_cancel": {"id": "TSK-1", "agent": "coder-a", "reason": "Obsolete"},
+    "stigmerig_task_defer": {"id": "TSK-1", "agent": "coder-a", "reason": "Later"},
     "stigmerig_audit_log": {
         "task": "TSK-1",
         "action": "verify",
@@ -134,6 +140,8 @@ EXPECTED_SUBCOMMANDS: dict[str, list[str]] = {
     "stigmerig_task_approve": ["task", "approve"],
     "stigmerig_task_done": ["task", "done"],
     "stigmerig_task_fail": ["task", "fail"],
+    "stigmerig_task_cancel": ["task", "cancel"],
+    "stigmerig_task_defer": ["task", "defer"],
     "stigmerig_audit_log": ["audit", "log"],
     "stigmerig_board_sync": ["board", "sync"],
     "stigmerig_secrets_scan": ["secrets", "scan"],
@@ -165,9 +173,9 @@ def _has_pair(argv: list[str], flag: str, value: str) -> bool:
 
 
 def test_tool_specs_and_forbidden_flags_contract() -> None:
-    """TOOL_SPECS exposes exact 34 tools and FORBIDDEN_FLAGS blocks privilege bypasses."""
+    """TOOL_SPECS exposes exact 36 tools and FORBIDDEN_FLAGS blocks privilege bypasses."""
     assert set(TOOL_SPECS.keys()) == EXPECTED_TOOLS
-    assert len(TOOL_SPECS) == 34
+    assert len(TOOL_SPECS) == 36
     assert FORBIDDEN_FLAGS == frozenset(
         {
             "--allow-self-approval",
@@ -179,9 +187,9 @@ def test_tool_specs_and_forbidden_flags_contract() -> None:
 
 
 def test_list_tool_definitions_structure_and_safety() -> None:
-    """list_tool_definitions returns 34 valid schemas with rig_dir and no forbidden flags."""
+    """list_tool_definitions returns 36 valid schemas with rig_dir and no forbidden flags."""
     defs = list_tool_definitions()
-    assert len(defs) == 34
+    assert len(defs) == 36
     assert {d["name"] for d in defs} == EXPECTED_TOOLS
 
     forbidden_props = {

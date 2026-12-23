@@ -75,10 +75,10 @@ def _parse_inproc_json(resp: dict[str, Any], *, expect_error: bool) -> tuple[str
 
 
 def test_catalog_and_inprocess_parity() -> None:
-    """All 3 governance tools match TOOL_SPECS (34), _INPROCESS_TOOLS (26), and schema invariants."""
-    assert len(TOOL_SPECS) == 34
-    assert len(list_tool_definitions()) == 34
-    assert len(_INPROCESS_TOOLS) == 26
+    """All 3 governance tools match TOOL_SPECS (36), _INPROCESS_TOOLS (28), and schema invariants."""
+    assert len(TOOL_SPECS) == 36
+    assert len(list_tool_definitions()) == 36
+    assert len(_INPROCESS_TOOLS) == 28
 
     for name in GOV_TOOLS:
         assert name in TOOL_SPECS

@@ -44,9 +44,9 @@ def test_gate_blocked_cowan_and_fix_hints() -> None:
     lines = cowan.splitlines()
     assert len(lines) <= 4
     assert "(+1 more)" in cowan
-    assert "Fix: stigmerig traps scan --changed" in cowan
+    assert "Fix: stigmerig traps scan --staged" in cowan
     full = _format_gate_text(report)
-    assert "Fix: stigmerig traps scan --changed" in full
+    assert "Fix: stigmerig traps scan --staged" in full
 
     secret_rep = {**report, "gates": {**report["gates"], "secrets": False}}
     assert "Fix: stigmerig secrets scan --entropy" in format_gate_blocked_cowan(secret_rep)

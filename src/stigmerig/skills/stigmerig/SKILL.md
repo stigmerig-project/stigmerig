@@ -51,7 +51,7 @@ Never memorize flags or guess subcommand behavior. Query the live CLI for exact 
 ## 3. Repository Configuration, Migrations, & Overlays
 
 - Configure repo paths and gates in `.stigmerig/rig.json`: `plans_dir`, `retros_dir`, `plan_review.independence_mode`, `traps.registry_path`, `scan`, `secrets.extra_patterns`, `escalation_policy` (paired with optional `policy.lock.json` and `CODEOWNERS`), `max_pending_review`, `enforce_test_lock`, and `max_diff_lines`.
-- **Throwaway Migration Skills:** Pair one-off migration rules with `stigmerig traps --baseline`. Delete the temporary skill once baseline hits `0`.
+- **Throwaway Migration Skills:** Pair one-off migration rules with `stigmerig traps scan --baseline <path>`. Delete the temporary skill once baseline hits `0`.
 - If `.stigmerig/overlays/<skill-name>.md` exists, read and apply its local rules on top of any `stigmerig-*` skill.
 - Manage client skill installs with `stigmerig install` (dry-run scan), `--apply`, `--check`, `--sync`, `--uninstall`, and opt-in `--with-ui-autostart`.
 - Check release parity with `stigmerig doctor --release-check --json`, and manage opt-in version rules with `stigmerig version check|next|bump` (dry-run default).

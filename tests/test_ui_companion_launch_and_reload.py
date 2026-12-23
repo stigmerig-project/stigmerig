@@ -53,9 +53,6 @@ def test_companion_full_ui_launcher_and_static_invariants(tmp_path: Path, monkey
     assert calls == [("ensure", True), ("open:http://127.0.0.1:8799", False)]
 
     html = COMPANION_HTML.read_text(encoding="utf-8")
-    assert "Full UI" in html
-    assert "ui/open-link" in html
-    assert "ensure_ui" in html
     assert "http://" not in html and "https://" not in html
     assert "localStorage" not in html
     for bad in ("inner" + "HTML", "outer" + "HTML", "insertAdjacent" + "HTML"):

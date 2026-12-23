@@ -301,10 +301,10 @@ def test_federated_press_strict_markdown_failure_format(
 
 
 def test_guide_press_strict_and_mcp_sync(tmp_path: Path) -> None:
-    """GUIDE_TOPICS press/mcp reflect --strict and 34 tools while L1 guide stays <= 250 tokens."""
+    """GUIDE_TOPICS press/mcp reflect --strict and 36 tools while L1 guide stays <= 250 tokens."""
     assert "--strict" in GUIDE_TOPICS["press"]["flags"]
     assert "stigmerig press --federate <rig_dir> --strict" in GUIDE_TOPICS["press"]["commands"]
-    assert "34" in GUIDE_TOPICS["mcp"]["summary"]
+    assert "36" in GUIDE_TOPICS["mcp"]["summary"]
 
     rig_dir = tmp_path / "guide_rig" / ".stigmerig"
     rig_dir.mkdir(parents=True)

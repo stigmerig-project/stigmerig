@@ -110,10 +110,10 @@ def _write_json(path: Path, data: dict[str, Any]) -> Path:
 
 def test_contract_schema_parity_and_build_argv(tmp_path: Path) -> None:
     """Catalog, schema, forbidden flags, and build_argv leading-dash rejection match contract."""
-    assert len(TOOL_SPECS) == 34
+    assert len(TOOL_SPECS) == 36
     defs = list_tool_definitions()
-    assert len(defs) == 34
-    assert len(_INPROCESS_TOOLS) == 26
+    assert len(defs) == 36
+    assert len(_INPROCESS_TOOLS) == 28
     assert TOOL_NAME in TOOL_SPECS and TOOL_NAME in _INPROCESS_TOOLS
 
     spec = TOOL_SPECS[TOOL_NAME]

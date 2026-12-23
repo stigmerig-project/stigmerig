@@ -1050,7 +1050,7 @@ def _gate_cell_status(gates: Mapping[str, Any], report: Mapping[str, Any], name:
 
 _GATE_FIX_HINTS: tuple[tuple[str, str], ...] = (
     ("secrets", "stigmerig secrets scan --entropy"),
-    ("traps", "stigmerig traps scan --changed"),
+    ("traps", "stigmerig traps scan --staged"),
     ("health_diff", "stigmerig health diff"),
     ("test_lock", "stigmerig task list --json"),
     ("policy", "stigmerig policy check --strict"),

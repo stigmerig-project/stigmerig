@@ -124,7 +124,7 @@ def test_policy_migrate_dry_run_apply_lock_and_symlink_guards(
     assert (rig_dir / "rig.json.bak").is_file()
     assert validate_rig_policy(rig_dir, strict=True)["ok"] is True
     written = json.loads(cfg.read_text(encoding="utf-8"))
-    assert set(written["mcp"]["roles"]) == {"observer", "builder", "verifier"}
+    assert set(written["mcp"]["roles"]) == {"observer", "builder", "verifier", "operator"}
     assert written["allowed_teams"] == ["default", "platform"]
 
     # Subsequent dry-run notes preserved teams and roles.

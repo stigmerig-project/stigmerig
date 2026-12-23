@@ -361,15 +361,15 @@ def _rpc_msg(method: str, req_id: int = 1, params: dict | None = None) -> str:
     return json.dumps(payload)
 
 
-def test_tools_list_unconfigured_returns_all_34(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Unconfigured policy still exposes all 34 tools on tools/list."""
+def test_tools_list_unconfigured_returns_all_36(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unconfigured policy still exposes all 36 CLI tools + 5 companion tools on tools/list."""
     from stigmerig.mcp_server import handle_jsonrpc_message
 
     root = tmp_path / "repo"
     (root / ".stigmerig").mkdir(parents=True)
     monkeypatch.delenv("STIGMERIG_MCP_ROLE", raising=False)
     resp = handle_jsonrpc_message(_rpc_msg("tools/list"), load_guard_config(root), session_id="mcp-open")
-    assert resp is not None and len(resp["result"]["tools"]) == 39
+    assert resp is not None and len(resp["result"]["tools"]) == 41
 
 
 def test_tools_list_filtered_by_role_allow_and_deny(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -129,9 +129,9 @@ def _make_dir_link(target: Path, link_path: Path) -> None:
 
 def test_catalog_schema_and_build_argv_contract(tmp_path: Path) -> None:
     """Catalog, schema, forbidden flags, build_argv mappings, and type/dash guards hold."""
-    assert len(TOOL_SPECS) == 34
-    assert len(list_tool_definitions()) == 34
-    assert len(_INPROCESS_TOOLS) == 26
+    assert len(TOOL_SPECS) == 36
+    assert len(list_tool_definitions()) == 36
+    assert len(_INPROCESS_TOOLS) == 28
     assert TOOL_NAME in TOOL_SPECS and TOOL_NAME in _INPROCESS_TOOLS
 
     spec = TOOL_SPECS[TOOL_NAME]

@@ -3,6 +3,17 @@
 All notable public changes to StigmeRig are documented in this file.
 This project uses Semantic Versioning and keeps zero runtime dependencies (`dependencies = []`).
 
+## [0.15.0] - 2026-12-23
+
+### Added
+
+- **MCP Task Cancel & Defer Tools (`cli.py`, `cli_dispatch.py`, `mcp_server.py`, `mcp_tools.py`, `guide.py`, `tests/test_task_cancel_and_defer.py`):** Added `task_cancel` and `task_defer` typed MCP tools, expanding `mcp_tools.py` `TOOL_SPECS` from 34 to 36 tools.
+
+### Fixed
+
+- **CLI Fix-Hint and Guide Alignment (`gate.py`, `guide.py`):** Replaced invalid `traps scan --changed` hint in `_GATE_FIX_HINTS` with `traps scan --staged` and updated `checkpoint create <label>` guidance to `checkpoint create --label <label>`.
+- **Packaged Skill Flag Alignment (`skills/stigmerig/SKILL.md`, `skills/stigmerig-sprint-batch/SKILL.md`):** Replaced `stigmerig traps --baseline` with `stigmerig traps scan --baseline <path>`, positional `checkpoint create <epic-id>` with `--label <epic-id>`, and non-existent `--lock-tests` CLI wording with `enforce_test_lock` / `lock-tests` tag guidance.
+
 ## [0.14.0] - 2026-12-22
 
 ### Added

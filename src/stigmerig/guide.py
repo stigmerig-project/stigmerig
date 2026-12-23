@@ -101,7 +101,7 @@ GUIDE_TOPICS: Dict[str, Dict[str, Any]] = {
     },
     "checkpoint": {
         "summary": "Create or restore checkpoint tags under Rule 2.",
-        "commands": ["stigmerig checkpoint create <label>", "stigmerig checkpoint restore --epic-id <id> --dry-run"],
+        "commands": ["stigmerig checkpoint create --label <label>", "stigmerig checkpoint restore --epic-id <id> --dry-run"],
         "flags": ["--epic-id", "--tag", "--dry-run", "--confirm-destructive", "--json"],
         "exit_codes": {"0": "Created or restored", "2": "Confirmation required for destructive reset"},
         "json_keys": ["status", "checkpoint", "action", "mode"],
@@ -118,7 +118,7 @@ GUIDE_TOPICS: Dict[str, Dict[str, Any]] = {
         "json_keys": ["phases", "phase_id", "unchecked_count", "created", "active_plans", "max_active_plans"],
     },
     "mcp": {
-        "summary": "Run native stdio MCP server with 34 typed tools, RBAC, and airgap containment.",
+        "summary": "Run native stdio MCP server with 36 typed tools, RBAC, and airgap containment.",
         "commands": ["stigmerig mcp --root <repo>", "stigmerig mcp --root <repo> --allow-rig sub/.stigmerig"],
         "flags": ["--root", "--allow-rig", "--timeout"],
         "exit_codes": {"0": "Stdio server exited cleanly on EOF", "1": "Invalid configuration or airgap violation"},

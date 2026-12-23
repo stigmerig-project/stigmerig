@@ -61,7 +61,7 @@ def test_companion_tools_and_empty_args_open(tmp_path: Path) -> None:
     cfg = _cfg(tmp_path)
 
     tools = _rpc(cfg, "tools/list")["result"]["tools"]
-    assert len(tools) == 39
+    assert len(tools) == 41
     by_name = {t["name"]: t for t in tools}
     assert by_name["open_stigmerig_companion"]["_meta"]["ui"]["resourceUri"] == "ui://stigmerig/companion.html"
     assert by_name["open_stigmerig_companion"]["_meta"]["com.google.antigravity/ui"]["entrypoints"] == [

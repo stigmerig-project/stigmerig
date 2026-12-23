@@ -46,7 +46,7 @@ Declare: `[skill: stigmerig-sprint-batch | engine: stigmerig | mode: stigmergic-
 
 ### Stage 1: Task Seeding & Pre-Batch Checkpoint
 1. Seed the first phase (`stigmerig plan advance --epic <id> --plan <path> --phase 1`, or overlay queue tool).
-2. Create a safe pre-batch tag: `stigmerig checkpoint create <epic-id>` (rollback via `stigmerig checkpoint restore --epic-id <id> --dry-run`; clear stale git locks via `stigmerig worktree recover`).
+2. Create a safe pre-batch tag: `stigmerig checkpoint create --label <epic-id>` (rollback via `stigmerig checkpoint restore --epic-id <id> --dry-run`; clear stale git locks via `stigmerig worktree recover`).
 
 ### Stage 2: Rolling Wave Concurrency (3-5 Ceiling)
 - Keep 3 to 5 active tasks in flight per wave. Await wave completion before advancing to the next phase.
@@ -55,7 +55,7 @@ Declare: `[skill: stigmerig-sprint-batch | engine: stigmerig | mode: stigmergic-
 - Implementers acquire CAS leases (`stigmerig task claim --id <id> --agent <agent>`).
 - Never self-approve tasks. Route verification to independent verifiers or leaf subagents using native delegation with explicit file paths and output schemas.
 - Apply targeted edits with unique surrounding context anchors so non-adjacent patch hunks never collide or match ambiguous lines.
-- Use `--lock-tests` during builder waves so test files stay immutable after `unit_tester` lands failing tests.
+- Enforce test immutability during builder waves via `enforce_test_lock` in `.stigmerig/rig.json`, task tag `lock-tests`, or `factory/tools/stigmerig/New_AgentWorktree.py --lock-tests` after `unit_tester` lands failing tests.
 - **Diff-Shrink Rework Rule:** Cap rework at 2 rounds (`3` total dispatches). Pass only failing criteria, stderr, and diffs. Escalate after round 2 via `stigmerig task fail`. Include a brief plain-language summary of the blocker and needed decision.
 
 ### Stage 4: Pre-Commit Quality Gates & Handoff

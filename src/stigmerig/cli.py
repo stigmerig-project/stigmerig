@@ -929,6 +929,21 @@ _CLI_HELP_EPILOG = (
 )
 
 
+def _add_task_cancel_and_defer_parsers(task_sub: Any) -> None:
+    """Attach task cancel and defer subparsers."""
+    p_tcancel = task_sub.add_parser("cancel", help="Cancel a task (terminal)")
+    p_tcancel.add_argument("--id", required=True, help="Task ID")
+    p_tcancel.add_argument("--agent", required=True, help="Reporting agent")
+    p_tcancel.add_argument("--reason", required=True, help="Cancellation reason")
+    p_tcancel.add_argument("--json", action="store_true", help="Emit structured JSON output")
+
+    p_tdefer = task_sub.add_parser("defer", help="Defer a task back to todo with deferred tag")
+    p_tdefer.add_argument("--id", required=True, help="Task ID")
+    p_tdefer.add_argument("--agent", required=True, help="Reporting agent")
+    p_tdefer.add_argument("--reason", required=True, help="Deferral reason")
+    p_tdefer.add_argument("--json", action="store_true", help="Emit structured JSON output")
+
+
 def build_parser() -> Any:
     """Build StigmeRig argument parser."""
     import argparse
@@ -980,6 +995,8 @@ def build_parser() -> Any:
         help="Repeatable post-ship tooling or workflow friction note",
     )
     _add_task_receipt_flags(p_tfail, include_summary=True)
+
+    _add_task_cancel_and_defer_parsers(task_sub)
 
     _add_audit_and_board_parsers(subparsers)
     _add_extension_parsers(subparsers)

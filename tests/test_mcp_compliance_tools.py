@@ -105,10 +105,10 @@ def _parse_inproc_json(resp: dict[str, Any], *, expect_error: bool) -> tuple[str
 
 
 def test_catalog_and_inprocess_parity() -> None:
-    """Catalog (34), tools/list (34), _INPROCESS_TOOLS (26), and compliance schemas match contract."""
-    assert len(TOOL_SPECS) == 34
-    assert len(list_tool_definitions()) == 34
-    assert len(_INPROCESS_TOOLS) == 26
+    """Catalog (36), tools/list (36), _INPROCESS_TOOLS (28), and compliance schemas match contract."""
+    assert len(TOOL_SPECS) == 36
+    assert len(list_tool_definitions()) == 36
+    assert len(_INPROCESS_TOOLS) == 28
 
     expected_json_flag = {"stigmerig_nist_report": False, "stigmerig_telemetry_budget": True}
     for name, want_json in expected_json_flag.items():

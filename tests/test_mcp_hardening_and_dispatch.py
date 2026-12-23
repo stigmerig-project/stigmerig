@@ -57,11 +57,11 @@ def _call_tool(
 
 
 def test_dispatch_table_invariants(tmp_path: Path) -> None:
-    """Declarative handler maps partition _INPROCESS_TOOLS (26) cleanly and fail closed."""
-    assert len(TOOL_SPECS) == 34
-    assert len(_INPROCESS_TOOLS) == 26
+    """Declarative handler maps partition _INPROCESS_TOOLS (28) cleanly and fail closed."""
+    assert len(TOOL_SPECS) == 36
+    assert len(_INPROCESS_TOOLS) == 28
     assert len(_STATELESS_INPROC_HANDLERS) == 8
-    assert len(_RIG_INPROC_HANDLERS) == 18
+    assert len(_RIG_INPROC_HANDLERS) == 20
 
     stateless_keys = frozenset(_STATELESS_INPROC_HANDLERS)
     rig_keys = frozenset(_RIG_INPROC_HANDLERS)

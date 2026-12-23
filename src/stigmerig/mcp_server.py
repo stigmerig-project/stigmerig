@@ -493,8 +493,32 @@ def _h_task_fail(arguments: Mapping[str, Any], rig: Any, _resolved_rig: Path, _s
     return 0, f"Task {arguments['id']} marked blocked: {arguments['reason']}"
 
 
+def _h_task_cancel(arguments: Mapping[str, Any], rig: Any, _resolved_rig: Path, _session_id: str) -> tuple[int, str]:
+    tid, agent, reason = arguments["id"], arguments["agent"], arguments["reason"]
+    ok, msg = rig.transition_status(task_id=tid, new_status="cancelled", agent=agent, reason=reason)
+    if not ok:
+        return 1, f"[ERROR] Failed to cancel task {tid}: {msg}"
+    return 0, json.dumps({"ok": True, "task_id": tid, "status": msg, "action": "cancel", "reason": reason}, indent=2)
+
+
+def _h_task_defer(arguments: Mapping[str, Any], rig: Any, _resolved_rig: Path, _session_id: str) -> tuple[int, str]:
+    tid, agent, reason = arguments["id"], arguments["agent"], arguments["reason"]
+    ok, msg = rig.transition_status(task_id=tid, new_status="todo", agent=agent, reason=reason, extra_tag="deferred")
+    if not ok:
+        return 1, f"[ERROR] Failed to defer task {tid}: {msg}"
+    return 0, json.dumps({"ok": True, "task_id": tid, "status": msg, "action": "defer", "reason": reason}, indent=2)
+
+
 def _inproc_task_basic(tool_name: str, arguments: Mapping[str, Any], rig: Any) -> Optional[tuple[int, str]]:
-    basic_names = ("stigmerig_task_create", "stigmerig_task_list", "stigmerig_task_get", "stigmerig_task_claim", "stigmerig_task_fail")
+    basic_names = (
+        "stigmerig_task_create",
+        "stigmerig_task_list",
+        "stigmerig_task_get",
+        "stigmerig_task_claim",
+        "stigmerig_task_fail",
+        "stigmerig_task_cancel",
+        "stigmerig_task_defer",
+    )
     if tool_name not in basic_names:
         return None
     return _RIG_INPROC_HANDLERS[tool_name](arguments, rig, rig.rig_dir, "")
@@ -616,6 +640,8 @@ _RIG_INPROC_HANDLERS: dict[str, Callable[[Mapping[str, Any], Any, Path, str], tu
     "stigmerig_task_approve": _make_review_handler("stigmerig_task_approve"),
     "stigmerig_task_done": _make_review_handler("stigmerig_task_done"),
     "stigmerig_task_fail": _h_task_fail,
+    "stigmerig_task_cancel": _h_task_cancel,
+    "stigmerig_task_defer": _h_task_defer,
     "stigmerig_audit_log": _h_audit_log,
     "stigmerig_audit_summary": _h_audit_summary,
     "stigmerig_audit_verify": _h_audit_verify,

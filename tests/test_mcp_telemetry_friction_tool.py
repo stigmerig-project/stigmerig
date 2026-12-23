@@ -95,11 +95,11 @@ def _snapshot_dir(root: Path) -> dict[str, tuple[int, str]]:
 
 
 def test_catalog_and_schema_contract() -> None:
-    """Catalog (34/34/26), subcommand, json_flag, flag_map, schema, and forbidden flags match."""
-    assert len(TOOL_SPECS) == 34
+    """Catalog (36/36/28), subcommand, json_flag, flag_map, schema, and forbidden flags match."""
+    assert len(TOOL_SPECS) == 36
     defs = list_tool_definitions()
-    assert len(defs) == 34
-    assert len(_INPROCESS_TOOLS) == 26
+    assert len(defs) == 36
+    assert len(_INPROCESS_TOOLS) == 28
     assert TOOL_NAME in TOOL_SPECS and TOOL_NAME in _INPROCESS_TOOLS
     assert any(entry["name"] == TOOL_NAME for entry in defs)
 

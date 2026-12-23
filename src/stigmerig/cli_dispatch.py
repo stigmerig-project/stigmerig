@@ -1497,12 +1497,35 @@ def _run_task_submit(args: argparse.Namespace, rig: Any) -> int:
     return 0 if ok else 1
 
 
+def _run_task_cancel_or_defer(args: argparse.Namespace, rig: Any) -> int:
+    is_cancel = args.subcommand == "cancel"
+    if is_cancel:
+        ok, msg = rig.transition_status(
+            task_id=args.id, new_status="cancelled", agent=args.agent, reason=args.reason
+        )
+    else:
+        ok, msg = rig.transition_status(
+            task_id=args.id, new_status="todo", agent=args.agent, reason=args.reason, extra_tag="deferred"
+        )
+    if not ok:
+        print(f"[ERROR] Failed to {args.subcommand} task {args.id}: {msg}", file=sys.stderr)
+        return 1
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": True, "task_id": args.id, "status": msg, "action": args.subcommand, "reason": args.reason}, indent=2))
+    else:
+        verb = "cancelled" if is_cancel else "deferred"
+        print(f"Task {args.id} {verb}: {args.reason}")
+    return 0
+
+
 def _run_task_command(args: argparse.Namespace, rig: Any, helpers: Mapping[str, Any]) -> int:
     sub = args.subcommand
     if sub in ("create", "list", "get"):
         return _run_task_create_or_read(args, rig)
     if sub in ("claim", "fail"):
         return _run_task_claim_or_fail(args, rig)
+    if sub in ("cancel", "defer"):
+        return _run_task_cancel_or_defer(args, rig)
     if sub == "done":
         return _run_task_done(args, rig, helpers)
     if sub == "submit":

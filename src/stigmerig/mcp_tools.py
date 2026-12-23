@@ -1,4 +1,4 @@
-"""Typed 34-tool MCP catalog and safe CLI argv builder for StigmeRig."""
+"""Typed 36-tool MCP catalog and safe CLI argv builder for StigmeRig."""
 
 from __future__ import annotations
 
@@ -274,6 +274,32 @@ _SPECS: tuple[ToolSpec, ...] = (
         required=("id", "agent", "reason"),
     ),
     _spec(
+        "stigmerig_task_cancel",
+        "Cancel a task atomically (terminal status) with an audit reason.",
+        ("task", "cancel"),
+        {
+            "id": _str_prop("Task ID"),
+            "agent": _str_prop("Reporting agent"),
+            "reason": _str_prop("Cancellation reason"),
+        },
+        {"id": "--id", "agent": "--agent", "reason": "--reason"},
+        required=("id", "agent", "reason"),
+        json_flag=True,
+    ),
+    _spec(
+        "stigmerig_task_defer",
+        "Defer a task back to todo with the deferred tag and an audit reason.",
+        ("task", "defer"),
+        {
+            "id": _str_prop("Task ID"),
+            "agent": _str_prop("Reporting agent"),
+            "reason": _str_prop("Deferral reason"),
+        },
+        {"id": "--id", "agent": "--agent", "reason": "--reason"},
+        required=("id", "agent", "reason"),
+        json_flag=True,
+    ),
+    _spec(
         "stigmerig_audit_log",
         "Append a WORM SHA-256 audit log entry.",
         ("audit", "log"),
@@ -531,6 +557,8 @@ COMPACT_TOOL_MAP: dict[str, tuple[str, ...]] = {
         "task_approve",
         "task_done",
         "task_fail",
+        "task_cancel",
+        "task_defer",
         "plan_phases",
         "plan_advance",
         "board_sync",
@@ -617,7 +645,7 @@ def list_compact_tool_definitions(
 
 
 def list_tool_definitions() -> list[dict[str, Any]]:
-    """Return MCP tools/list entries for all 34 typed StigmeRig tools."""
+    """Return MCP tools/list entries for all 36 typed StigmeRig tools."""
     return [
         {"name": spec.name, "description": spec.description, "inputSchema": spec.input_schema}
         for spec in _SPECS

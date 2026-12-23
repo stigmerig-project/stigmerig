@@ -301,9 +301,9 @@ def test_post_needs_you_resolve_sod_verified_principal_and_worm(
 
 
 def test_mcp_catalog_21_tools_readonly_escalation_contract() -> None:
-    """Verify MCP catalog has 34 tools and exposes zero mutating escalation subcommands."""
-    assert len(TOOL_SPECS) == 34
-    assert len(list_tool_definitions()) == 34
+    """Verify MCP catalog has 36 tools and exposes zero mutating escalation subcommands."""
+    assert len(TOOL_SPECS) == 36
+    assert len(list_tool_definitions()) == 36
     assert all(
         spec.subcommand[:2] not in (("escalation", "resolve"), ("escalation", "promote"))
         for spec in TOOL_SPECS.values()

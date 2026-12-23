@@ -99,11 +99,11 @@ def _parse_inproc_json(resp: dict[str, Any], *, expect_error: bool) -> tuple[str
 
 
 def test_schema_and_catalog_invariants() -> None:
-    """TOOL_SPECS (34), list_tool_definitions (34), _INPROCESS_TOOLS (26), and schema match contract."""
-    assert len(TOOL_SPECS) == 34
+    """TOOL_SPECS (36), list_tool_definitions (36), _INPROCESS_TOOLS (28), and schema match contract."""
+    assert len(TOOL_SPECS) == 36
     defs = list_tool_definitions()
-    assert len(defs) == 34
-    assert len(_INPROCESS_TOOLS) == 26
+    assert len(defs) == 36
+    assert len(_INPROCESS_TOOLS) == 28
     assert TOOL_NAME in TOOL_SPECS
     assert TOOL_NAME in _INPROCESS_TOOLS
 

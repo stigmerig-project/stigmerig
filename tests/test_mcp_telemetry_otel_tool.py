@@ -96,11 +96,11 @@ def _span_attrs(spans: list[dict[str, Any]], name: str) -> dict[str, dict[str, A
 
 
 def test_catalog_and_schema_contract() -> None:
-    """Catalog (34/34/26), subcommand, schema props, bool flags, and forbidden flags match contract."""
-    assert len(TOOL_SPECS) == 34
+    """Catalog (36/36/28), subcommand, schema props, bool flags, and forbidden flags match contract."""
+    assert len(TOOL_SPECS) == 36
     defs = list_tool_definitions()
-    assert len(defs) == 34
-    assert len(_INPROCESS_TOOLS) == 26
+    assert len(defs) == 36
+    assert len(_INPROCESS_TOOLS) == 28
     assert TOOL_NAME in TOOL_SPECS and TOOL_NAME in _INPROCESS_TOOLS
     assert any(entry["name"] == TOOL_NAME for entry in defs)
 
