@@ -1645,6 +1645,16 @@ def _collect_refocus_buckets_from_tasks(active_tasks: list[dict[str, Any]]) -> t
     return buckets, buckets["working"] + buckets["review"] + buckets["blocked"] + buckets["todo"]
 
 
+def _format_resource_meter_line(meter: dict[str, Any]) -> str:
+    ratio = meter.get("cache_hit_ratio")
+    cache_s = "n/a" if ratio is None else f"{float(ratio) * 100:.0f}%"
+    return (
+        f"Meter: {int(meter.get('total_tokens') or 0)} tok | cache {cache_s} | "
+        f"${float(meter.get('cost_usd') or 0.0):.2f} | {int(meter.get('duration_ms') or 0)}ms | "
+        f"budget={meter.get('budget_status', 'unconfigured')}"
+    )
+
+
 def _format_refocus_text(rig_dir: Path, view: dict[str, Any]) -> str:
     counts = view["counts"]
     plan_wip = view["plan_wip"]
@@ -1671,11 +1681,15 @@ def _format_refocus_text(rig_dir: Path, view: dict[str, Any]) -> str:
     else:
         lines.append("Modified (0): clean")
     lines.append(f"Next: {view['next_action']}")
+    meter = view.get("resource_meter")
+    if meter is not None:
+        return "\n".join(lines[:14] + [_format_resource_meter_line(meter)])
     return "\n".join(lines[:15])
 
 
 def _render_refocus(args: argparse.Namespace, rig_dir: Path, active_tasks: list[dict[str, Any]]) -> int:
     """Render compact refocus intent anchor from pre-queried active tasks."""
+    from stigmerig.db_helpers import query_resource_meter_ro
     from stigmerig.plan import check_active_plans_wip
 
     buckets, ordered = _collect_refocus_buckets_from_tasks(active_tasks)
@@ -1688,6 +1702,7 @@ def _render_refocus(args: argparse.Namespace, rig_dir: Path, active_tasks: list[
     counts = {k: len(buckets[k]) for k in ("working", "review", "blocked", "todo")}
     counts["total_active"] = len(ordered)
     plan_wip = check_active_plans_wip(rig_dir)
+    resource_meter = query_resource_meter_ro(rig_dir)
     if getattr(args, "json", False):
         payload: dict[str, Any] = {
             "rig_dir": str(rig_dir),
@@ -1695,6 +1710,7 @@ def _render_refocus(args: argparse.Namespace, rig_dir: Path, active_tasks: list[
             "active_tasks": compact_tasks,
             "modified_files": modified_files,
             "next_action": next_action,
+            "resource_meter": resource_meter,
         }
         if plan_wip.get("max_active_plans") is not None:
             payload["plan_wip"] = {k: plan_wip[k] for k in ("ok", "active_count", "max_active_plans", "active_plans")}
@@ -1707,6 +1723,7 @@ def _render_refocus(args: argparse.Namespace, rig_dir: Path, active_tasks: list[
         "modified_files": modified_files,
         "next_action": next_action,
         "plan_wip": plan_wip,
+        "resource_meter": resource_meter,
     }
     print(_format_refocus_text(rig_dir, view))
     return 0

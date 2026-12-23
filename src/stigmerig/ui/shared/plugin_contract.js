@@ -308,6 +308,13 @@ export class DataStore {
     this.sseState = 'connecting';
     this.sseSource = null;
     this._sseGen = 0;
+    this.uiBuildId = '';
+    this.serverBuildId = '';
+    this.appVersion = '';
+    this.serverStartedAt = '';
+    this.selfRestart = false;
+    this._reconnectTimer = null;
+    this._reconnectDelayMs = 1500;
     this.listeners = new Set();
     this.state = {
       projects: [],
@@ -316,6 +323,8 @@ export class DataStore {
       needsYou: { count: 0, waiting_human_count: 0, review_count: 0, blocked_count: 0, items: [] },
       telemetry: null,
       press: null,
+      activity: [],
+      updateState: { available: false, restartRequired: false, selfRestart: false, reason: '' },
       repoFilter: 'all',
       selectedTaskId: null,
       contextCache: {},
@@ -354,9 +363,101 @@ export class DataStore {
     return items.filter((c) => !c.repo_id || c.repo_id === repo);
   }
 
+  _recordSessionStamp(ses) {
+    if (!ses || typeof ses !== 'object') return;
+    this.uiBuildId = String(ses.ui_build_id || '');
+    this.serverBuildId = String(ses.server_build_id || '');
+    this.appVersion = String(ses.version || '');
+    this.serverStartedAt = String(ses.started_at || '');
+    this.selfRestart = Boolean(ses.capabilities && ses.capabilities.self_restart);
+  }
+
+  _hasBuildDrift(ses) {
+    if (!ses || typeof ses !== 'object') return false;
+    const uiDiff = this.uiBuildId && ses.ui_build_id && ses.ui_build_id !== this.uiBuildId;
+    const srvDiff = this.serverBuildId && ses.server_build_id && ses.server_build_id !== this.serverBuildId;
+    const verDiff = this.appVersion && ses.version && ses.version !== this.appVersion;
+    const startDiff = this.serverStartedAt && ses.started_at && ses.started_at !== this.serverStartedAt;
+    return Boolean(uiDiff || srvDiff || verDiff || startDiff);
+  }
+
+  _isEditingField() {
+    if (typeof document === 'undefined' || !document.activeElement) return false;
+    const el = document.activeElement;
+    const tag = String(el.tagName || '').toLowerCase();
+    return tag === 'input' || tag === 'textarea' || tag === 'select' || Boolean(el.isContentEditable);
+  }
+
+  _triggerAutoReload(reason) {
+    let cooledDown = true;
+    try {
+      const prev = Number(window.sessionStorage.getItem('stigmerig_last_reload_ts') || 0);
+      cooledDown = (Date.now() - prev) > 5000;
+    } catch (_) {
+      cooledDown = true;
+    }
+    if (cooledDown && !this._isEditingField() && typeof window !== 'undefined' && window.location) {
+      try {
+        window.sessionStorage.setItem('stigmerig_last_reload_ts', String(Date.now()));
+      } catch (_) {
+        /* opaque iframe safe */
+      }
+      window.location.reload();
+      return;
+    }
+    this.state.updateState = { available: true, restartRequired: false, selfRestart: this.selfRestart, reason };
+    this.emit();
+  }
+
+  _checkSnapshotBuild(rawData) {
+    let snap = null;
+    try {
+      snap = JSON.parse(rawData || '{}');
+    } catch (_) {
+      return;
+    }
+    if (!snap || typeof snap !== 'object') return;
+    if (snap.restart_required) {
+      this.state.updateState = {
+        available: true,
+        restartRequired: true,
+        selfRestart: this.selfRestart,
+        reason: 'New StigmeRig server version deployed',
+      };
+      this.emit();
+    } else if (this.uiBuildId && snap.ui_build_id && snap.ui_build_id !== this.uiBuildId) {
+      this._triggerAutoReload('New UI assets deployed');
+    } else if (this._hasBuildDrift({ server_build_id: snap.server_build_id, version: snap.app_version, started_at: snap.started_at })) {
+      this._triggerAutoReload('StigmeRig server restarted with new version');
+    }
+  }
+
+  _scheduleReconnect(overrideMs) {
+    if (this._reconnectTimer) return;
+    const wait = typeof overrideMs === 'number' ? overrideMs : this._reconnectDelayMs;
+    this._reconnectDelayMs = Math.min(8000, Math.round(this._reconnectDelayMs * 1.8));
+    this._reconnectTimer = setTimeout(async () => {
+      this._reconnectTimer = null;
+      const ses = await _fetchJsonOrFallback('/api/session', null);
+      if (!ses || typeof ses !== 'object') {
+        this._scheduleReconnect();
+        return;
+      }
+      if (this._hasBuildDrift(ses)) {
+        this._triggerAutoReload('Server restarted with new build');
+        return;
+      }
+      this._reconnectDelayMs = 1500;
+      this.csrfToken = ses.csrf_token || this.csrfToken;
+      await this.refresh();
+      await this.connectSSE();
+    }, wait);
+  }
+
   async init() {
     const ses = await _fetchJsonOrFallback('/api/session', {});
     this.csrfToken = ses.csrf_token || '';
+    this._recordSessionStamp(ses);
     await this.refresh();
     await this.connectSSE();
   }
@@ -374,13 +475,14 @@ export class DataStore {
   }
 
   async refresh() {
-    const [projectsRes, epicsRes, tasks, needsYou, telemetry, press] = await Promise.all([
+    const [projectsRes, epicsRes, tasks, needsYou, telemetry, press, activityRes] = await Promise.all([
       _fetchJsonOrFallback('/api/projects', { projects: [] }),
       _fetchJsonOrFallback('/api/epics', { epics: [] }),
       _fetchJsonOrFallback('/api/tasks', []),
       _fetchJsonOrFallback('/api/needs-you', { count: 0, items: [] }),
       _fetchJsonOrFallback('/api/telemetry/summary', null),
       _fetchJsonOrFallback('/api/press?scope=front_page', null),
+      _fetchJsonOrFallback('/api/activity?limit=60', { items: [] }),
     ]);
     this.state.projects = Array.isArray(projectsRes.projects) ? projectsRes.projects : [];
     this.state.epics = Array.isArray(epicsRes.epics) ? epicsRes.epics : [];
@@ -388,6 +490,7 @@ export class DataStore {
     this.state.needsYou = needsYou;
     this.state.telemetry = telemetry;
     this.state.press = press;
+    this.state.activity = (activityRes && Array.isArray(activityRes.items)) ? activityRes.items : [];
     this._ensureSelection();
     this.emit();
   }
@@ -416,12 +519,15 @@ export class DataStore {
     }
     if (gen !== this._sseGen || !ticket || typeof EventSource === 'undefined') return;
     const es = new EventSource(`/api/events/stream?ticket=${encodeURIComponent(ticket)}`);
-    es.addEventListener('sync', () => {
+    es.addEventListener('sync', (ev) => {
       this.sseState = 'live';
+      this._reconnectDelayMs = 1500;
+      this._checkSnapshotBuild(ev && ev.data);
       this.emit();
     });
-    es.addEventListener('delta', () => {
+    es.addEventListener('delta', (ev) => {
       this.sseState = 'live';
+      this._checkSnapshotBuild(ev && ev.data);
       this.refresh().catch(() => {});
     });
     es.onerror = () => {
@@ -429,6 +535,7 @@ export class DataStore {
       es.close();
       if (this.sseSource === es) this.sseSource = null;
       this.emit();
+      this._scheduleReconnect();
     };
     this.sseSource = es;
   }
@@ -481,7 +588,28 @@ export class DataStore {
     return _fetchJsonOrFallback(`/api/press?${qs.toString()}`, null);
   }
 
+  async fetchActivity(limit = 60, since = '') {
+    const qs = new URLSearchParams({ limit: String(limit) });
+    if (since) qs.set('since', String(since));
+    return _fetchJsonOrFallback(`/api/activity?${qs.toString()}`, { ok: false, items: [], count: 0 });
+  }
+
+  async requestServerRestart() {
+    const res = await this._postJson('/api/restart', {});
+    _showToast(res.ok ? 'Restarting StigmeRig UI server...' : (res.payload.error || `Restart refused (${res.status})`), res.ok ? 'ok' : 'err');
+    if (res.ok) {
+      this.sseState = 'stale';
+      this.emit();
+      this._scheduleReconnect(600);
+    }
+    return res;
+  }
+
   destroy() {
+    if (this._reconnectTimer) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
     if (this.sseSource) {
       this.sseSource.close();
       this.sseSource = null;

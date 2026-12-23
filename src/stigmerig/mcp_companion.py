@@ -54,6 +54,9 @@ COMPANION_TOOL_SPECS: dict[str, dict[str, Any]] = {
             "properties": {
                 "rig_dir": {"type": "string"},
                 "repo": {"type": "string"},
+                "ensure_ui": {"type": "boolean"},
+                "open_browser": {"type": "boolean"},
+                "restart_if_stale": {"type": "boolean"},
             },
             "additionalProperties": False,
         },
@@ -259,6 +262,29 @@ def _read_press_payload(resolved_rig: Path, arguments: Mapping[str, Any]) -> tup
     return code, body
 
 
+def _resolve_companion_ui_status(resolved_rig: Path, arguments: Mapping[str, Any]) -> dict[str, Any]:
+    from stigmerig.ui_lifecycle import _open_ui_browser, ensure_ui_running, get_ui_status
+
+    if bool(arguments.get("ensure_ui")):
+        res = ensure_ui_running(
+            resolved_rig,
+            auto_port=True,
+            restart_if_stale=bool(arguments.get("restart_if_stale", True)),
+        )
+        if res.get("ok") and bool(arguments.get("open_browser")) and res.get("url"):
+            _open_ui_browser(str(res["url"]), app_window=False)
+        return {
+            "ui_url": res.get("url"),
+            "ui_running": bool(res.get("ok")),
+            "ui_error": res.get("error"),
+        }
+    st = get_ui_status(resolved_rig)
+    return {
+        "ui_url": st.get("url") if st.get("running") else None,
+        "ui_running": bool(st.get("running")),
+    }
+
+
 def dispatch_companion_tool(
     tool_name: str,
     arguments: Mapping[str, Any],
@@ -267,7 +293,9 @@ def dispatch_companion_tool(
     """Execute one SEP-1865 companion tool safely against resolved_rig."""
     _ensure_safe_rig(resolved_rig)
     if tool_name in ("open_stigmerig_companion", "companion_state"):
-        return 0, json.dumps(_build_state_payload(resolved_rig))
+        state = _build_state_payload(resolved_rig)
+        state.update(_resolve_companion_ui_status(resolved_rig, arguments))
+        return 0, json.dumps(state)
     if tool_name == "companion_resolve":
         payload = {
             "task_id": str(arguments.get("task_id") or "").strip(),

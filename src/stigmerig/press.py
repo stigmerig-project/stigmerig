@@ -2,10 +2,120 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence
 
 from stigmerig.rules import SCHEMA_VERSION, classify_wait_state
+
+_TERMINAL_STATUSES = frozenset({"done", "cancelled", "canceled", "archived"})
+_STALE_WINDOW_SEC = 86400
+_AT_RISK_LIMIT = 4
+
+
+def _parse_iso_utc(raw: Any) -> Optional[datetime]:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def _task_age_seconds(task: Mapping[str, Any], now_dt: datetime) -> int:
+    dt = _parse_iso_utc(task.get("updated_at") or task.get("created_at"))
+    if dt is None:
+        return 0
+    return max(0, int((now_dt - dt).total_seconds()))
+
+
+def _is_recent_terminal(task: Mapping[str, Any], now_dt: datetime) -> tuple[bool, bool]:
+    upd = _parse_iso_utc(task.get("updated_at"))
+    if upd is None:
+        return False, False
+    return True, int((now_dt - upd).total_seconds()) <= _STALE_WINDOW_SEC
+
+
+def _is_waiting_human(status: str, tags_raw: Any) -> bool:
+    tags = [t.strip() for t in str(tags_raw or "").split(",") if t.strip()]
+    return classify_wait_state(status, tags) == "waiting_human" or status == "review"
+
+
+def _collect_since_yesterday(visible: Sequence[Mapping[str, Any]], now_dt: datetime) -> Dict[str, Any]:
+    finished_recent = finished_all = open_cnt = waiting = parsed_term = 0
+    repos = {str(t.get("repo_id") or "").strip() for t in visible if str(t.get("repo_id") or "").strip()}
+    for task in visible:
+        st = str(task.get("status") or "").strip().lower()
+        if st in _TERMINAL_STATUSES:
+            finished_all += 1
+            has_ts, is_recent = _is_recent_terminal(task, now_dt)
+            parsed_term += int(has_ts)
+            finished_recent += int(is_recent)
+        else:
+            open_cnt += 1
+        waiting += int(_is_waiting_human(st, task.get("tags")))
+    fallback = finished_all > 0 and parsed_term == 0
+    return {
+        "finished": finished_all if fallback else finished_recent,
+        "open": open_cnt,
+        "projects": len(repos) if repos else (1 if visible else 0),
+        "waiting_on_you": waiting,
+        "window_fallback": fallback,
+    }
+
+
+def _collect_at_risk(visible: Sequence[Mapping[str, Any]], now_dt: datetime) -> list[Dict[str, str]]:
+    urgent: list[Dict[str, str]] = []
+    stale: list[Dict[str, str]] = []
+    for task in visible:
+        st = str(task.get("status") or "").strip().lower()
+        tid = str(task.get("id") or "")
+        title = str(task.get("title") or tid)
+        if st in ("blocked", "human_hold"):
+            reason = "Human hold" if st == "human_hold" else "Blocked"
+            urgent.append({"task_id": tid, "title": title, "reason": reason, "status": st})
+        elif st in ("working", "review") and _task_age_seconds(task, now_dt) >= _STALE_WINDOW_SEC:
+            stale.append({"task_id": tid, "title": title, "reason": f"Stale in {st} (>=24h)", "status": st})
+    return (urgent + stale)[:_AT_RISK_LIMIT]
+
+
+def _compute_studio_brief(
+    visible: Sequence[Mapping[str, Any]],
+    *,
+    now_iso: Optional[str] = None,
+) -> Dict[str, Any]:
+    now_dt = _parse_iso_utc(now_iso) or datetime.now(timezone.utc)
+    return {
+        "since_yesterday": _collect_since_yesterday(visible, now_dt),
+        "at_risk": _collect_at_risk(visible, now_dt),
+    }
+
+
+def _render_front_page_markdown(
+    repo_id: str,
+    headline: Mapping[str, Any],
+    posture: tuple[str, Mapping[str, Any], Mapping[str, Any]],
+    journals: Sequence[Mapping[str, Any]],
+    at_risk: Sequence[Mapping[str, Any]],
+) -> str:
+    budget_state, esc_posture, witness_posture = posture
+    md_lines = [
+        f"# Front Page ({repo_id or 'local'})",
+        f"- Visible Tasks: {headline['visible_tasks']} | Epics: {headline['epics']} | Needs You: {headline['needs_you']}",
+        f"- Budget: {budget_state} | Escalation: {esc_posture['status']} | Witness: {witness_posture['status']}",
+    ]
+    if at_risk:
+        summary = "; ".join(f"{item['task_id']} ({item['reason']})" for item in at_risk)
+        md_lines.append(f"- AT RISK: {summary}")
+    for j in journals:
+        md_lines.append(j["markdown"])
+    return "\n\n".join(md_lines)
 
 
 def _parse_event_payload(raw: Any) -> Dict[str, Any]:
@@ -297,13 +407,10 @@ def build_front_page_digest(
         "audit_chain_ok": telemetry_summary.get("audit_chain_ok"),
     }
     budget_state, esc_posture, witness_posture = _extract_front_page_posture(telemetry_summary)
-    md_lines = [
-        f"# Front Page ({repo_id or 'local'})",
-        f"- Visible Tasks: {headline['visible_tasks']} | Epics: {headline['epics']} | Needs You: {needs_you_count}",
-        f"- Budget: {budget_state} | Escalation: {esc_posture['status']} | Witness: {witness_posture['status']}",
-    ]
-    for j in journals:
-        md_lines.append(j["markdown"])
+    studio_brief = _compute_studio_brief(visible)
+    markdown = _render_front_page_markdown(
+        repo_id, headline, (budget_state, esc_posture, witness_posture), journals, studio_brief["at_risk"]
+    )
     return {
         "schema_version": SCHEMA_VERSION,
         "tier": "front_page",
@@ -313,9 +420,10 @@ def build_front_page_digest(
         "budget_status": budget_state,
         "escalation_posture": esc_posture,
         "witness_posture": witness_posture,
+        "studio_brief": studio_brief,
         "journals": journals,
         "unassigned_posts": unassigned_posts,
-        "markdown": "\n\n".join(md_lines),
+        "markdown": markdown,
     }
 
 

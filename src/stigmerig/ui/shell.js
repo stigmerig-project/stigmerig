@@ -27,13 +27,81 @@ const _OPTIONAL_VIEWS = [
   './views/audit_view.js',
 ];
 
+const _MAX_HISTORY = 50;
+
 const _app = {
   store: new DataStore(),
   activeTab: 'exceptions',
   pendingFilter: '',
   paletteOpen: false,
+  history: [],
+  subStates: {},
   els: {},
 };
+
+function _cloneSubState(sub) {
+  return sub && typeof sub === 'object' ? { ...sub } : null;
+}
+
+function _currentLabel() {
+  const view = ViewRegistry.get(_app.activeTab);
+  if (view && typeof view.getLabel === 'function') {
+    const custom = view.getLabel(_app.subStates[_app.activeTab] || null);
+    if (custom) return custom;
+  }
+  const tab = _TABS.find((t) => t.id === _app.activeTab);
+  return tab ? tab.label : _app.activeTab;
+}
+
+function _snapshotCurrent() {
+  return {
+    tab: _app.activeTab,
+    label: _currentLabel(),
+    subState: _cloneSubState(_app.subStates[_app.activeTab]),
+    selectedTaskId: _app.store.state.selectedTaskId || null,
+  };
+}
+
+function _pushHistory(snap) {
+  _app.history.push(snap);
+  if (_app.history.length > _MAX_HISTORY) _app.history.shift();
+  try {
+    window.history.pushState({ srIdx: _app.history.length }, '');
+  } catch (_) {
+    /* opaque iframe safe */
+  }
+}
+
+function _backLabel() {
+  return _app.history.length ? _app.history[_app.history.length - 1].label : '';
+}
+
+function _goBack() {
+  if (!_app.history.length) return;
+  const prev = _app.history.pop();
+  _app.activeTab = prev.tab;
+  if (prev.subState) _app.subStates[prev.tab] = _cloneSubState(prev.subState);
+  if (prev.selectedTaskId !== undefined) _app.store.state.selectedTaskId = prev.selectedTaskId;
+  const view = ViewRegistry.get(prev.tab);
+  if (view && typeof view.restore === 'function') {
+    view.restore(prev.subState || null, _buildViewContext());
+  }
+  _renderActiveView();
+}
+
+function _buildBackBar() {
+  if (!_app.history.length) return null;
+  const label = _backLabel() || 'Previous';
+  const btn = SafeDOM.el('button', {
+    type: 'button',
+    id: 'btn-nav-back',
+    className: 'sr-back-btn',
+    text: `← Back to ${label}`,
+    attrs: { 'aria-label': `Back to ${label}`, title: 'Return to previous view (Alt+Left)' },
+    on: { click: () => _goBack() },
+  });
+  return SafeDOM.el('div', { className: 'sr-back-bar' }, btn);
+}
 
 function _loadPrefs() {
   try {
@@ -84,7 +152,9 @@ function _buildHeader() {
       type: 'button',
       id: `btn-view-${tab.id}`,
       className: 'sr-tab',
-      text: `${tab.key} ${tab.label}`,
+      text: tab.label,
+      title: `${tab.label} (Shortcut: ${tab.key})`,
+      attrs: { 'aria-label': `${tab.label} (shortcut ${tab.key})` },
       on: { click: () => _setTab(tab.id) },
     });
     _app.els.tabs[tab.id] = btn;
@@ -121,10 +191,47 @@ function _buildHeader() {
   return SafeDOM.el('header', { className: 'sr-header' }, brand, nav, actions);
 }
 
+function _buildUpdateBanner() {
+  const host = SafeDOM.el('div', { id: 'sr-update-banner', className: 'sr-update-banner hidden', attrs: { role: 'status', 'aria-live': 'polite' } });
+  _app.els.updateBanner = host;
+  return host;
+}
+
+function _syncUpdateBanner() {
+  const host = _app.els.updateBanner;
+  if (!host) return;
+  const upd = (_app.store.state && _app.store.state.updateState) || {};
+  SafeDOM.clear(host);
+  if (!upd.available) {
+    host.classList.add('hidden');
+    return;
+  }
+  host.classList.remove('hidden');
+  host.appendChild(SafeDOM.el('span', { text: upd.reason || 'A new StigmeRig UI build is available.' }));
+  const actions = SafeDOM.el('div', { className: 'sr-strip-actions' });
+  if (upd.restartRequired && upd.selfRestart) {
+    actions.appendChild(SafeDOM.el('button', {
+      type: 'button',
+      className: 'sr-btn-primary',
+      text: 'Restart & Reload',
+      on: { click: () => _app.store.requestServerRestart() },
+    }));
+  }
+  actions.appendChild(SafeDOM.el('button', {
+    type: 'button',
+    className: upd.restartRequired && upd.selfRestart ? 'sr-chip' : 'sr-btn-primary',
+    text: upd.restartRequired && upd.selfRestart ? 'Reload' : 'Reload Now',
+    on: { click: () => window.location.reload() },
+  }));
+  host.appendChild(actions);
+}
+
 function _buildFooter() {
+  const ver = SafeDOM.el('span', { className: 'mono', text: 'stigmerig v0.14.0 loopback 127.0.0.1' });
+  _app.els.footerVer = ver;
   return SafeDOM.el('footer', { className: 'sr-footer' },
-    SafeDOM.el('span', { className: 'mono', text: 'stigmerig v0.12.0 loopback 127.0.0.1' }),
-    SafeDOM.el('span', { text: '1-5 views  / filter  J/K select  D density  T theme  Ctrl+K palette' }),
+    ver,
+    SafeDOM.el('span', { text: '1-5 views  Alt+Left back  / filter  J/K select  D density  T theme  Ctrl+K palette' }),
   );
 }
 
@@ -139,10 +246,34 @@ function _buildViewContext() {
   return {
     store: _app.store,
     widgets: WidgetRegistry,
-    navigate: (tabId, filter = '') => {
-      _app.pendingFilter = filter;
+    navigate: (tabId, filter = '', opts = {}) => {
+      const isDrill = Boolean(filter) || opts.drillDown === true;
+      if (isDrill) {
+        _pushHistory(_snapshotCurrent());
+        _app.pendingFilter = filter;
+        const tasks = _app.store.state.tasks || [];
+        if (filter && tasks.some((t) => t.id === filter)) {
+          _app.store.selectTask(filter);
+        }
+        _setTab(tabId, { preserveHistory: true });
+        return;
+      }
       _setTab(tabId);
     },
+    pushSubView: (label, nextSubState) => {
+      const snap = _snapshotCurrent();
+      if (label) snap.label = label;
+      _pushHistory(snap);
+      _app.subStates[_app.activeTab] = _cloneSubState(nextSubState);
+    },
+    setSubState: (subState) => {
+      _app.subStates[_app.activeTab] = _cloneSubState(subState);
+    },
+    getSubState: () => _cloneSubState(_app.subStates[_app.activeTab]),
+    clearHistory: () => { _app.history.length = 0; },
+    canGoBack: () => _app.history.length > 0,
+    backLabel: _backLabel,
+    goBack: _goBack,
     consumePendingFilter: () => {
       const f = _app.pendingFilter;
       _app.pendingFilter = '';
@@ -156,19 +287,33 @@ function _renderActiveView() {
   if (!main) return;
   SafeDOM.clear(main);
   for (const [id, btn] of Object.entries(_app.els.tabs || {})) {
-    btn.classList.toggle('active', id === _app.activeTab);
+    const active = id === _app.activeTab;
+    btn.classList.toggle('active', active);
+    if (active) btn.setAttribute('aria-current', 'page');
+    else btn.removeAttribute('aria-current');
   }
+  const backBar = _buildBackBar();
+  if (backBar) main.appendChild(backBar);
   const view = ViewRegistry.get(_app.activeTab);
   const node = view && typeof view.render === 'function'
     ? view.render(_buildViewContext())
     : _renderFallbackView(_app.activeTab);
   main.appendChild(node);
   if (_app.els.sseDot) _app.els.sseDot.classList.toggle('live', _app.store.sseState === 'live');
+  if (_app.els.footerVer && _app.store.appVersion) {
+    _app.els.footerVer.textContent = `stigmerig v${_app.store.appVersion} loopback 127.0.0.1`;
+  }
+  _syncUpdateBanner();
   _syncProjectSwitcher();
 }
 
-function _setTab(tabId) {
+function _setTab(tabId, opts = {}) {
   if (!_TABS.some((t) => t.id === tabId)) return;
+  if (opts.preserveHistory !== true) {
+    _app.history.length = 0;
+    const view = ViewRegistry.get(tabId);
+    if (view && typeof view.reset === 'function') view.reset(_buildViewContext());
+  }
   _app.activeTab = tabId;
   _renderActiveView();
 }
@@ -185,12 +330,17 @@ function _togglePalette(open) {
 }
 
 function _paletteActions() {
-  return [
+  const actions = [
     ..._TABS.map((t) => ({ label: `View ${t.label} (${t.key})`, run: () => _setTab(t.id) })),
     { label: 'Toggle Density (D)', run: () => DensityBridge.toggle() },
     { label: 'Toggle Theme (T)', run: () => ThemeBridge.toggle() },
     { label: 'Refresh Queue', run: () => _app.store.refresh() },
+    { label: 'Force Reload UI', run: () => window.location.reload() },
   ];
+  if (_app.store.selfRestart) {
+    actions.push({ label: 'Restart UI Server', run: () => _app.store.requestServerRestart() });
+  }
+  return actions;
 }
 
 function _renderPaletteList(query) {
@@ -249,6 +399,11 @@ function _handleGlobalKey(ev) {
     return;
   }
   if (_isTypingTarget(ev.target)) return;
+  if (ev.altKey && ev.key === 'ArrowLeft') {
+    ev.preventDefault();
+    _goBack();
+    return;
+  }
   const tabHit = _TABS.find((t) => t.key === ev.key);
   if (tabHit) {
     _setTab(tabHit.id);
@@ -284,10 +439,14 @@ async function _boot() {
   const main = SafeDOM.el('main', { className: 'sr-main', id: 'sr-main' });
   _app.els.main = main;
   root.appendChild(_buildHeader());
+  root.appendChild(_buildUpdateBanner());
   root.appendChild(main);
   root.appendChild(_buildFooter());
   root.appendChild(_buildPalette());
   window.addEventListener('keydown', _handleGlobalKey);
+  window.addEventListener('popstate', () => {
+    if (_app.history.length) _goBack();
+  });
   window.addEventListener('stigmerig:theme', () => {
     if (_app.els.themeBtn) _app.els.themeBtn.textContent = ThemeBridge.get() === 'daylight' ? 'Daylight' : 'Obsidian';
   });

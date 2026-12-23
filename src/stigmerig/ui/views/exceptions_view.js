@@ -5,6 +5,46 @@
 
 import { SafeDOM, ViewRegistry } from '../shared/plugin_contract.js';
 
+const STALLED_AFTER_SEC = 3600;
+
+function _computeHeadlineCounts(tasks, escalations) {
+  let active = 0;
+  let blocked = 0;
+  let stalled = 0;
+  for (const t of tasks) {
+    const st = String(t.status || '').toLowerCase();
+    if (st === 'working') {
+      active += 1;
+      if (Number(t.wait_seconds || 0) >= STALLED_AFTER_SEC) stalled += 1;
+    } else if (st === 'blocked' || st === 'human_hold') {
+      blocked += 1;
+    }
+  }
+  return { active, waiting: escalations.length, blocked, stalled };
+}
+
+function _formatFleetHeadline(tasks, escalations, state) {
+  const repo = state.repoFilter || 'all';
+  const serverLine = state.needsYou && state.needsYou.fleet_headline;
+  if (repo === 'all' && typeof serverLine === 'string' && serverLine.trim()) {
+    return serverLine.trim();
+  }
+  const c = _computeHeadlineCounts(tasks, escalations);
+  if (!c.active && !c.waiting && !c.blocked) return '0 active tasks. Queue is clear.';
+  const parts = [`${c.active} ${c.active === 1 ? 'task' : 'tasks'} active`];
+  if (c.waiting) parts.push(`${c.waiting} waiting on you`);
+  if (c.blocked) parts.push(`${c.blocked} blocked`);
+  if (c.stalled) parts.push(`${c.stalled} stalled`);
+  return `${parts.join(', ')}.`;
+}
+
+function _renderFleetHeadline(tasks, escalations, state) {
+  return SafeDOM.el('p', {
+    className: 'sr-headline',
+    text: _formatFleetHeadline(tasks, escalations, state),
+  });
+}
+
 function _badgeClass(status) {
   const s = String(status || '').toLowerCase();
   if (s === 'waiting_human' || s === 'blocked') return 'sr-badge waiting_human';
@@ -156,6 +196,7 @@ function _renderExceptions(ctx) {
   const escalations = store.filteredNeedsYou();
   const tasks = store.filteredTasks();
   const mainCol = SafeDOM.el('div', { className: 'sr-col' },
+    _renderFleetHeadline(tasks, escalations, store.state),
     SafeDOM.el('div', { className: 'sr-section-head' },
       SafeDOM.el('h2', { className: 'sr-section-title', text: `Needs You (${escalations.length})` }),
       SafeDOM.el('button', { type: 'button', className: 'sr-chip', text: 'Open All Tasks', on: { click: () => navigate('tasks') } }),

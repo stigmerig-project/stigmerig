@@ -70,6 +70,33 @@ function _badgeClass(status) {
   return 'sr-badge';
 }
 
+const _WAIT_CAP_SEC = 14400;
+
+function _renderHandoffBlock(task) {
+  const stageDetail = task.pipeline_stage && task.pipeline_stage.detail;
+  const ho = task.handoff || null;
+  const subtitle = stageDetail || (ho && ho.summary) || '';
+  const trace = ho
+    ? `${ho.asked_by || 'agent'} -> ${ho.recipient_id || 'queue'} (return to ${ho.return_to || ho.asked_by || 'agent'})`
+    : 'Direct queue task';
+  const waitSec = Math.max(0, Number(task.wait_seconds || 0));
+  const pct = Math.min(100, Math.round((waitSec / _WAIT_CAP_SEC) * 100));
+  const waitLabel = task.wait_label || '<1m';
+  const fill = SafeDOM.el('div', { className: 'sr-wait-fill', style: { width: `${pct}%` } });
+  const bar = SafeDOM.el('div', { className: 'sr-wait-bar', attrs: { role: 'progressbar', 'aria-valuenow': String(pct), 'aria-valuemin': '0', 'aria-valuemax': '100' } }, fill);
+  return SafeDOM.el('div', { className: 'sr-col' },
+    subtitle ? SafeDOM.el('p', { className: 'sr-strip-body', text: subtitle }) : null,
+    SafeDOM.el('div', {},
+      SafeDOM.el('span', { className: 'muted', text: 'WHO ASKED WHOM' }),
+      SafeDOM.el('p', { className: 'sr-strip-body mono', text: trace }),
+    ),
+    SafeDOM.el('div', {},
+      SafeDOM.el('span', { className: 'muted', text: `WAIT TIME — ${waitLabel}` }),
+      bar,
+    ),
+  );
+}
+
 function _renderInspector(task, store) {
   if (!task) {
     return SafeDOM.el('aside', { className: 'sr-card sr-inspector' },
@@ -104,6 +131,7 @@ function _renderInspector(task, store) {
       SafeDOM.el('span', { className: _badgeClass(st), text: st.toUpperCase() }),
     ),
     SafeDOM.el('h3', { className: 'sr-strip-title', text: task.title || task.id }),
+    _renderHandoffBlock(task),
     SafeDOM.el('p', { className: 'sr-strip-body', text: `Parent: ${task.parent_id || 'none'}  Agent: ${task.claimed_by || 'unclaimed'}` }),
     SafeDOM.el('p', { className: 'muted', text: 'Completion via HTTP Done stays blocked (403); use CLI verifier handoff.' }),
     actions,
@@ -137,6 +165,24 @@ function _bindTaskKeys() {
     else if (k === 'a' && ctx.store.state.selectedTaskId) ctx.store.resolveNeedsYou(ctx.store.state.selectedTaskId, 'approve_once', 'Hotkey A');
     else if (k === 'r' && ctx.store.state.selectedTaskId) ctx.store.moveTaskStatus(ctx.store.state.selectedTaskId, 'todo', 'Hotkey R');
     else if (k === 'c' && ctx.store.state.selectedTaskId) SafeDOM.copyText(`stigmerig task get --id ${ctx.store.state.selectedTaskId}`);
+  });
+}
+
+function _renderClearFilterBtn(ctx) {
+  if (!_state.query && _state.chip === 'all') return null;
+  return SafeDOM.el('button', {
+    type: 'button',
+    id: 'btn-clear-filter',
+    className: 'sr-back-btn',
+    text: 'Clear Filter',
+    on: {
+      click: () => {
+        _state.query = '';
+        _state.chip = 'all';
+        if (typeof ctx.setSubState === 'function') ctx.setSubState({ query: '', chip: 'all' });
+        ctx.store.emit();
+      },
+    },
   });
 }
 
@@ -178,11 +224,14 @@ function _renderTasks(ctx) {
       on: {
         click: () => {
           _state.chip = chip.id;
+          if (typeof ctx.setSubState === 'function') ctx.setSubState({ query: _state.query, chip: _state.chip });
           ctx.store.emit();
         },
       },
     }));
   }
+  const clrBtn = _renderClearFilterBtn(ctx);
+  if (clrBtn) bar.appendChild(clrBtn);
   root.appendChild(bar);
   const split = SafeDOM.el('div', { className: 'sr-split', id: 'sr-tasks-split' });
   root.appendChild(split);
@@ -222,4 +271,13 @@ function _populateSplit(split, ctx) {
 ViewRegistry.register('tasks', {
   title: 'All Tasks',
   render: _renderTasks,
+  getLabel: (sub) => {
+    const s = sub || _state;
+    return s.query ? `Tasks (${s.query})` : 'All Tasks';
+  },
+  restore: (subState) => {
+    if (!subState) return;
+    _state.query = String(subState.query || '');
+    _state.chip = String(subState.chip || 'all');
+  },
 });

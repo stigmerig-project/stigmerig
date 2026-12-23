@@ -829,7 +829,8 @@ def test_cli_refocus_text_and_json(tmp_path: Path, capsys):
     assert "TSK-RF-REV" in text_out
     assert "TSK-RF-TODO" in text_out
     assert "TSK-RF-DONE" not in text_out
-    assert "Next:" in lines[-1]
+    assert "Next:" in lines[-2]
+    assert lines[-1].startswith("Meter: ")
 
     assert main(rig_arg + ["refocus", "--json", "--limit", "2"]) == 0
     payload = json.loads(capsys.readouterr().out)

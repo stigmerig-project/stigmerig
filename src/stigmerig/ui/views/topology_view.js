@@ -6,7 +6,9 @@
 
 import { SafeDOM, ViewRegistry } from '../shared/plugin_contract.js';
 
-const _state = { epicId: 'all', selectedId: null };
+const _state = { epicId: 'all', selectedId: null, mode: 'dag', replayIndex: null };
+const _STAGE_COLS = ['PLANNED', 'ACTIVE', 'REVIEW', 'BLOCKED', 'DONE'];
+const _DOT_CLASS = { PLANNED: '', ACTIVE: 'active', REVIEW: 'review', BLOCKED: 'blocked', DONE: 'done' };
 const _COL_X = [24, 260, 496];
 const _NODE_W = 200;
 const _NODE_H = 56;
@@ -157,6 +159,132 @@ function _renderMobileCards(tasks, overlapIds) {
   return wrap;
 }
 
+function _mapMatrixColumn(status) {
+  const s = String(status || 'todo').toLowerCase();
+  if (s === 'working') return 'ACTIVE';
+  if (s === 'review') return 'REVIEW';
+  if (s === 'blocked' || s === 'human_hold') return 'BLOCKED';
+  if (s === 'done' || s === 'cancelled' || s === 'canceled' || s === 'archived') return 'DONE';
+  return 'PLANNED';
+}
+
+function _buildMatrixRows(tasks) {
+  const groups = new Map();
+  for (const t of tasks) {
+    const key = t.parent_id || t.repo_id || 'Unassigned';
+    if (!groups.has(key)) groups.set(key, { PLANNED: 0, ACTIVE: 0, REVIEW: 0, BLOCKED: 0, DONE: 0 });
+    groups.get(key)[_mapMatrixColumn(t.status)] += 1;
+  }
+  return Array.from(groups.entries()).slice(0, 18);
+}
+
+function _renderModeToggle(rerender) {
+  const mk = (id, label) => SafeDOM.el('button', {
+    type: 'button',
+    className: `sr-chip${_state.mode === id ? ' active' : ''}`,
+    text: label,
+    on: {
+      click: () => {
+        _state.mode = id;
+        rerender();
+      },
+    },
+  });
+  return SafeDOM.el('div', { className: 'sr-toggle-group', attrs: { role: 'group', 'aria-label': 'Topology view mode' } },
+    mk('dag', 'Wave DAG'),
+    mk('matrix', 'Live Matrix'),
+  );
+}
+
+function _renderScrubber(chronoItems, rerender) {
+  const maxIdx = Math.max(0, chronoItems.length - 1);
+  const current = _state.replayIndex === null ? maxIdx : Math.min(_state.replayIndex, maxIdx);
+  const label = _state.replayIndex === null ? `Live (${chronoItems.length})` : `Replay ${current + 1}/${chronoItems.length}`;
+  const range = SafeDOM.el('input', {
+    type: 'range',
+    value: String(current),
+    disabled: chronoItems.length <= 1,
+    attrs: { min: '0', max: String(maxIdx), 'aria-label': 'Timeline replay scrubber' },
+    on: {
+      input: (ev) => {
+        const val = Number(ev.target.value);
+        _state.replayIndex = val >= maxIdx ? null : val;
+        rerender();
+      },
+    },
+  });
+  const liveBtn = SafeDOM.el('button', {
+    type: 'button',
+    className: `sr-chip${_state.replayIndex === null ? ' active' : ''}`,
+    text: 'Live',
+    on: {
+      click: () => {
+        _state.replayIndex = null;
+        rerender();
+      },
+    },
+  });
+  return SafeDOM.el('div', { className: 'sr-scrubber' },
+    SafeDOM.el('span', { className: 'mono muted', text: label }),
+    range,
+    liveBtn,
+  );
+}
+
+function _renderMatrixGrid(tasks) {
+  const grid = SafeDOM.el('div', { className: 'sr-card sr-matrix' },
+    SafeDOM.el('span', { className: 'muted', text: 'EPIC / GROUP' }),
+    _STAGE_COLS.map((c) => SafeDOM.el('span', { className: 'muted', text: c })),
+  );
+  const rows = _buildMatrixRows(tasks);
+  if (!rows.length) {
+    grid.appendChild(SafeDOM.el('p', { className: 'muted', text: 'No tasks in current filter.' }));
+    return grid;
+  }
+  for (const [label, counts] of rows) {
+    grid.appendChild(SafeDOM.el('span', { className: 'mono sr-row-title', text: label }));
+    for (const col of _STAGE_COLS) {
+      const n = counts[col];
+      grid.appendChild(SafeDOM.el('div', { className: 'sr-matrix-cell' },
+        n > 0 ? SafeDOM.el('span', { className: `sr-matrix-dot ${_DOT_CLASS[col]}` }) : null,
+        SafeDOM.el('span', { text: String(n) }),
+      ));
+    }
+  }
+  return grid;
+}
+
+function _renderActivityFeed(chronoItems) {
+  const feed = SafeDOM.el('div', { className: 'sr-card sr-feed' },
+    SafeDOM.el('h3', { className: 'sr-section-title', text: 'Activity Feed' }),
+  );
+  if (!chronoItems.length) {
+    feed.appendChild(SafeDOM.el('p', { className: 'muted', text: 'No public events recorded yet.' }));
+    return feed;
+  }
+  const endIdx = _state.replayIndex === null ? chronoItems.length - 1 : Math.min(_state.replayIndex, chronoItems.length - 1);
+  const slice = chronoItems.slice(0, endIdx + 1).reverse();
+  for (const item of slice) {
+    feed.appendChild(SafeDOM.el('div', { className: 'sr-mini-row' },
+      SafeDOM.el('span', { className: 'mono muted', text: item.wait_label || '<1m' }),
+      SafeDOM.el('span', { className: 'sr-row-title', text: item.text || item.topic || 'event' }),
+      SafeDOM.el('span', { className: 'sr-badge', text: item.task_id || 'SYS' }),
+    ));
+  }
+  return feed;
+}
+
+function _renderLiveMatrix(allTasks, activity, rerender) {
+  const chrono = Array.isArray(activity) ? activity.slice().reverse() : [];
+  return SafeDOM.el('div', { className: 'sr-col' },
+    _renderScrubber(chrono, rerender),
+    SafeDOM.el('div', { className: 'sr-matrix-layout' },
+      _renderMatrixGrid(allTasks),
+      _renderActivityFeed(chrono),
+    ),
+  );
+}
+
 function _renderTopology(ctx) {
   const allTasks = ctx.store.filteredTasks();
   const epics = ctx.store.state.epics || [];
@@ -179,6 +307,15 @@ function _renderTopology(ctx) {
   }
   sel.value = _state.epicId;
 
+  const head = SafeDOM.el('div', { className: 'sr-section-head' },
+    SafeDOM.el('h2', { className: 'sr-section-title', text: 'Swarm Topology & Wave DAG' }),
+    _renderModeToggle(rerender),
+    _state.mode === 'dag' ? sel : null,
+  );
+  if (_state.mode === 'matrix') {
+    return SafeDOM.el('div', { className: 'sr-col' }, head, _renderLiveMatrix(allTasks, ctx.store.state.activity, rerender));
+  }
+
   const scoped = _scopeTasks(allTasks);
   const cols = _bucketColumns(scoped);
   const { pos, height } = _layoutNodes(cols);
@@ -194,10 +331,6 @@ function _renderTopology(ctx) {
   for (const e of overlaps) _drawOverlapArc(svg, e, pos, svgW);
   for (const info of pos.values()) _drawNode(svg, info, overlapIds, rerender);
 
-  const head = SafeDOM.el('div', { className: 'sr-section-head' },
-    SafeDOM.el('h2', { className: 'sr-section-title', text: 'Swarm Topology & Wave DAG' }),
-    sel,
-  );
   const note = SafeDOM.el('p', { className: 'muted', text: `${scoped.length} task(s), ${overlaps.length} file-overlap hotspot arc(s). Click any node to highlight blast radius.` });
   return SafeDOM.el('div', { className: 'sr-col' },
     head,

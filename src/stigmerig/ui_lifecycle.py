@@ -296,6 +296,68 @@ def _check_existing_instance(rig_dir: Path) -> Optional[dict[str, Any]]:
     return None
 
 
+def _is_existing_instance_stale(health: dict[str, Any]) -> bool:
+    """Return True if a running UI instance is outdated or predates build stamps."""
+    from stigmerig import __version__
+
+    if health.get("restart_required") is True:
+        return True
+    if not str(health.get("server_build_id") or "").strip():
+        return True
+    running_ver = str(health.get("version") or "").strip()
+    return bool(running_ver and running_ver != __version__)
+
+
+def respawn_managed_server(
+    rig_dir: Path,
+    port: int,
+    state_path: Path,
+    federate_rigs: tuple[Path, ...] = (),
+) -> int:
+    """Respawn a managed UI server preserving its state file and update its PID."""
+    pid = _spawn_detached_server(rig_dir, port, state_path, federate_rigs=federate_rigs)
+    state = _read_state_file(rig_dir) or {}
+    state.update({"pid": pid, "port": int(port), "rig_dir": str(rig_dir.resolve())})
+    _write_state_file_atomic(rig_dir, state)
+    return pid
+
+
+def _spawn_and_wait_ui(
+    resolved_rig: Path,
+    chosen_port: int,
+    federate_rigs: tuple[Path, ...],
+) -> dict[str, Any]:
+    import datetime
+    import secrets
+
+    token = secrets.token_urlsafe(24)
+    state_payload = {
+        "pid": 0,
+        "port": chosen_port,
+        "rig_dir": str(resolved_rig),
+        "started_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "control_token": token,
+        "version": "",
+    }
+    state_path = _write_state_file_atomic(resolved_rig, state_payload)
+    pid = _spawn_detached_server(resolved_rig, chosen_port, state_path, federate_rigs=federate_rigs)
+    state_payload["pid"] = pid
+    _write_state_file_atomic(resolved_rig, state_payload)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if health := _probe_health_socket(chosen_port, timeout=0.25):
+            state_payload["pid"] = int(health.get("pid") or pid)
+            state_payload["version"] = str(health.get("version") or "")
+            _write_state_file_atomic(resolved_rig, state_payload)
+            return {"ok": True, "already_running": False, "port": chosen_port, "url": f"http://127.0.0.1:{chosen_port}", **health}
+        time.sleep(0.05)
+    try:
+        _terminate_pid(pid)
+    except OSError:
+        pass
+    return {"ok": False, "error": f"StigmeRig UI failed to start on port {chosen_port}; check {resolved_rig / 'ui.log'}"}
+
+
 def ensure_ui_running(
     rig_dir: Path,
     *,
@@ -303,53 +365,56 @@ def ensure_ui_running(
     auto_port: bool = False,
     allow_sentinel: bool = False,
     federate_rigs: tuple[Path, ...] = (),
+    restart_if_stale: bool = True,
 ) -> dict[str, Any]:
-    """Ensure StigmeRig UI server is running for rig_dir; return status dict."""
+    """Ensure StigmeRig UI server is running for rig_dir; restart when stale."""
     resolved_rig = rig_dir.resolve()
     if guard_err := _check_sentinel_guard(resolved_rig, allow_sentinel):
         return {"ok": False, "error": guard_err}
-    if existing := _check_existing_instance(resolved_rig):
+    existing = _check_existing_instance(resolved_rig)
+    if existing and not (restart_if_stale and _is_existing_instance_stale(existing)):
         return existing
+    preferred_port = port if port is not None else (int(existing["port"]) if existing else None)
+    if existing:
+        stop_ui_server(resolved_rig)
     lock_fd = _acquire_ui_lock(resolved_rig)
     if lock_fd is None:
         return {"ok": False, "error": "Timed out waiting for ui.lock"}
     try:
-        if existing := _check_existing_instance(resolved_rig):
-            return existing
-        chosen_port = _select_available_port(resolved_rig, port, allow_fallback=(auto_port or port is None))
+        if fresh := _check_existing_instance(resolved_rig):
+            if not (restart_if_stale and _is_existing_instance_stale(fresh)):
+                return fresh
+            preferred_port = port if port is not None else int(fresh["port"])
+            stop_ui_server(resolved_rig)
+        chosen_port = _select_available_port(resolved_rig, preferred_port, allow_fallback=(auto_port or port is None))
         if chosen_port is None:
             return {"ok": False, "error": "No available loopback port for StigmeRig UI"}
-        import datetime
-        import secrets
-
-        token = secrets.token_urlsafe(24)
-        state_payload = {
-            "pid": 0,
-            "port": chosen_port,
-            "rig_dir": str(resolved_rig),
-            "started_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "control_token": token,
-            "version": "",
-        }
-        state_path = _write_state_file_atomic(resolved_rig, state_payload)
-        pid = _spawn_detached_server(resolved_rig, chosen_port, state_path, federate_rigs=federate_rigs)
-        state_payload["pid"] = pid
-        _write_state_file_atomic(resolved_rig, state_payload)
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            if health := _probe_health_socket(chosen_port, timeout=0.25):
-                state_payload["pid"] = int(health.get("pid") or pid)
-                state_payload["version"] = str(health.get("version") or "")
-                _write_state_file_atomic(resolved_rig, state_payload)
-                return {"ok": True, "already_running": False, "port": chosen_port, "url": f"http://127.0.0.1:{chosen_port}", **health}
-            time.sleep(0.05)
-        try:
-            _terminate_pid(pid)
-        except OSError:
-            pass
-        return {"ok": False, "error": f"StigmeRig UI failed to start on port {chosen_port}; check {resolved_rig / 'ui.log'}"}
+        return _spawn_and_wait_ui(resolved_rig, chosen_port, federate_rigs)
     finally:
         _release_ui_lock(resolved_rig, lock_fd)
+
+
+def restart_ui_server(
+    rig_dir: Path,
+    *,
+    port: Optional[int] = None,
+    allow_sentinel: bool = False,
+    federate_rigs: tuple[Path, ...] = (),
+) -> dict[str, Any]:
+    """Force-stop any running UI server for rig_dir and start a fresh instance."""
+    resolved_rig = rig_dir.resolve()
+    existing = _check_existing_instance(resolved_rig)
+    preferred_port = port if port is not None else (int(existing["port"]) if existing else None)
+    if existing:
+        stop_ui_server(resolved_rig)
+    return ensure_ui_running(
+        resolved_rig,
+        port=preferred_port,
+        auto_port=True,
+        allow_sentinel=allow_sentinel,
+        federate_rigs=federate_rigs,
+        restart_if_stale=True,
+    )
 
 
 def get_ui_status(rig_dir: Path) -> dict[str, Any]:
@@ -417,6 +482,7 @@ def add_ui_parser(subparsers: Any) -> Any:
     p_ui = subparsers.add_parser("ui", help="Serve or manage the local StigmeRig Kanban UI")
     p_ui.add_argument("--port", type=int, default=None, help="Loopback TCP port (default: 8765)")
     p_ui.add_argument("--ensure", action="store_true", help="Ensure background server is running")
+    p_ui.add_argument("--restart", action="store_true", help="Force-restart running server when combined with --ensure")
     p_ui.add_argument("--auto-port", action="store_true", help="Fallback to deterministic port on conflict")
     p_ui.add_argument("--open", action="store_true", help="Open UI URL in browser")
     p_ui.add_argument("--app-window", action="store_true", help="Launch in chromeless browser app window")
@@ -427,7 +493,7 @@ def add_ui_parser(subparsers: Any) -> Any:
     p_ui.add_argument("--rig-dir", default=None, help="Explicit .stigmerig directory path")
     p_ui.add_argument("--json", action="store_true", help="Emit JSON output")
     ui_sub = p_ui.add_subparsers(dest="ui_action", required=False)
-    for act in ("status", "stop"):
+    for act in ("status", "stop", "restart"):
         p_act = ui_sub.add_parser(act, help=f"{act.title()} local StigmeRig UI server")
         p_act.add_argument("--federate", action="append", default=[], help=argparse.SUPPRESS if "argparse" in globals() else "Unsupported for status/stop")
         p_act.add_argument("--rig-dir", default=None, help="Explicit .stigmerig directory path")
@@ -466,11 +532,11 @@ def _validate_ui_args(args: Any) -> Optional[str]:
     hook = bool(getattr(args, "hook", False))
     app_win = bool(getattr(args, "app_window", False))
     port = getattr(args, "port", None)
-    if action in ("status", "stop") and list(getattr(args, "federate", None) or ()):
-        return "--federate is not supported for status/stop"
+    if action in ("status", "stop", "restart") and list(getattr(args, "federate", None) or ()):
+        return "--federate is not supported for status/stop/restart"
     if hook and not ensure:
         return "--hook requires --ensure"
-    if app_win and action in ("status", "stop", "install-shortcut", "uninstall-shortcut"):
+    if app_win and action in ("status", "stop", "restart", "install-shortcut", "uninstall-shortcut"):
         return "--app-window is not supported for this ui subcommand"
     if port is not None and (isinstance(port, bool) or not (1 <= int(port) <= 65535)):
         return "--port must be between 1 and 65535"
@@ -504,13 +570,21 @@ def _run_ensure_ui(args: Any, rig_dir: Path, is_hook: bool) -> int:
     if fed_err is not None:
         return _emit_hook_result({"ok": False}) if is_hook else _emit_cli_result(args, {"ok": False, "error": fed_err}, "")
     try:
-        res = ensure_ui_running(
-            rig_dir,
-            port=getattr(args, "port", None),
-            auto_port=bool(getattr(args, "auto_port", False)),
-            allow_sentinel=bool(getattr(args, "allow_sentinel", False)),
-            federate_rigs=fed_rigs,
-        )
+        if getattr(args, "restart", False):
+            res = restart_ui_server(
+                rig_dir,
+                port=getattr(args, "port", None),
+                allow_sentinel=bool(getattr(args, "allow_sentinel", False)),
+                federate_rigs=fed_rigs,
+            )
+        else:
+            res = ensure_ui_running(
+                rig_dir,
+                port=getattr(args, "port", None),
+                auto_port=bool(getattr(args, "auto_port", False)),
+                allow_sentinel=bool(getattr(args, "allow_sentinel", False)),
+                federate_rigs=fed_rigs,
+            )
     except Exception as exc:
         res = {"ok": False, "error": str(exc)}
     if is_hook:
@@ -563,6 +637,9 @@ def run_ui_command(args: Any) -> int:
     if action == "stop":
         res = stop_ui_server(rig_dir)
         return _emit_cli_result(args, res, "Stopped StigmeRig UI" if res.get("stopped") else "Already stopped")
+    if action == "restart":
+        res = restart_ui_server(rig_dir)
+        return _emit_cli_result(args, res, f"Restarted StigmeRig UI at {res.get('url', '')}")
     if action in ("install-shortcut", "uninstall-shortcut"):
         return _run_shortcut_action(args, rig_dir, action)
     if getattr(args, "ensure", False):

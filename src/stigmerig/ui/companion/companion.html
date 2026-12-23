@@ -116,8 +116,9 @@ button{font:inherit;color:inherit;background:none;border:none;cursor:pointer}
 .cmp-head{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;padding-bottom:8px;border-bottom:1px solid var(--border-subtle)}
 .cmp-title{font-family:var(--font-display);font-weight:700;font-size:14px}
 .cmp-nav{display:flex;gap:5px;flex-wrap:wrap}
-.cmp-chip{padding:4px 8px;border-radius:var(--radius-sm);border:1px solid var(--border-subtle);background:var(--bg-card);color:var(--ink-secondary);font-size:11.5px;min-height:32px}
-.cmp-chip.active{background:var(--accent-soft);border-color:var(--border-accent);color:var(--accent-strong)}
+.cmp-chip{padding:4px 9px;border-radius:var(--radius-sm);border:1px solid var(--border-strong);background:var(--bg-card);color:var(--ink-primary);font-size:11.5px;min-height:32px;font-weight:600}
+.cmp-chip:hover{background:var(--bg-card-hover);border-color:var(--border-accent)}
+.cmp-chip.active{background:var(--accent-soft);border-color:var(--border-accent);color:var(--accent-strong);box-shadow:inset 0 -2px 0 var(--accent)}
 .cmp-card{background:var(--bg-card);border:1px solid var(--border-subtle);border-radius:var(--radius-md);padding:10px;display:flex;flex-direction:column;gap:6px}
 .cmp-card.crit{border-left:3px solid var(--status-blocked)}
 .cmp-row{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
@@ -270,11 +271,11 @@ button{font:inherit;color:inherit;background:none;border:none;cursor:pointer}
     const p = state.press || {};
     if (state.pressScope === 'post') {
       const nav = el('div', { className: 'cmp-row' },
-        el('strong', { text: p.title || state.pressId }),
         el('div', { className: 'cmp-nav' },
-          p.parent_id ? el('button', { type: 'button', className: 'cmp-chip', text: 'Journal', on: { click: () => loadPress('journal', p.parent_id) } }) : null,
-          el('button', { type: 'button', className: 'cmp-chip', text: 'Front Page', on: { click: () => loadPress('front_page') } }),
+          p.parent_id ? el('button', { type: 'button', className: 'cmp-chip', text: '← Back to Journal', on: { click: () => loadPress('journal', p.parent_id) } }) : el('button', { type: 'button', className: 'cmp-chip', text: '← Back to Front Page', on: { click: () => loadPress('front_page') } }),
+          p.parent_id ? el('button', { type: 'button', className: 'cmp-chip', text: 'Front Page', on: { click: () => loadPress('front_page') } }) : null,
         ),
+        el('strong', { text: p.title || state.pressId }),
       );
       root.appendChild(el('div', { className: 'cmp-card cmp-prose' },
         nav,
@@ -287,8 +288,8 @@ button{font:inherit;color:inherit;background:none;border:none;cursor:pointer}
     if (state.pressScope === 'journal') {
       const posts = p.posts || p.entries || [];
       root.appendChild(el('div', { className: 'cmp-row' },
+        el('button', { type: 'button', className: 'cmp-chip', text: '← Back to Front Page', on: { click: () => loadPress('front_page') } }),
         el('strong', { text: (p.title || ('Journal ' + state.pressId)) }),
-        el('button', { type: 'button', className: 'cmp-chip', text: 'Front Page', on: { click: () => loadPress('front_page') } }),
       ));
       if (!posts.length) { root.appendChild(el('div', { className: 'cmp-card muted', text: 'No posts in this journal yet.' })); return; }
       posts.slice(0, 24).forEach((entry) => {

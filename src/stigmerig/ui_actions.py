@@ -13,6 +13,12 @@ from typing import Any, Callable, Optional
 
 from stigmerig.db import StigmeRigDB, _atomic_write_text, _is_link_or_junction, utc_now_iso
 from stigmerig.db_helpers import SHA256_HEX_PATTERN, _read_regular_nonlink_text, audit_read_cache, load_rig_config
+from stigmerig.handoff import (
+    build_fleet_headline,
+    compute_wait_seconds,
+    format_activity_item,
+    format_wait_duration,
+)
 from stigmerig.press import build_front_page_digest, build_journal_digest, build_post_digest
 from stigmerig.rules import SCHEMA_VERSION, classify_wait_state, sanitize_repo_id
 
@@ -50,9 +56,15 @@ def query_task_events(cursor: sqlite3.Cursor, task_id: str) -> list[dict[str, An
     return [dict(r) for r in cursor.fetchall()]
 
 
-def _parse_stage_row(row: Any) -> dict[str, str]:
-    topic = str(row[1] or "")
-    raw_payload = str(row[2] or "")
+def _has_agent_events_table(cursor: sqlite3.Cursor) -> bool:
+    return cursor.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_events'"
+    ).fetchone() is not None
+
+
+def _parse_stage_row(row: dict[str, Any]) -> dict[str, str]:
+    topic = str(row.get("topic") or "")
+    raw_payload = str(row.get("payload") or "")
     stage_name, detail = topic.rsplit(".", 1)[-1].title(), ""
     if raw_payload.strip().startswith("{"):
         try:
@@ -62,45 +74,108 @@ def _parse_stage_row(row: Any) -> dict[str, str]:
                 detail = str(parsed.get("detail") or "")
         except json.JSONDecodeError:
             pass
-    return {"stage": stage_name, "topic": topic, "detail": detail, "created_at": str(row[3] or "")}
+    return {"stage": stage_name, "topic": topic, "detail": detail, "created_at": str(row.get("created_at") or "")}
 
 
-def _query_latest_stages(cursor: sqlite3.Cursor) -> dict[str, dict[str, str]]:
+def _query_latest_stages(
+    cursor: sqlite3.Cursor,
+    event_filter: Optional[Callable[[dict[str, Any]], bool]] = None,
+) -> dict[str, dict[str, str]]:
     """Read latest stage.* or swarm.stage.* ticker metadata per task from agent_events."""
-    has_ae = cursor.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_events'"
-    ).fetchone()
-    if not has_ae:
+    if not _has_agent_events_table(cursor):
         return {}
     rows = cursor.execute(
-        "SELECT task_id, topic, payload, created_at FROM agent_events "
+        "SELECT * FROM agent_events "
         "WHERE task_id IS NOT NULL AND (topic LIKE 'stage.%' OR topic LIKE 'swarm.stage.%') "
         "ORDER BY rowid DESC LIMIT 500"
     ).fetchall()
     stages: dict[str, dict[str, str]] = {}
-    for row in rows:
-        tid = str(row[0] or "")
+    for raw in rows:
+        row = dict(raw)
+        if event_filter is not None and not event_filter(row):
+            continue
+        tid = str(row.get("task_id") or "")
         if tid and tid not in stages:
             stages[tid] = _parse_stage_row(row)
     return stages
 
 
-def _normalize_task_row(row: dict[str, Any], stages: dict[str, dict[str, str]]) -> dict[str, Any]:
-    """Normalize epic type fallback and attach pipeline_stage metadata."""
+def _parse_handoff_row(row: dict[str, Any]) -> Optional[dict[str, Any]]:
+    raw_payload = str(row.get("payload") or "")
+    parsed: dict[str, Any] = {}
+    if raw_payload.strip().startswith("{"):
+        try:
+            cand = json.loads(raw_payload)
+            if isinstance(cand, dict):
+                parsed = cand
+        except json.JSONDecodeError:
+            parsed = {}
+    topic = str(row.get("topic") or "")
+    default_kind = "return" if topic.endswith(".return") else "request"
+    asked_by = str(parsed.get("asked_by") or row.get("author_id") or "")
+    return {
+        "asked_by": asked_by,
+        "recipient_id": str(row.get("recipient_id") or ""),
+        "return_to": str(parsed.get("return_to") or asked_by),
+        "summary": str(parsed.get("summary") or ""),
+        "handoff_kind": str(parsed.get("handoff_kind") or default_kind),
+        "created_at": str(row.get("created_at") or ""),
+    }
+
+
+def _query_latest_handoffs(
+    cursor: sqlite3.Cursor,
+    event_filter: Optional[Callable[[dict[str, Any]], bool]] = None,
+) -> dict[str, dict[str, Any]]:
+    """Load latest handoff.request/return metadata per task in one batched query."""
+    if not _has_agent_events_table(cursor):
+        return {}
+    rows = cursor.execute(
+        "SELECT * FROM agent_events "
+        "WHERE task_id IS NOT NULL AND topic IN ('handoff.request', 'handoff.return') "
+        "ORDER BY rowid DESC LIMIT 500"
+    ).fetchall()
+    handoffs: dict[str, dict[str, Any]] = {}
+    for raw in rows:
+        row = dict(raw)
+        if event_filter is not None and not event_filter(row):
+            continue
+        tid = str(row.get("task_id") or "")
+        if tid and tid not in handoffs:
+            parsed = _parse_handoff_row(row)
+            if parsed is not None:
+                handoffs[tid] = parsed
+    return handoffs
+
+
+def _normalize_task_row(
+    row: dict[str, Any],
+    stages: dict[str, dict[str, str]],
+    handoffs: Optional[dict[str, dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """Normalize epic type fallback and attach pipeline_stage, handoff, and wait metadata."""
     out = dict(row)
     if not out.get("type"):
         tags = {t.strip().lower() for t in str(out.get("tags") or "").split(",") if t.strip()}
         is_epic = out.get("archetype") == "stigmerig_coordinator" or "epic" in tags
         out["type"] = "epic" if is_epic else "task"
-    out["pipeline_stage"] = stages.get(str(out.get("id") or ""))
+    tid = str(out.get("id") or "")
+    out["pipeline_stage"] = stages.get(tid)
+    out["handoff"] = (handoffs or {}).get(tid)
+    ref_ts = out.get("claimed_at") or out.get("updated_at") or out.get("created_at")
+    wait_sec = compute_wait_seconds(str(ref_ts or ""))
+    out["wait_seconds"] = wait_sec
+    out["wait_label"] = format_wait_duration(wait_sec)
     return out
 
 
 def query_public_tasks(
     conn: sqlite3.Connection,
     task_filter: Optional[Callable[[dict[str, Any]], bool]] = None,
+    *,
+    event_filter: Optional[Callable[[dict[str, Any]], bool]] = None,
 ) -> list[dict[str, Any]]:
-    """Fetch public tasks with latest event and stage ticker metadata."""
+    """Fetch public tasks with latest event, stage ticker, handoff, and wait metadata."""
     cur = conn.cursor()
     cols = resolve_event_cols(cur)
     id_col = cols["id_col"]
@@ -116,14 +191,78 @@ def query_public_tasks(
         """
     )
     rows = cur.fetchall()
-    stages = _query_latest_stages(cur)
+    stages = _query_latest_stages(cur, event_filter=event_filter)
+    handoffs = _query_latest_handoffs(cur, event_filter=event_filter)
     result: list[dict[str, Any]] = []
     for raw in rows:
         item = dict(raw)
         if task_filter is not None and not task_filter(item):
             continue
-        result.append(_normalize_task_row(item, stages))
+        result.append(_normalize_task_row(item, stages, handoffs))
     return result
+
+
+def _load_visible_task_ids(
+    cur: sqlite3.Cursor,
+    task_filter: Optional[Callable[[dict[str, Any]], bool]],
+) -> set[str]:
+    rows = cur.execute("SELECT * FROM tasks").fetchall()
+    return {
+        str(d.get("id") or "")
+        for r in rows
+        if (d := dict(r)) and (task_filter is None or task_filter(d))
+    }
+
+
+def _allow_activity_row(
+    row: dict[str, Any],
+    visible_ids: set[str],
+    task_filter: Optional[Callable[[dict[str, Any]], bool]],
+    event_filter: Optional[Callable[[dict[str, Any]], bool]],
+) -> bool:
+    if event_filter is not None and not event_filter(row):
+        return False
+    tid = str(row.get("task_id") or "").strip()
+    if tid:
+        return tid in visible_ids
+    if task_filter is not None and event_filter is None:
+        return False
+    return True
+
+
+def query_public_activity(
+    conn: sqlite3.Connection,
+    task_filter: Optional[Callable[[dict[str, Any]], bool]] = None,
+    *,
+    limit: int = 60,
+    since: Optional[str] = None,
+    event_filter: Optional[Callable[[dict[str, Any]], bool]] = None,
+) -> list[dict[str, Any]]:
+    """Fetch airgap-filtered plain-English activity feed rows from agent_events."""
+    cur = conn.cursor()
+    if not _has_agent_events_table(cur):
+        return []
+    cap = max(1, min(200, int(limit)))
+    visible_ids = _load_visible_task_ids(cur, task_filter)
+    params: list[Any] = []
+    where_sql = ""
+    if since:
+        where_sql = "WHERE created_at >= ? "
+        params.append(since)
+    params.append(cap * 4)
+    rows = cur.execute(
+        f"SELECT * FROM agent_events {where_sql}ORDER BY rowid DESC LIMIT ?",
+        params,
+    ).fetchall()
+    items: list[dict[str, Any]] = []
+    for raw in rows:
+        row = dict(raw)
+        if not _allow_activity_row(row, visible_ids, task_filter, event_filter):
+            continue
+        items.append(format_activity_item(row))
+        if len(items) >= cap:
+            break
+    return items
 
 
 def _merge_review_receipt_fields(picked: dict[str, Any], parsed: dict[str, Any]) -> None:
@@ -375,9 +514,11 @@ def build_needs_you_queue(
     conn: sqlite3.Connection,
     rig_dir: Path,
     task_filter: Optional[Callable[[dict[str, Any]], bool]] = None,
+    *,
+    event_filter: Optional[Callable[[dict[str, Any]], bool]] = None,
 ) -> dict[str, Any]:
     """Build prioritized human triage queue (waiting_human, blocked, review) with airgap filtering."""
-    visible = query_public_tasks(conn, task_filter)
+    visible = query_public_tasks(conn, task_filter, event_filter=event_filter)
     items: list[dict[str, Any]] = []
     wh_cnt, rev_cnt, blk_cnt = 0, 0, 0
     for row in visible:
@@ -402,6 +543,7 @@ def build_needs_you_queue(
         "waiting_human_count": wh_cnt,
         "review_count": rev_cnt,
         "blocked_count": blk_cnt,
+        "fleet_headline": build_fleet_headline(visible, stalled_after_sec=3600),
         "items": items,
     }
 

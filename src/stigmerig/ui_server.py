@@ -38,6 +38,7 @@ from stigmerig.ui_actions import (
     build_press_payload,
     build_review_card,
     build_telemetry_summary,
+    query_public_activity,
     query_public_tasks,
     query_task_events,
     resolve_event_cols,
@@ -57,6 +58,8 @@ _MAX_SSE_TICKETS = 64
 _MAX_SSE_CLIENTS = 16
 _SSE_SLOTS = threading.BoundedSemaphore(_MAX_SSE_CLIENTS)
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_NO_CACHE_EXTS = (".html", ".js", ".css", ".json")
+_CODE_CHECK_TTL_SEC = 2.0
 _CSP_POLICY = (
     "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; "
     "img-src 'self' data:; font-src 'self'; connect-src 'self'; "
@@ -64,11 +67,57 @@ _CSP_POLICY = (
 )
 
 
+def compute_ui_build_id(ui_dir: Path) -> str:
+    """Compute a fast deterministic build hash over UI .html/.js/.css metadata."""
+    hasher = hashlib.sha256(f"ui:{__version__}|".encode("utf-8"))
+    if ui_dir.is_dir():
+        files = sorted(
+            (p for p in ui_dir.rglob("*") if p.is_file() and p.suffix.lower() in (".html", ".js", ".css")),
+            key=lambda p: p.relative_to(ui_dir).as_posix(),
+        )
+        for path in files:
+            try:
+                st = path.stat()
+                rel = path.relative_to(ui_dir).as_posix()
+                hasher.update(f"{rel}|{st.st_size}|{st.st_mtime_ns}\n".encode("utf-8"))
+            except OSError:
+                continue
+    return hasher.hexdigest()[:16]
+
+
+def compute_code_build_id() -> str:
+    """Compute a fast deterministic build hash over stigmerig *.py metadata."""
+    pkg_dir = Path(__file__).resolve().parent
+    hasher = hashlib.sha256(f"py:{__version__}|".encode("utf-8"))
+    for path in sorted(pkg_dir.glob("*.py"), key=lambda p: p.name):
+        try:
+            st = path.stat()
+            hasher.update(f"{path.name}|{st.st_size}|{st.st_mtime_ns}\n".encode("utf-8"))
+        except OSError:
+            continue
+    return hasher.hexdigest()[:16]
+
+
+def _cached_restart_required(server_build_id: str, cache: dict[str, Any]) -> bool:
+    """Return True if on-disk Python sources changed since server start (2s TTL cache)."""
+    if not server_build_id:
+        return False
+    now = time.monotonic()
+    last_ts = float(cache.get("code_checked_at") or 0.0)
+    if (now - last_ts) < _CODE_CHECK_TTL_SEC and "restart_required" in cache:
+        return bool(cache["restart_required"])
+    dirty = compute_code_build_id() != server_build_id
+    cache["code_checked_at"] = now
+    cache["restart_required"] = dirty
+    return dirty
+
+
 @dataclass
 class ServerHooks:
     """Optional extension hooks for workspace airgap and adapter integration."""
 
     task_filter: Optional[Callable[[dict[str, Any]], bool]] = None
+    event_filter: Optional[Callable[[dict[str, Any]], bool]] = None
     allow_context_task: Optional[Callable[[dict[str, Any]], tuple[bool, str]]] = None
     extra_get_handlers: Mapping[str, Callable[[Any, Any], None]] = field(default_factory=dict)
     db_factory: Optional[Callable[[Path], sqlite3.Connection]] = None
@@ -164,8 +213,10 @@ def compute_oversight_etag(
     except OSError:
         rig_mtime = -1
     tf = getattr(hooks, "task_filter", None)
+    ef = getattr(hooks, "event_filter", None)
     filter_id = f"{getattr(tf, '__module__', '')}.{getattr(tf, '__qualname__', '')}" if tf is not None else "none"
-    raw = f"{ev_max}|{upd_max}|{esc_max}|{rig_mtime}|{filter_id}|{query_key}"
+    ef_id = f"{getattr(ef, '__module__', '')}.{getattr(ef, '__qualname__', '')}" if ef is not None else "none"
+    raw = f"{ev_max}|{upd_max}|{esc_max}|{rig_mtime}|{filter_id}|{ef_id}|{query_key}"
     return f'W/"{hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]}"'
 
 
@@ -173,8 +224,12 @@ def compute_board_snapshot(
     conn: sqlite3.Connection,
     rig_dir: Path,
     policy_cache: dict[str, Any],
+    *,
+    ui_dir: Optional[Path] = None,
+    server_build_id: str = "",
+    started_at: str = "",
 ) -> dict[str, Any]:
-    """Compute a hashed queue and event version snapshot for SSE delta detection."""
+    """Compute a hashed queue, event, and build-stamp snapshot for SSE delta detection."""
     cur = conn.cursor()
     row = cur.execute(
         "SELECT COUNT(*), COALESCE(SUM(CASE WHEN LOWER(TRIM(status)) = 'review' THEN 1 ELSE 0 END), 0), "
@@ -194,7 +249,10 @@ def compute_board_snapshot(
         ae_row = cur.execute("SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM agent_events").fetchone()
         ae_cnt, ae_max = int(ae_row[0] or 0), int(ae_row[1] or 0)
     policy = _load_cached_rig_policy(rig_dir, policy_cache)
-    digest = hashlib.sha256(f"{total}|{pending_rev}|{wh_cnt}|{max_upd}|{sum_ver}|{ev_max}|{esc_max}|{ae_cnt}|{ae_max}".encode("utf-8")).hexdigest()[:16]
+    ui_build_id = compute_ui_build_id(ui_dir or resolve_ui_dir())
+    restart_req = _cached_restart_required(server_build_id, policy_cache)
+    digest_raw = f"{total}|{pending_rev}|{wh_cnt}|{max_upd}|{sum_ver}|{ev_max}|{esc_max}|{ae_cnt}|{ae_max}|{ui_build_id}|{int(restart_req)}"
+    digest = hashlib.sha256(digest_raw.encode("utf-8")).hexdigest()[:16]
     return {
         "version": digest,
         "total_tasks": total,
@@ -202,6 +260,11 @@ def compute_board_snapshot(
         "waiting_human_count": wh_cnt,
         "max_pending_review": policy["max_pending_review"],
         "agent_events_seq": ae_max,
+        "ui_build_id": ui_build_id,
+        "server_build_id": server_build_id,
+        "app_version": __version__,
+        "started_at": started_at,
+        "restart_required": restart_req,
     }
 
 
@@ -232,7 +295,16 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
         eff_hooks = getattr(srv, "hooks", None) or getattr(self.__class__, "hooks", None)
         super().__init__(*args, directory=str(resolve_ui_dir(eff_hooks)), **kwargs)
 
+    def _maybe_send_no_cache(self) -> None:
+        raw_path = urllib.parse.urlparse(getattr(self, "path", "") or "").path.lower()
+        if raw_path != "/" and not raw_path.endswith(_NO_CACHE_EXTS):
+            return
+        buf = getattr(self, "_headers_buffer", ()) or ()
+        if not any(b"cache-control:" in line.lower() for line in buf):
+            self.send_header("Cache-Control", "no-cache")
+
     def end_headers(self) -> None:
+        self._maybe_send_no_cache()
         self.send_header("Content-Security-Policy", _CSP_POLICY)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
@@ -356,11 +428,31 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
             return hooks.allow_context_task(row)
         return True, ""
 
+    def _build_stamp_fields(self) -> dict[str, Any]:
+        srv = getattr(self, "server", None)
+        srv_build_id = str(getattr(srv, "server_build_id", "") or "")
+        cache = getattr(srv, "_code_check_cache", None)
+        now = time.monotonic()
+        if isinstance(cache, dict) and (now - float(cache.get("ui_checked_at") or 0.0)) < _CODE_CHECK_TTL_SEC and "ui_build_id" in cache:
+            ui_build_id = str(cache["ui_build_id"])
+        else:
+            ui_build_id = compute_ui_build_id(resolve_ui_dir(self._hooks()))
+            if isinstance(cache, dict):
+                cache["ui_checked_at"] = now
+                cache["ui_build_id"] = ui_build_id
+        restart_req = _cached_restart_required(srv_build_id, cache) if isinstance(cache, dict) else False
+        return {
+            "ui_build_id": ui_build_id,
+            "server_build_id": srv_build_id,
+            "started_at": getattr(srv, "started_at", ""),
+            "restart_required": restart_req,
+        }
+
     def _handle_health(self) -> None:
         import os
 
         rig_dir = self._rig_dir()
-        srv = getattr(self, "server", None)
+        stamp = self._build_stamp_fields()
         self._send_json(200, {
             "ok": True,
             "app": "stigmerig-ui",
@@ -368,7 +460,7 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
             "pid": os.getpid(),
             "rig_dir": str(rig_dir),
             "repo_name": rig_dir.parent.name,
-            "started_at": getattr(srv, "started_at", ""),
+            **stamp,
         })
 
     def _handle_session(self) -> None:
@@ -376,15 +468,18 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
         hooks = self._hooks()
         srv = getattr(self, "server", None)
         theme_p = hooks.custom_theme_path or (rig_dir / "ui-theme.css")
+        stamp = self._build_stamp_fields()
         self._send_json(200, {
             "csrf_token": str(getattr(srv, "csrf_token", "") or ""),
             "rig_dir": str(rig_dir),
             "repo_name": rig_dir.parent.name,
             "version": __version__,
+            **stamp,
             "capabilities": {
                 "agents": "/api/agents" in (hooks.extra_get_handlers or {}),
                 "custom_theme": theme_p.is_file() and not _is_link_or_junction(theme_p),
                 "epics_infer_from_tags": True,
+                "self_restart": bool(getattr(srv, "control_token_file", None)),
             },
         })
 
@@ -488,6 +583,30 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
         finally:
             _SSE_SLOTS.release()
 
+    def _collect_sse_snapshot(self, conn: sqlite3.Connection, policy_cache: dict[str, Any]) -> dict[str, Any]:
+        rig_dir, hooks = self._rig_dir(), self._hooks()
+        srv = getattr(self, "server", None)
+        ui_dir = resolve_ui_dir(hooks)
+        srv_build_id = str(getattr(srv, "server_build_id", "") or "")
+        started_at = str(getattr(srv, "started_at", "") or "")
+        if not hooks.snapshot_hook:
+            return compute_board_snapshot(
+                conn, rig_dir, policy_cache, ui_dir=ui_dir, server_build_id=srv_build_id, started_at=started_at
+            )
+        snap = dict(hooks.snapshot_hook(conn))
+        ui_build_id = compute_ui_build_id(ui_dir)
+        restart_req = _cached_restart_required(srv_build_id, policy_cache)
+        snap.update({
+            "ui_build_id": ui_build_id,
+            "server_build_id": srv_build_id,
+            "app_version": __version__,
+            "started_at": started_at,
+            "restart_required": restart_req,
+        })
+        base_ver = str(snap.get("version") or "")
+        snap["version"] = hashlib.sha256(f"{base_ver}|{ui_build_id}|{int(restart_req)}".encode("utf-8")).hexdigest()[:16]
+        return snap
+
     def _stream_sse_loop(self, once: bool) -> None:
         rig_dir, hooks = self._rig_dir(), self._hooks()
         policy_cache: dict[str, Any] = {}
@@ -495,7 +614,7 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
         last_ping = time.monotonic()
         while True:
             with contextlib.closing(_open_readonly_or_rw_conn(rig_dir, hooks)) as conn:
-                snap = hooks.snapshot_hook(conn) if hooks.snapshot_hook else compute_board_snapshot(conn, rig_dir, policy_cache)
+                snap = self._collect_sse_snapshot(conn, policy_cache)
             if last_ver is None or snap["version"] != last_ver:
                 ev_name = "sync" if last_ver is None else "delta"
                 self.wfile.write(f"event: {ev_name}\ndata: {json.dumps(snap)}\n\n".encode("utf-8"))
@@ -512,12 +631,52 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
 
     def _handle_get_needs_you(self) -> None:
         rig_dir, hooks = self._rig_dir(), self._hooks()
+        min_bucket = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M")
         with contextlib.closing(_open_readonly_or_rw_conn(rig_dir, hooks)) as conn:
-            etag = compute_oversight_etag(conn, rig_dir, hooks, "needs-you")
+            etag = compute_oversight_etag(conn, rig_dir, hooks, f"needs-you|{min_bucket}")
             if self._etag_matches(etag):
                 self._send_304(etag)
                 return
-            payload = build_needs_you_queue(conn, rig_dir, hooks.task_filter)
+            payload = build_needs_you_queue(conn, rig_dir, hooks.task_filter, event_filter=hooks.event_filter)
+        self._send_json(200, payload, etag=etag)
+
+    def _parse_activity_params(self, parsed: urllib.parse.ParseResult) -> tuple[Optional[int], Optional[str], Optional[str]]:
+        qs = urllib.parse.parse_qs(parsed.query)
+        raw_limit = (qs.get("limit") or ["60"])[0].strip()
+        try:
+            limit = int(raw_limit)
+        except ValueError:
+            return None, None, f"Invalid limit: {raw_limit}"
+        if limit < 1 or limit > 200:
+            return None, None, "limit must be between 1 and 200"
+        raw_since = (qs.get("since") or [""])[0].strip()
+        if not raw_since:
+            return limit, None, None
+        norm_since = raw_since[:-1] + "+00:00" if raw_since.endswith(("Z", "z")) else raw_since
+        try:
+            datetime.datetime.fromisoformat(norm_since)
+        except ValueError:
+            return None, None, f"Invalid ISO-8601 since: {raw_since}"
+        return limit, raw_since, None
+
+    def _handle_get_activity(self, parsed: urllib.parse.ParseResult) -> None:
+        if self._has_sentinel_ancestor():
+            self._send_json(403, {"error": "Sentinel-protected rig is airgapped"})
+            return
+        limit, since, err = self._parse_activity_params(parsed)
+        if err is not None or limit is None:
+            self._send_json(400, {"error": err or "Invalid query parameters"})
+            return
+        hooks = self._hooks()
+        with contextlib.closing(_open_readonly_or_rw_conn(self._rig_dir(), hooks)) as conn:
+            items = query_public_activity(
+                conn, hooks.task_filter, limit=limit, since=since, event_filter=hooks.event_filter
+            )
+        payload = {"ok": True, "items": items, "count": len(items)}
+        etag = f'W/"{hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:24]}"'
+        if self._etag_matches(etag):
+            self._send_304(etag)
+            return
         self._send_json(200, payload, etag=etag)
 
     def _handle_get_press(self, parsed: urllib.parse.ParseResult) -> None:
@@ -534,7 +693,10 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
                 if trow and hooks.task_filter is not None and not hooks.task_filter(dict(trow)):
                     self._send_json(403, {"error": "Personal task access forbidden over HTTP"})
                     return
-            etag = compute_oversight_etag(conn, rig_dir, hooks, f"press|{scope}|{target_id or ''}")
+            qkey = f"press|{scope}|{target_id or ''}"
+            if scope == "front_page":
+                qkey = f"{qkey}|{datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H')}"
+            etag = compute_oversight_etag(conn, rig_dir, hooks, qkey)
             if self._etag_matches(etag):
                 self._send_304(etag)
                 return
@@ -629,6 +791,8 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
             return True
         if path == "/api/epics":
             self._handle_get_epics(parsed)
+        elif path == "/api/activity":
+            self._handle_get_activity(parsed)
         elif path in ("/api/doctor", "/api/nist-report", "/api/policy", "/api/bundle"):
             self._dispatch_compliance_get(parsed, path)
         elif path == "/api/press":
@@ -646,7 +810,7 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
     def _handle_get_tasks(self) -> None:
         hooks = self._hooks()
         with contextlib.closing(_open_readonly_or_rw_conn(self._rig_dir(), hooks)) as conn:
-            self._send_json(200, query_public_tasks(conn, hooks.task_filter))
+            self._send_json(200, query_public_tasks(conn, hooks.task_filter, event_filter=hooks.event_filter))
 
     def _dispatch_compliance_get(self, parsed: urllib.parse.ParseResult, path: str) -> None:
         srv = self.server
@@ -753,6 +917,15 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
         srv = self.server
         threading.Thread(target=srv.shutdown, daemon=True).start()
 
+    def _handle_post_restart(self) -> None:
+        srv = self.server
+        state_file = getattr(srv, "control_token_file", None)
+        if not state_file:
+            self._send_json(403, {"error": "Managed restart unavailable"})
+            return
+        self._send_json(200, {"ok": True, "restarting": True})
+        threading.Thread(target=_perform_managed_restart, args=(srv,), daemon=True).start()
+
     def do_POST(self) -> None:
         if self._is_cross_site_fetch() or not self._check_loopback_origin(require_origin=True):
             self._send_json(403, {"error": "Cross-origin or non-JSON POST request forbidden"})
@@ -775,8 +948,46 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
             self._handle_post_needs_you_resolve(data)
         elif parsed.path == "/api/sse-ticket":
             self._handle_post_sse_ticket()
+        elif parsed.path == "/api/restart":
+            self._handle_post_restart()
         else:
             self._send_json(404, {"error": "Unknown POST endpoint"})
+
+
+def _perform_managed_restart(srv: Any) -> None:
+    import subprocess
+
+    port = int(srv.server_address[1])
+    rig_dir = Path(srv.rig_dir)
+    state_file = Path(srv.control_token_file)
+    fed_rigs = tuple(getattr(srv, "federate_rigs", ()) or ())
+    srv.shutdown()
+    srv.server_close()
+    exe = Path(sys.executable)
+    if os.name == "nt" and exe.with_name("pythonw.exe").is_file():
+        exe = exe.with_name("pythonw.exe")
+    cmd = [
+        str(exe), "-m", "stigmerig.ui_server",
+        "--port", str(port),
+        "--rig-dir", str(rig_dir),
+        "--control-token-file", str(state_file),
+    ]
+    for fed in fed_rigs:
+        cmd.extend(["--federate", str(fed)])
+    src_root = str(Path(__file__).resolve().parent.parent)
+    env = dict(os.environ)
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{src_root}{os.pathsep}{existing_pp}" if existing_pp else src_root
+    with open(rig_dir / "ui.log", "a", encoding="utf-8") as log_fh:
+        kwargs: dict[str, Any] = {
+            "cwd": str(rig_dir.parent), "env": env,
+            "stdin": subprocess.DEVNULL, "stdout": log_fh, "stderr": log_fh, "close_fds": True,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = 0x08000000 | 0x00000008 | 0x00000200
+        else:
+            kwargs["start_new_session"] = True
+        subprocess.Popen(cmd, **kwargs)
 
 
 class StigmeRigUIServer(socketserver.ThreadingTCPServer):
@@ -806,6 +1017,9 @@ class StigmeRigUIServer(socketserver.ThreadingTCPServer):
         self.federate_rigs: tuple[Path, ...] = tuple(Path(p).resolve() for p in raw_fed)
         self.csrf_token = csrf_token if csrf_token is not None else secrets.token_urlsafe(24)
         self.control_token = control_token if control_token is not None else secrets.token_urlsafe(24)
+        self.control_token_file: Optional[Path] = None
+        self.server_build_id = compute_code_build_id()
+        self._code_check_cache: dict[str, Any] = {}
         self._sse_tickets: dict[str, float] = {}
         self._sse_ticket_lock = threading.Lock()
         self.started_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -840,6 +1054,7 @@ def create_ui_server(
     hooks: Optional[ServerHooks] = None,
     control_token: Optional[str] = None,
     federate_rigs: Sequence[Path] = (),
+    control_token_file: Optional[Path] = None,
 ) -> StigmeRigUIServer:
     """Create a bound loopback StigmeRigUIServer instance."""
     eff_hooks = hooks
@@ -849,13 +1064,15 @@ def create_ui_server(
         base = hooks if hooks is not None else ServerHooks()
         merged = tuple(Path(p).resolve() for p in (*base.federate_rigs, *federate_rigs))
         eff_hooks = replace(base, federate_rigs=merged)
-    return StigmeRigUIServer(
+    srv = StigmeRigUIServer(
         ("127.0.0.1", int(port)),
         StigmeRigUIHandler,
         rig_dir=rig_dir,
         hooks=eff_hooks,
         control_token=control_token,
     )
+    srv.control_token_file = Path(control_token_file).resolve() if control_token_file else None
+    return srv
 
 
 def run_ui_server(
@@ -865,6 +1082,7 @@ def run_ui_server(
     hooks: Optional[ServerHooks] = None,
     control_token: Optional[str] = None,
     federate_rigs: Sequence[Path] = (),
+    control_token_file: Optional[Path] = None,
 ) -> None:
     """Serve StigmeRig Kanban UI forever on 127.0.0.1."""
     with create_ui_server(
@@ -873,6 +1091,7 @@ def run_ui_server(
         hooks=hooks,
         control_token=control_token,
         federate_rigs=federate_rigs,
+        control_token_file=control_token_file,
     ) as httpd:
         bound_port = httpd.server_address[1]
         try:
@@ -915,6 +1134,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         port=args.port,
         control_token=_read_control_token(args.control_token_file),
         federate_rigs=fed_rigs,
+        control_token_file=Path(args.control_token_file) if args.control_token_file else None,
     )
     return 0
 

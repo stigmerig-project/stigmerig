@@ -1469,6 +1469,63 @@ def load_budget_envelope(rig_dir: Path, *, fail_closed: bool = False) -> Optiona
     )
 
 
+def _zero_resource_meter(budget_status: str) -> Dict[str, Any]:
+    return {
+        "total_tokens": 0,
+        "cache_hit_ratio": None,
+        "cost_usd": 0.0,
+        "duration_ms": 0,
+        "budget_status": budget_status,
+    }
+
+
+def _resolve_meter_budget_status(rig_dir: Path, total_tokens: int, cost_usd: float) -> str:
+    try:
+        envelope = load_budget_envelope(rig_dir, fail_closed=True)
+    except (OSError, ValueError):
+        return "error"
+    if envelope is None:
+        return "unconfigured"
+    from stigmerig.rules import evaluate_budget_envelope
+
+    return str(evaluate_budget_envelope(total_tokens, cost_usd, envelope).status)
+
+
+def query_resource_meter_ro(rig_dir: Path) -> Dict[str, Any]:
+    """Read-only stateless rollup of task_usage and budget status (zero stigmerig.db import)."""
+    import sqlite3
+
+    target_rig = Path(rig_dir)
+    queue_path = target_rig / "queue.db"
+    if not queue_path.is_file():
+        return _zero_resource_meter("unconfigured")
+    sql = (
+        "SELECT COALESCE(SUM(tokens_in), 0), COALESCE(SUM(tokens_out), 0), "
+        "COALESCE(SUM(cost_usd), 0.0), COALESCE(SUM(duration_ms), 0) FROM task_usage"
+    )
+    try:
+        conn = sqlite3.connect(f"{queue_path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)
+        try:
+            row = conn.execute(sql).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.OperationalError as exc:
+        return _zero_resource_meter("unconfigured" if "no such table" in str(exc).lower() else "error")
+    except (OSError, sqlite3.Error):
+        return _zero_resource_meter("error")
+    t_in, t_out, cost, dur = row if row is not None else (0, 0, 0.0, 0)
+    total_tokens = int(t_in or 0) + int(t_out or 0)
+    cost_usd = round(float(cost or 0.0), 6)
+    duration_ms = int(dur or 0)
+    return {
+        "total_tokens": total_tokens,
+        "cache_hit_ratio": None,
+        "cost_usd": cost_usd,
+        "duration_ms": duration_ms,
+        "budget_status": _resolve_meter_budget_status(target_rig, total_tokens, cost_usd),
+    }
+
+
 POLICY_TEMPLATES: Dict[str, Dict[str, Any]] = {
     "solo": {"enforce_code_health": True},
     "team": {

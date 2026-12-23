@@ -377,3 +377,201 @@ def test_build_telemetry_summary_includes_token_usage_totals(tmp_path: Path) -> 
     without_audit = build_telemetry_summary(rig.rig_dir)
     assert without_audit["audit_chain_ok"] is None
     assert without_audit["token_usage"] == with_audit["token_usage"]
+
+
+def test_query_resource_meter_ro_configured_and_populated(tmp_path: Path) -> None:
+    """query_resource_meter_ro aggregates task_usage and evaluates rig.json budget thresholds."""
+    from stigmerig.db_helpers import query_resource_meter_ro
+
+    rig_dir = tmp_path / ".stigmerig"
+    rig_dir.mkdir(parents=True)
+    (rig_dir / "rig.json").write_text(
+        json.dumps({"budgets": {"max_tokens": 1000, "max_usd": 1.0, "warn_ratio": 0.4}}),
+        encoding="utf-8",
+    )
+    with contextlib.closing(sqlite3.connect(rig_dir / "queue.db")) as conn:
+        with conn:
+            conn.execute(
+                """
+                CREATE TABLE task_usage (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id TEXT NOT NULL,
+                    stage TEXT NOT NULL,
+                    model TEXT,
+                    tokens_in INTEGER NOT NULL DEFAULT 0,
+                    tokens_out INTEGER NOT NULL DEFAULT 0,
+                    cost_usd REAL,
+                    duration_ms INTEGER,
+                    agent TEXT,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO task_usage (task_id, stage, model, tokens_in, tokens_out, cost_usd, duration_ms, agent, created_at)
+                VALUES ('TSK-1', 'review', 'm1', 100, 50, 0.05, 1200, 'a1', '2026-01-01T00:00:00Z'),
+                       ('TSK-2', 'done', 'm2', 200, 150, 0.10, 800, 'a2', '2026-01-01T00:01:00Z')
+                """
+            )
+
+    meter = query_resource_meter_ro(rig_dir)
+    assert set(meter.keys()) == {"total_tokens", "cache_hit_ratio", "cost_usd", "duration_ms", "budget_status"}
+    assert meter["total_tokens"] == 500
+    assert meter["cache_hit_ratio"] is None
+    assert meter["cost_usd"] == pytest.approx(0.15)
+    assert meter["duration_ms"] == 2000
+    assert meter["budget_status"] == "downgrade"
+
+
+def test_query_resource_meter_ro_unconfigured_and_empty(tmp_path: Path) -> None:
+    """query_resource_meter_ro handles empty task_usage (COALESCE NULL safety) and unconfigured budgets."""
+    from stigmerig.db_helpers import query_resource_meter_ro
+
+    rig_dir = tmp_path / ".stigmerig"
+    rig_dir.mkdir(parents=True)
+    (rig_dir / "rig.json").write_text(json.dumps({}), encoding="utf-8")
+    with contextlib.closing(sqlite3.connect(rig_dir / "queue.db")) as conn:
+        with conn:
+            conn.execute(
+                """
+                CREATE TABLE task_usage (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id TEXT NOT NULL,
+                    stage TEXT NOT NULL,
+                    model TEXT,
+                    tokens_in INTEGER NOT NULL DEFAULT 0,
+                    tokens_out INTEGER NOT NULL DEFAULT 0,
+                    cost_usd REAL,
+                    duration_ms INTEGER,
+                    agent TEXT,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+
+    assert query_resource_meter_ro(rig_dir) == {
+        "total_tokens": 0,
+        "cache_hit_ratio": None,
+        "cost_usd": 0.0,
+        "duration_ms": 0,
+        "budget_status": "unconfigured",
+    }
+
+
+def test_query_resource_meter_ro_missing_db_or_table(tmp_path: Path) -> None:
+    """query_resource_meter_ro returns zeroed unconfigured dict when queue.db or task_usage is missing."""
+    from stigmerig.db_helpers import query_resource_meter_ro
+
+    expected = {
+        "total_tokens": 0,
+        "cache_hit_ratio": None,
+        "cost_usd": 0.0,
+        "duration_ms": 0,
+        "budget_status": "unconfigured",
+    }
+
+    missing_db_rig = tmp_path / "missing_db" / ".stigmerig"
+    missing_db_rig.mkdir(parents=True)
+    assert query_resource_meter_ro(missing_db_rig) == expected
+    assert not (missing_db_rig / "queue.db").exists()
+
+    missing_table_rig = tmp_path / "missing_table" / ".stigmerig"
+    missing_table_rig.mkdir(parents=True)
+    with contextlib.closing(sqlite3.connect(missing_table_rig / "queue.db")) as conn:
+        with conn:
+            conn.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY)")
+    assert query_resource_meter_ro(missing_table_rig) == expected
+
+
+def test_query_resource_meter_ro_corrupt_db_returns_error(tmp_path: Path) -> None:
+    """query_resource_meter_ro returns zeroed counts with budget_status='error' on corrupt queue.db."""
+    from stigmerig.db_helpers import query_resource_meter_ro
+
+    rig_dir = tmp_path / ".stigmerig"
+    rig_dir.mkdir(parents=True)
+    (rig_dir / "queue.db").write_bytes(b"not a sqlite database")
+
+    assert query_resource_meter_ro(rig_dir) == {
+        "total_tokens": 0,
+        "cache_hit_ratio": None,
+        "cost_usd": 0.0,
+        "duration_ms": 0,
+        "budget_status": "error",
+    }
+
+
+def test_refocus_json_includes_resource_meter_and_no_telemetry_import(tmp_path: Path) -> None:
+    """CLI refocus --no-git --json includes resource_meter without importing stigmerig.telemetry."""
+    import subprocess
+
+    rig_dir = tmp_path / ".stigmerig"
+    rig = StigmeRigDB(rig_dir=rig_dir)
+    rig.init_rig(scaffold_icm=False)
+    rig.create_task("TASK-101", "Active task for refocus meter")
+    rig.record_task_usage(
+        "TASK-101",
+        "review",
+        {"tokens_in": 120, "tokens_out": 80, "cost_usd": 0.025, "duration_ms": 650, "agent": "builder-1"},
+    )
+
+    argv = ["--rig-dir", str(rig_dir), "refocus", "--no-git", "--json"]
+    probe_code = (
+        f"import json, sys; sys.path.insert(0, {str(SRC_DIR)!r}); "
+        "import stigmerig.cli as cli; "
+        f"rc = cli.main({argv!r}); "
+        "print('__PROBE__=' + json.dumps({'rc': rc, 'telemetry_imported': 'stigmerig.telemetry' in sys.modules}))"
+    )
+    proc = subprocess.run([sys.executable, "-B", "-c", probe_code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+
+    probe_line = next((ln for ln in proc.stdout.splitlines() if ln.startswith("__PROBE__=")), "")
+    assert probe_line, f"Missing probe marker: stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    probe_meta = json.loads(probe_line.split("=", 1)[1])
+    assert probe_meta["rc"] == 0
+    assert probe_meta["telemetry_imported"] is False
+
+    json_text = "\n".join(ln for ln in proc.stdout.splitlines() if not ln.startswith("__PROBE__="))
+    payload = json.loads(json_text)
+    assert "resource_meter" in payload
+    meter = payload["resource_meter"]
+    assert set(meter.keys()) == {"total_tokens", "cache_hit_ratio", "cost_usd", "duration_ms", "budget_status"}
+    assert meter["total_tokens"] == 200
+    assert meter["cache_hit_ratio"] is None
+    assert meter["cost_usd"] == pytest.approx(0.025)
+    assert meter["duration_ms"] == 650
+
+
+def test_refocus_text_respects_15_line_cap_and_keeps_meter_line(tmp_path: Path) -> None:
+    """CLI refocus --no-git keeps total output <= 15 lines with Meter as the final line."""
+    import time
+
+    rig_dir = tmp_path / ".stigmerig"
+    rig = StigmeRigDB(rig_dir=rig_dir)
+    rig.init_rig(scaffold_icm=False)
+    for idx in range(1, 19):
+        rig.create_task(f"TSK-{idx:03d}", f"Active task {idx}")
+    rig.record_task_usage(
+        "TASK-001",
+        "review",
+        {"tokens_in": 300, "tokens_out": 100, "cost_usd": 0.04, "duration_ms": 900, "agent": "builder-1"},
+    )
+
+    t0 = time.perf_counter()
+    rc, out = _run_cli(["--rig-dir", str(rig_dir), "refocus", "--no-git", "--limit", "20"])
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    assert rc == 0
+    assert elapsed_ms < 5000.0
+    lines = out.splitlines()
+    assert 1 <= len(lines) <= 15
+    assert lines[-1].startswith("Meter: ")
+    assert "tok |" in lines[-1]
+    assert "cache n/a" in lines[-1]
+    assert "budget=" in lines[-1]
+
+    rc_default, out_default = _run_cli(["--rig-dir", str(rig_dir), "refocus", "--no-git"])
+    assert rc_default == 0
+    default_lines = out_default.splitlines()
+    assert 1 <= len(default_lines) <= 15
+    assert default_lines[-1].startswith("Meter: ")
