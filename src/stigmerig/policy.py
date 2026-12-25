@@ -23,6 +23,13 @@ from stigmerig.db_helpers import (
     open_sqlite_readonly,
     validate_team_slug,
 )
+from stigmerig.policy_tiers import (
+    DEFERRED_POLICY_TIERS,
+    SUPPORTED_POLICY_TIERS,
+    build_solo_tier_patch,
+    validate_policy_tier_field,
+    verify_worm_triggers_intact,
+)
 from stigmerig.traps_config import (
     _default_rig_config,
     _merge_legacy_rig_config,
@@ -56,6 +63,7 @@ _EXTRA_TOP_KEYS: frozenset[str] = frozenset({
     "repo_id",
     "versioning",
     "ci",
+    "policy_tier",
 })
 _SECTION_ALLOWED_KEYS: Mapping[str, frozenset[str]] = {
     "traps": frozenset({"registry_path"}),
@@ -594,6 +602,7 @@ def _check_policy_lock_file(rig_dir: Path, issues: List[Dict[str, str]]) -> None
 def _validate_raw_policy_dict(raw: Dict[str, Any], rig_dir: Path) -> List[Dict[str, str]]:
     issues: List[Dict[str, str]] = []
     _check_unknown_keys(raw, issues)
+    issues.extend(validate_policy_tier_field(raw))
     _check_core_config_sections(raw, rig_dir, issues)
     _check_budgets_section(raw, issues)
     _check_teams_section(raw, issues)
@@ -961,6 +970,9 @@ _POLICY_EXPLANATIONS: Mapping[str, Mapping[str, str]] = {
     "skills_version_drift": {"title": "Skill version drift", "severity": "WARN", "explanation": "Installed skill stamps differ from the package version (flagged under --strict).", "fix_command": "stigmerig install --pack all --sync"},
     "versioning_invalid_field": {"title": "Invalid versioning policy field", "severity": "FAIL", "explanation": "One or more fields under rig.json versioning violate schema, format, or template rules.", "fix_command": "stigmerig policy check --json"},
     "versioning_unsafe_target": {"title": "Unsafe versioning path", "severity": "FAIL", "explanation": "A versioning target path or changelog_path is absolute, drive-qualified, or escapes the repository root.", "fix_command": "Use repo-relative paths without '..' under rig.json versioning."},
+    "invalid_policy_tier": {"title": "Invalid policy_tier value", "severity": "FAIL", "explanation": "policy_tier must be either 'solo' or 'team'.", "fix_command": "stigmerig policy tier solo"},
+    "deferred_policy_tier": {"title": "Deferred enterprise policy tier", "severity": "FAIL", "explanation": "Enterprise policy tier is deferred post-v1.0 (docs/ROADMAP_V1.md:55,102).", "fix_command": "stigmerig policy tier team --dry-run --json"},
+    "worm_triggers_missing": {"title": "WORM audit triggers missing or unreadable", "severity": "FAIL", "explanation": "audit.db is missing one or more required WORM immutability triggers or could not be read.", "fix_command": "stigmerig audit verify --json"},
 }
 
 
@@ -1214,6 +1226,11 @@ def add_policy_parser(subparsers: Any) -> None:
     p_mig.add_argument("--apply", action="store_true", default=False, help="Write validated rig.json changes (default is dry-run preview)")
     p_mig.add_argument("--backup", action="store_true", default=False, help="Write rig.json.bak atomically before replacing rig.json")
     p_mig.add_argument("--json", action="store_true", default=False, help="Emit structured JSON report")
+    p_tier = pol_sub.add_parser("tier", help="Graduate rig.json policy_tier (solo or team; enterprise deferred post-v1.0)")
+    p_tier.add_argument("tier", type=str, help="Target policy tier: solo or team")
+    p_tier.add_argument("--dry-run", action="store_true", default=False, help="Preview tier change without writing disk")
+    p_tier.add_argument("--backup", action="store_true", default=False, help="Write rig.json.bak atomically before replacing rig.json")
+    p_tier.add_argument("--json", action="store_true", default=False, help="Emit structured JSON report")
 
 
 def format_policy_explain_list_text(result: Mapping[str, Any]) -> str:
@@ -1378,7 +1395,13 @@ def _parse_migration_teams(teams: Sequence[str]) -> List[str]:
     return cleaned or ["default"]
 
 
-def _build_rbac_migration_merged(existing: Mapping[str, Any], target_profile: str, team_list: List[str]) -> Dict[str, Any]:
+def _build_rbac_migration_merged(
+    existing: Mapping[str, Any],
+    target_profile: str,
+    team_list: List[str],
+    *,
+    policy_tier: Optional[str] = None,
+) -> Dict[str, Any]:
     merged = merge_rig_profile_dict(existing, target_profile)
     if "allowed_teams" not in existing:
         merged["allowed_teams"] = list(team_list)
@@ -1389,6 +1412,8 @@ def _build_rbac_migration_merged(existing: Mapping[str, Any], target_profile: st
     if "roles" not in mcp_existing:
         mcp_merged["roles"] = {k: list(v) for k, v in _STARTER_TEAM_ROLES.items()}
     merged["mcp"] = mcp_merged
+    if policy_tier is not None:
+        merged["policy_tier"] = policy_tier
     return merged
 
 
@@ -1407,6 +1432,8 @@ def _prepare_rbac_migration(
     target_profile: str,
     teams: Sequence[str],
     include_witness_anchor: bool,
+    *,
+    policy_tier: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], Optional[Tuple[Dict[str, Any], Dict[str, Any], bool, Optional[str]]]]:
     target = str(target_profile or "team").strip().lower()
     if target not in ("team", "enterprise"):
@@ -1417,7 +1444,7 @@ def _prepare_rbac_migration(
     if err_code is not None or existing is None:
         return {"ok": False, "exit_code": 2, "dry_run": True, "error": err_code or "invalid_rig_json"}, None
     try:
-        merged = _build_rbac_migration_merged(existing, target, team_list)
+        merged = _build_rbac_migration_merged(existing, target, team_list, policy_tier=policy_tier)
     except RecursionError:
         return {"ok": False, "exit_code": 2, "dry_run": True, "error": "invalid_rig_json"}, None
     patch = _build_migration_patch(target, team_list)
@@ -1481,9 +1508,16 @@ def migrate_rig_rbac(
     include_witness_anchor: bool = False,
     apply: bool = False,
     backup: bool = False,
+    **opts: Any,
 ) -> Dict[str, Any]:
     """Preview or atomically apply solo-to-team RBAC migration with pre-flight checks."""
-    preview, ctx = _prepare_rbac_migration(rig_dir, target_profile, teams, include_witness_anchor)
+    unknown = set(opts) - {"policy_tier"}
+    if unknown:
+        raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(unknown))}")
+    policy_tier = opts.get("policy_tier")
+    preview, ctx = _prepare_rbac_migration(
+        rig_dir, target_profile, teams, include_witness_anchor, policy_tier=policy_tier,
+    )
     if not apply or not preview.get("ok") or ctx is None:
         return preview
     existing, merged, had_existing, pre_sha = ctx
@@ -1507,9 +1541,97 @@ def format_policy_migrate_text(result: Mapping[str, Any]) -> str:
     return "\n".join(result.get("cowan_summary") or ())
 
 
+def _format_policy_tier_text(result: Mapping[str, Any]) -> str:
+    """Render concise Cowan-bounded (<= 4 line) policy tier verdict."""
+    if not result.get("ok"):
+        return f"Policy Tier: FAIL ({result.get('error', 'policy_tier_failed')}, exit={result.get('exit_code', 1)})"
+    mode = "dry-run" if result.get("dry_run") else "applied"
+    lines = [
+        f"Policy Tier: {result.get('target_tier')} ({mode}, db_migration=False, worm_intact={result.get('worm_triggers_intact')})",
+    ]
+    if result.get("backup_written"):
+        lines.append("Backup: rig.json.bak written")
+    return "\n".join(lines)
+
+
+def _emit_policy_tier(result: Dict[str, Any], as_json: bool) -> int:
+    print(json.dumps(result, indent=2) if as_json else _format_policy_tier_text(result))
+    return int(result["exit_code"])
+
+
+def _tier_error(code: str, exit_code: int, target_tier: str, message: str) -> Dict[str, Any]:
+    return {
+        "ok": False,
+        "exit_code": exit_code,
+        "error": code,
+        "target_tier": target_tier,
+        "message": message,
+        "db_migration_required": False,
+    }
+
+
+def _apply_solo_tier(
+    rig_dir: Path,
+    existing: Dict[str, Any],
+    pre_ctx: Tuple[bool, bool, Optional[str]],
+    dry_run: bool,
+) -> Dict[str, Any]:
+    had_existing, backup, pre_sha = pre_ctx
+    merged = build_solo_tier_patch(existing)
+    if dry_run:
+        return {
+            "ok": True, "exit_code": 0, "target_tier": "solo", "dry_run": True,
+            "applied": False, "db_migration_required": False, "worm_triggers_intact": True,
+        }
+    commit_res = _commit_rig_policy(rig_dir, existing, merged, (had_existing, backup, pre_sha))
+    post_ok, post_missing = verify_worm_triggers_intact(rig_dir)
+    out = {
+        **commit_res, "target_tier": "solo", "dry_run": False,
+        "db_migration_required": False, "worm_triggers_intact": post_ok,
+    }
+    if not post_ok:
+        out.update({"ok": False, "exit_code": 2, "error": "worm_triggers_missing", "missing_triggers": post_missing})
+    return out
+
+
+def _run_policy_tier(args: Any, rig_dir: Path) -> int:
+    as_json = bool(getattr(args, "json", False))
+    target = str(getattr(args, "tier", "") or "").strip().lower()
+    if target in DEFERRED_POLICY_TIERS:
+        return _emit_policy_tier(_tier_error("deferred_policy_tier", 1, target, f"policy_tier '{target}' is deferred post-v1.0 (docs/ROADMAP_V1.md:55,102)."), as_json)
+    if target not in SUPPORTED_POLICY_TIERS:
+        return _emit_policy_tier(_tier_error("invalid_policy_tier", 1, target, f"Unsupported policy_tier '{target}'; expected 'solo' or 'team'."), as_json)
+    existing, had_existing, pre_sha, err_code = _load_existing_rig(rig_dir)
+    if err_code is not None or existing is None or not had_existing:
+        return _emit_policy_tier(_tier_error(err_code or "missing_rig_json", 2, target, "No existing rig.json found in rig directory."), as_json)
+    worm_ok, missing = verify_worm_triggers_intact(rig_dir)
+    if not worm_ok:
+        res = _tier_error("worm_triggers_missing", 2, target, f"WORM trigger check failed: {', '.join(missing)}")
+        res["worm_triggers_intact"] = False
+        return _emit_policy_tier(res, as_json)
+    lock_issues: List[Dict[str, str]] = []
+    _check_policy_lock_file(rig_dir, lock_issues)
+    if any(i.get("level") == "FAIL" for i in lock_issues):
+        res = _tier_error("invalid_policy_lock", 1, target, "policy.lock.json validation failed.")
+        res["issues"] = lock_issues
+        return _emit_policy_tier(res, as_json)
+    dry_run = bool(getattr(args, "dry_run", False))
+    backup = bool(getattr(args, "backup", False))
+    if target == "solo":
+        return _emit_policy_tier(_apply_solo_tier(rig_dir, existing, (had_existing, backup, pre_sha), dry_run), as_json)
+    res = migrate_rig_rbac(rig_dir, target_profile="team", teams=("default",), apply=not dry_run, backup=backup, policy_tier="team")
+    post_ok, post_missing = verify_worm_triggers_intact(rig_dir) if not dry_run else (True, [])
+    res.update({"target_tier": "team", "db_migration_required": False, "worm_triggers_intact": post_ok})
+    if not post_ok:
+        res.update({"ok": False, "exit_code": 2, "error": "worm_triggers_missing", "missing_triggers": post_missing})
+    return _emit_policy_tier(res, as_json)
+
+
 def run_policy_command(args: Any, rig_dir: Path) -> int:
-    """Execute `stigmerig policy check|diff|apply|explain|simulate|migrate` and return exit code (0/1/2)."""
+    """Execute `stigmerig policy check|diff|apply|explain|simulate|migrate|tier` and return exit code (0/1/2)."""
     sub = getattr(args, "subcommand", "check")
+    if sub == "tier":
+        return _run_policy_tier(args, rig_dir)
     if sub == "explain":
         return _run_policy_explain(args)
     if sub == "simulate":

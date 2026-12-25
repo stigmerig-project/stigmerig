@@ -3,6 +3,22 @@
 All notable public changes to StigmeRig are documented in this file.
 This project uses Semantic Versioning and keeps zero runtime dependencies (`dependencies = []`).
 
+## [0.17.0] - 2026-12-25
+
+### Added
+
+- **One-Command Client Compiler (`client_compiler.py`, `skills_installer.py`):** Added declarative adapter compilation from `capabilities.py` targeting active operator clients (`Claude Code`, `Gemini/Antigravity`, `Hermes`, `Cursor`) plus generic `SEP-1865 MCP` with fail-closed airgap exclusions.
+- **Pure-Leaf Policy Tiers (`policy_tiers.py`, `policy.py`):** Added declarative `solo` to `team` policy tier graduation without database migration or WORM disruption, keeping SQLite audit triggers and Personal Airgap Sentinel always-on.
+- **Snapshot & Tier Test Suites (`tests/test_client_compiler_snapshots.py`, `tests/test_policy_tiers.py`):** Added deterministic snapshot contract tests for compiled client outputs and policy tier graduation tests.
+
+### Changed
+
+- **Solo Init & Guide Integration (`cli.py`, `guide.py`, `policy.py`):** Wired client compiler CLI commands, policy tier facade, zero-knob solo `init` defaults, and updated `explain` surface counts (`41` to `44`).
+
+### Fixed
+
+- **Lazy `sqlite3` Import (`policy_tiers.py`):** Deferred `sqlite3` import to keep the pure policy-tier leaf module lightweight.
+
 ## [0.16.0] - 2026-12-24
 
 ### Added

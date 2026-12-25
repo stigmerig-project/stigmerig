@@ -1287,7 +1287,13 @@ def _finalize_init_rig(args: argparse.Namespace, rig: Any) -> int:
         sync_icm=getattr(args, "sync_icm", False),
         profile=profile,
     )
-    print(f"Initialized StigmeRig in {rig.rig_dir}" + (f" (profile={profile})" if profile else ""))
+    if profile is None:
+        from stigmerig.policy_tiers import format_solo_init_chunks
+
+        for line in format_solo_init_chunks(rig.rig_dir, hint):
+            print(line)
+        return 0
+    print(f"Initialized StigmeRig in {rig.rig_dir} (profile={profile})")
     if hint:
         print(hint)
     if not (rig.rig_dir / "traps.json").exists():

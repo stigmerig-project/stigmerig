@@ -568,6 +568,8 @@ def add_install_parser(subparsers: Any) -> argparse.ArgumentParser:
     p_inst.add_argument("--with-ui-autostart", action="store_true", help="Opt-in: manage SessionStart UI autostart hooks")
     p_inst.add_argument("--with-mcp-plugin", action="store_true", help="Opt-in: manage Antigravity MCP companion plugin")
     p_inst.add_argument("--mcp-role", default=None, help="Explicit STIGMERIG_MCP_ROLE written to plugin mcp_config.json")
+    p_inst.add_argument("--target", default=None, help="Compiled client target (claude, antigravity, gemini, hermes, cursor, sep1865, mcp, all)")
+    p_inst.add_argument("--verify", action="store_true", help="Verify on-disk compiled client configs against fresh IR compilation")
     p_inst.add_argument("--force", action="store_true", help="Allow overwriting or removing locally modified skills")
     p_inst.add_argument("--json", action="store_true", help="Emit JSON output")
     return p_inst
@@ -634,12 +636,79 @@ def _run_mcp_plugin_action(args: argparse.Namespace, root: Path, res: Dict[str, 
     res.setdefault("results", []).extend(items)
 
 
+def _print_compiled_install_text(res: Dict[str, Any]) -> None:
+    targets = ", ".join(res.get("targets") or ())
+    results = res.get("results") or []
+    counts: Dict[str, int] = {}
+    for row in results:
+        key = str(row.get("status", "unknown"))
+        counts[key] = counts.get(key, 0) + 1
+    summary = ", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "none"
+    print(f"[{'PASS' if res.get('ok') else 'FAIL'}] stigmerig install --target ({res.get('mode')}: {targets})")
+    print(f"Airgap: {'ok' if res.get('airgap_ok') else 'blocked'} | Results: {summary}")
+    if not res.get("ok") and results:
+        first_err = next((r.get("error") for r in results if r.get("error")), None)
+        if first_err:
+            print(f"Error: {first_err}")
+
+
+def _run_compiled_target_dispatch(args: argparse.Namespace, root: Path) -> int:
+    """Handle `stigmerig install --target ...` with early-return isolation."""
+    conflicts = [
+        flag for flag, attr in (
+            ("--with-ui-autostart", "with_ui_autostart"),
+            ("--with-mcp-plugin", "with_mcp_plugin"),
+            ("--check", "check"),
+            ("--sync", "sync"),
+            ("--uninstall", "uninstall"),
+        ) if getattr(args, attr, False)
+    ]
+    if conflicts:
+        msg = f"Cannot combine --target with: {', '.join(conflicts)}"
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": "conflicting_install_flags", "conflicts": conflicts, "message": msg}, indent=2))
+        else:
+            print(f"[ERROR] {msg}", file=sys.stderr)
+        return 1
+    from stigmerig.client_compiler import DeferredTargetError, run_compiled_install
+
+    dry_run = bool(getattr(args, "dry_run", False) or not getattr(args, "apply", False))
+    try:
+        res = run_compiled_install(
+            root,
+            target=str(args.target),
+            scope=str(getattr(args, "scope", "project")),
+            dry_run=dry_run,
+            verify=bool(getattr(args, "verify", False)),
+            mcp_role=getattr(args, "mcp_role", None),
+        )
+    except DeferredTargetError as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "code": exc.code, "error": exc.code, "message": str(exc)}, indent=2))
+        else:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+    except (ValueError, OSError) as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=2))
+    else:
+        _print_compiled_install_text(res)
+    return 0 if res.get("ok") else 1
+
+
 def run_install_command(args: argparse.Namespace) -> int:
     """Execute `stigmerig install` safely without initializing databases."""
     root = Path(getattr(args, "root", ".")).resolve()
     if not root.is_dir():
         print(f"[ERROR] Root directory does not exist: {root}", file=sys.stderr)
         return 1
+    if getattr(args, "target", None) is not None:
+        return _run_compiled_target_dispatch(args, root)
     try:
         if getattr(args, "check", False):
             res = check_installed_skills(root, pack=args.pack, harness=args.harness, scope=args.scope)

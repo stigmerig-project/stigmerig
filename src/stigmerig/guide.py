@@ -30,11 +30,11 @@ GUIDE_TOPICS: Dict[str, Dict[str, Any]] = {
         "json_keys": ["tier", "topic", "commands", "policy"],
     },
     "install": {
-        "summary": "Scan clients and install or sync skills.",
-        "commands": ["stigmerig install", "stigmerig install --pack all --apply", "stigmerig install --check"],
-        "flags": ["--pack", "--harness", "--scope", "--root", "--dry-run", "--apply", "--sync", "--check", "--uninstall", "--with-ui-autostart", "--with-mcp-plugin", "--mcp-role", "--force", "--json"],
-        "exit_codes": {"0": "Preview or operation succeeded", "1": "Drift, local modification, or unsafe path"},
-        "json_keys": ["ok", "mode", "detected", "actions", "skills"],
+        "summary": "Scan clients, install skills, or compile active client configs (--target/--verify).",
+        "commands": ["stigmerig install", "stigmerig install --pack all --apply", "stigmerig install --check", "stigmerig install --target all --dry-run --json", "stigmerig install --target all --verify --json"],
+        "flags": ["--pack", "--harness", "--target", "--verify", "--scope", "--root", "--dry-run", "--apply", "--sync", "--check", "--uninstall", "--with-ui-autostart", "--with-mcp-plugin", "--mcp-role", "--force", "--json"],
+        "exit_codes": {"0": "Preview or operation succeeded", "1": "Drift, deferred target, flag conflict, or unsafe path"},
+        "json_keys": ["ok", "mode", "detected", "actions", "skills", "targets", "airgap_ok", "results"],
     },
     "task": {
         "summary": "Create, list, claim, review, approve, or close tasks.",
@@ -140,11 +140,11 @@ GUIDE_TOPICS: Dict[str, Dict[str, Any]] = {
         "json_keys": ["ok", "mode", "scanned_files", "gates", "policy", "high_friction_matches", "violations", "next_action", "valid_red", "runner", "path", "reason", "next_command"],
     },
     "policy": {
-        "summary": "Validate, preview, explain, simulate, migrate, or safely apply rig.json policy profiles for CI.",
-        "commands": ["stigmerig policy check", "stigmerig policy check --strict --json", "stigmerig policy explain --list --json", "stigmerig policy explain <code> --json", "stigmerig policy simulate --role <r> --tool <t> --scope <s> --json", "stigmerig policy diff --profile enterprise --json", "stigmerig policy apply --profile team --dry-run --backup --json", "stigmerig policy migrate --to team --teams default --json"],
+        "summary": "Validate, preview, explain, simulate, migrate, graduate policy tier, or apply rig.json profiles.",
+        "commands": ["stigmerig policy check", "stigmerig policy check --strict --json", "stigmerig policy explain --list --json", "stigmerig policy explain <code> --json", "stigmerig policy simulate --role <r> --tool <t> --scope <s> --json", "stigmerig policy diff --profile enterprise --json", "stigmerig policy apply --profile team --dry-run --backup --json", "stigmerig policy migrate --to team --teams default --json", "stigmerig policy tier team --dry-run --json"],
         "flags": ["--rig-dir", "--profile", "--to", "--teams", "--witness-anchor", "--apply", "--dry-run", "--backup", "--list", "--strict", "--role", "--tool", "--scope", "--tags", "--fan-in", "--json"],
-        "exit_codes": {"0": "Policy check, explain, simulate allow, diff, migrate, or apply passed (warnings allowed unless --strict)", "1": "Policy violation, warning with --strict, simulate deny, unknown code, or coherence failure", "2": "Missing, symlinked, unreadable, or malformed rig.json, invalid --fan-in, airgap violation, or unreadable precedents"},
-        "json_keys": ["ok", "exit_code", "status", "strict", "rig_json", "issues", "summary", "code", "codes", "count", "title", "explanation", "fix_command", "current_profile_guess", "target_profile", "additions", "changes", "policy_warnings_after", "dry_run", "applied", "backup_written", "rolled_back", "allowed", "deciding_layer", "reason_code", "layers", "cowan_summary", "next_command"],
+        "exit_codes": {"0": "Policy check, explain, simulate allow, diff, migrate, tier, or apply passed (warnings allowed unless --strict)", "1": "Policy violation, deferred tier, warning with --strict, simulate deny, unknown code, or coherence failure", "2": "Missing, symlinked, unreadable, or malformed rig.json, missing WORM triggers, invalid --fan-in, airgap violation, or unreadable precedents"},
+        "json_keys": ["ok", "exit_code", "status", "strict", "rig_json", "issues", "summary", "code", "codes", "count", "title", "explanation", "fix_command", "current_profile_guess", "target_profile", "target_tier", "db_migration_required", "worm_triggers_intact", "additions", "changes", "policy_warnings_after", "dry_run", "applied", "backup_written", "rolled_back", "allowed", "deciding_layer", "reason_code", "layers", "cowan_summary", "next_command"],
     },
     "ui": {
         "summary": "Manage loopback Kanban UI server, SessionStart autostart, and read-only /api/doctor, /api/nist-report, /api/policy & /api/bundle endpoints.",
@@ -225,8 +225,11 @@ def _load_guide_policy(rig_dir: Optional[Path | str]) -> Dict[str, Any]:
     tags = cfg.get("high_friction_tags")
     norm_tags = sorted(str(t).strip().lower() for t in tags) if isinstance(tags, list) else []
     norm_globs = _parse_high_friction_globs(cfg.get("high_friction_globs"))
+    from stigmerig.policy_tiers import resolve_policy_tier
+
     return {
         "rig_dir": str(resolved),
+        "policy_tier": resolve_policy_tier(cfg),
         "plans_dir": cfg.get("plans_dir", "docs/plans"),
         "retros_dir": cfg.get("retros_dir", ".stigmerig/retros"),
         "plan_review": {"independence_mode": mode},
