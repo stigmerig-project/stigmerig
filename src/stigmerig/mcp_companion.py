@@ -7,6 +7,11 @@ import json
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
+from stigmerig.capabilities import (
+    COMPANION_APP_URI,
+    COMPANION_CAPABILITIES,
+    to_mcp_tool_schema,
+)
 from stigmerig.db import _is_link_or_junction
 from stigmerig.ui_actions import (
     _dir_has_sentinel_ci_local,
@@ -16,97 +21,10 @@ from stigmerig.ui_actions import (
 )
 from stigmerig.ui_federation import open_readonly_sqlite
 
-COMPANION_APP_URI = "ui://stigmerig/companion.html"
 COMPANION_APP_MIME = "text/html;profile=mcp-app"
 
-COMPANION_TOOL_SPECS: dict[str, dict[str, Any]] = {
-    "open_stigmerig_companion": {
-        "name": "open_stigmerig_companion",
-        "title": "StigmeRig Companion",
-        "description": "Open the interactive StigmeRig companion panel.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "rig_dir": {"type": "string", "description": "Repo-relative .stigmerig directory"},
-                "view": {"type": "string", "enum": ["needs", "press"]},
-                "repo": {"type": "string"},
-            },
-            "additionalProperties": False,
-        },
-        "_meta": {
-            "ui": {
-                "resourceUri": COMPANION_APP_URI,
-                "visibility": ["model", "app"],
-            },
-            "com.google.antigravity/ui": {
-                "entrypoints": [
-                    {"type": "aux_pane", "title": "StigmeRig"},
-                    {"type": "global", "title": "StigmeRig"},
-                ]
-            },
-        },
-    },
-    "companion_state": {
-        "name": "companion_state",
-        "description": "Read-only companion snapshot (Needs You, summary, projects).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "rig_dir": {"type": "string"},
-                "repo": {"type": "string"},
-                "ensure_ui": {"type": "boolean"},
-                "open_browser": {"type": "boolean"},
-                "restart_if_stale": {"type": "boolean"},
-            },
-            "additionalProperties": False,
-        },
-        "_meta": {"ui": {"visibility": ["app"]}},
-    },
-    "companion_resolve": {
-        "name": "companion_resolve",
-        "description": "Resolve a Needs You item while preserving WORM Done and SoD guards.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "rig_dir": {"type": "string"},
-                "task_id": {"type": "string"},
-                "disposition": {"type": "string"},
-                "rationale": {"type": "string"},
-            },
-            "required": ["task_id", "disposition", "rationale"],
-            "additionalProperties": False,
-        },
-        "_meta": {"ui": {"visibility": ["app"]}},
-    },
-    "companion_get_context": {
-        "name": "companion_get_context",
-        "description": "Read task Context.md safely inside the tasks directory.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "rig_dir": {"type": "string"},
-                "task_id": {"type": "string"},
-            },
-            "required": ["task_id"],
-            "additionalProperties": False,
-        },
-        "_meta": {"ui": {"visibility": ["app"]}},
-    },
-    "companion_press": {
-        "name": "companion_press",
-        "description": "Read-only 3-tier Press digest payload for companion reader.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "rig_dir": {"type": "string"},
-                "scope": {"type": "string", "enum": ["front_page", "journal", "post"]},
-                "id": {"type": "string"},
-            },
-            "required": ["scope"],
-            "additionalProperties": False,
-        },
-        "_meta": {"ui": {"visibility": ["app"]}},
-    },
+COMPANION_TOOL_SPECS: dict[str, dict[str, Any]] = {  # @remove-when v0.18.0
+    spec.name: to_mcp_tool_schema(spec) for spec in COMPANION_CAPABILITIES
 }
 
 

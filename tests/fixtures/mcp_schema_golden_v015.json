@@ -1,0 +1,1383 @@
+{
+  "version": "0.15.0",
+  "full": [
+    {
+      "name": "stigmerig_guide",
+      "description": "Inspect StigmeRig L1 capability guide or topic reference.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "tier": {
+            "type": "string",
+            "description": "Guide tier (L1)"
+          },
+          "topic": {
+            "type": "string",
+            "description": "Optional guide topic"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "stigmerig_plan_phases",
+      "description": "Parse markdown plan phases and completion counts.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "plan": {
+            "type": "string",
+            "description": "Repo-relative markdown plan path"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "plan"
+        ]
+      }
+    },
+    {
+      "name": "stigmerig_plan_advance",
+      "description": "Seed tasks for the next rolling-wave phase from a plan.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "epic": {
+            "type": "string",
+            "description": "Parent epic task ID"
+          },
+          "plan": {
+            "type": "string",
+            "description": "Repo-relative markdown plan path"
+          },
+          "phase": {
+            "type": "string",
+            "description": "Optional explicit phase ID"
+          },
+          "author": {
+            "type": "string",
+            "description": "Author attribution"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "description": "Preview without mutating queue"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "epic",
+          "plan"
+        ]
+      }
+    },
+    {
+      "name": "stigmerig_task_create",
+      "description": "Create a task or epic in the StigmeRig queue.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "id": {
+            "type": "string",
+            "description": "Unique task ID"
+          },
+          "title": {
+            "type": "string",
+            "description": "Task title"
+          },
+          "parent": {
+            "type": "string",
+            "description": "Optional parent epic ID"
+          },
+          "tags": {
+            "type": "string",
+            "description": "Comma-separated tags"
+          },
+          "author": {
+            "type": "string",
+            "description": "Author name"
+          },
+          "archetype": {
+            "type": "string",
+            "description": "Assigned archetype"
+          },
+          "priority": {
+            "type": "integer",
+            "description": "Integer priority"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "title"
+        ]
+      }
+    },
+    {
+      "name": "stigmerig_task_list",
+      "description": "List tasks in the StigmeRig queue with optional filters.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "status": {
+            "type": "string",
+            "description": "Optional status filter"
+          },
+          "parent": {
+            "type": "string",
+            "description": "Optional parent ID filter"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "stigmerig_task_get",
+      "description": "Retrieve full details for a single task ID.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "id": {
+            "type": "string",
+            "description": "Task ID"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "id"
+        ]
+      }
+    },
+    {
+      "name": "stigmerig_task_claim",
+      "description": "Acquire an atomic CAS lease on a task.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "id": {
+            "type": "string",
+            "description": "Task ID"
+          },
+          "agent": {
+            "type": "string",
+            "description": "Claiming agent"
+          },
+          "ttl": {
+            "type": "integer",
+            "description": "Lease TTL seconds"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "agent"
+        ]
+      }
+    },
+    {
+      "name": "stigmerig_task_review",
+      "description": "Submit a claimed task for independent review.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "id": {
+            "type": "string",
+            "description": "Task ID"
+          },
+          "agent": {
+            "type": "string",
+            "description": "Submitting agent"
+          },
+          "summary": {
+            "type": "string",
+            "description": "Change and verification summary"
+          },
+          "verification_cmd": {
+            "type": "string",
+            "description": "Verification command run"
+          },
+          "evidence": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ],
+            "description": "Repo-relative evidence file path(s)"
+          },
+          "touched": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ],
+            "description": "Repo-relative touched file path(s)"
+          },
+          "check_code_health": {
+            "type": "boolean",
+            "description": "Enforce code-health diff ratchet"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "agent",
+          "summary"
+        ]
+      }
+    },
+    {
+      "name": "stigmerig_task_approve",
+      "description": "Approve a task in review as an independent verifier.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "id": {
+            "type": "string",
+            "description": "Task ID"
+          },
+          "verifier": {
+            "type": "string",
+            "description": "Independent verifier"
+          },
+          "evidence": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ],
+            "description": "Repo-relative evidence file path(s)"
+          },
+          "touched": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ],
+            "description": "Repo-relative touched file path(s)"
+          },
+          "follow_up": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ],
+            "description": "Follow-up task title(s)"
+          },
+          "check_code_health": {
+            "type": "boolean",
+            "description": "Enforce code-health diff ratchet"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "verifier"
+        ]
+      }
+    },
+    {
+      "name": "stigmerig_task_done",
+      "description": "Complete a task with optional verifier and evidence receipts.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "id": {
+            "type": "string",
+            "description": "Task ID"
+          },
+          "agent": {
+            "type": "string",
+            "description": "Implementing agent"
+          },
+          "verifier": {
+            "type": "string",
+            "description": "Independent verifier"
+          },
+          "evidence": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ],
+            "description": "Repo-relative evidence file path(s)"
+          },
+          "follow_up": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ],
+            "description": "Follow-up task title(s)"
+          },
+          "touched": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ],
+            "description": "Repo-relative touched file path(s)"
+          },
+          "check_code_health": {
+            "type": "boolean",
+            "description": "Enforce code-health diff ratchet"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "agent"
+        ]
+      }
+    },
+    {
+      "name": "stigmerig_task_fail",
+      "description": "Mark a task as blocked or failed with a reason.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "id": {
+            "type": "string",
+            "description": "Task ID"
+          },
+          "agent": {
+            "type": "string",
+            "description": "Reporting agent"
+          },
+          "reason": {
+            "type": "string",
+            "description": "Blocker reason"
+          },
+          "friction": {
+            "type": "string",
+            "description": "Optional friction note"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "agent",
+          "reason"
+        ]
+      }
+    },
+    {
+      "name": "stigmerig_task_cancel",
+      "description": "Cancel a task atomically (terminal status) with an audit reason.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "id": {
+            "type": "string",
+            "description": "Task ID"
+          },
+          "agent": {
+            "type": "string",
+            "description": "Reporting agent"
+          },
+          "reason": {
+            "type": "string",
+            "description": "Cancellation reason"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "agent",
+          "reason"
+        ]
+      }
+    },
+    {
+      "name": "stigmerig_task_defer",
+      "description": "Defer a task back to todo with the deferred tag and an audit reason.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "id": {
+            "type": "string",
+            "description": "Task ID"
+          },
+          "agent": {
+            "type": "string",
+            "description": "Reporting agent"
+          },
+          "reason": {
+            "type": "string",
+            "description": "Deferral reason"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "agent",
+          "reason"
+        ]
+      }
+    },
+    {
+      "name": "stigmerig_audit_log",
+      "description": "Append a WORM SHA-256 audit log entry.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "task": {
+            "type": "string",
+            "description": "Task ID"
+          },
+          "action": {
+            "type": "string",
+            "description": "Action label"
+          },
+          "agent": {
+            "type": "string",
+            "description": "Acting agent"
+          },
+          "status": {
+            "type": "string",
+            "description": "Verification status"
+          },
+          "payload": {
+            "type": "string",
+            "description": "Optional payload"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "task",
+          "action",
+          "agent",
+          "status"
+        ]
+      }
+    },
+    {
+      "name": "stigmerig_board_sync",
+      "description": "Synchronize read-only Task_Board.md from SQLite queue.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "stigmerig_secrets_scan",
+      "description": "Scan repo paths, staged files, or git history for secrets.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "staged": {
+            "type": "boolean",
+            "description": "Scan git staged files"
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Repo-relative path(s) to scan"
+          },
+          "git_history": {
+            "type": "integer",
+            "description": "Recent commits to scan"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "stigmerig_traps_scan",
+      "description": "Scan source files against active trap invariants.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "registry": {
+            "type": "string",
+            "description": "Repo-relative trap registry JSON"
+          },
+          "include_candidates": {
+            "type": "boolean",
+            "description": "Include candidate traps"
+          },
+          "baseline": {
+            "type": "string",
+            "description": "Repo-relative baseline JSON"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "stigmerig_traps_verify_receipt",
+      "description": "Validate a Hunter-Verifier AppSec receipt JSON file.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "file": {
+            "type": "string",
+            "description": "Repo-relative receipt JSON file"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "file"
+        ]
+      }
+    },
+    {
+      "name": "stigmerig_health_diff",
+      "description": "Audit monotonic code health across a git diff.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "base": {
+            "type": "string",
+            "description": "Base git ref"
+          },
+          "target": {
+            "type": "string",
+            "description": "Optional target git ref"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "stigmerig_needs_you",
+      "description": "List tasks awaiting human escalation or review verification (read-only).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "status": {
+            "type": "string",
+            "description": "Filter status (waiting_human, blocked, or review)"
+          },
+          "parent": {
+            "type": "string",
+            "description": "Optional parent epic ID"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "stigmerig_press",
+      "description": "Render three-tier Post, Journal, or Front Page progress digest (read-only).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "scope": {
+            "type": "string",
+            "description": "Digest tier (front_page, journal, post)"
+          },
+          "id": {
+            "type": "string",
+            "description": "Optional epic or task ID"
+          },
+          "format": {
+            "type": "string",
+            "description": "Output format (json or markdown)"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "stigmerig_pushback_check",
+      "description": "Run deterministic preflight pushback tripwires on repo-relative paths (read-only).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "paths": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ],
+            "description": "Repo-relative paths to check"
+          },
+          "task": {
+            "type": "string",
+            "description": "Optional task ID"
+          },
+          "new_subsystem": {
+            "type": "boolean",
+            "description": "Flag new subsystem creation"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "paths"
+        ]
+      }
+    },
+    {
+      "name": "stigmerig_escalation_check",
+      "description": "Check effective escalation band, CODEOWNERS owners, and fan-in drift (read-only).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "scope": {
+            "type": "string",
+            "description": "Repo-relative scope path"
+          },
+          "decision_class": {
+            "type": "string",
+            "description": "Optional decision class"
+          },
+          "tags": {
+            "type": "string",
+            "description": "Comma-separated task tags"
+          },
+          "fan_in": {
+            "type": "integer",
+            "description": "Optional fan-in count override"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "scope"
+        ]
+      }
+    },
+    {
+      "name": "stigmerig_doctor",
+      "description": "Run read-only 4-chunk health triage with optional skill drift and strict mode.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "check_skills": {
+            "type": "boolean",
+            "description": "Include read-only installed skill drift and version check"
+          },
+          "strict": {
+            "type": "boolean",
+            "description": "Fail on warnings as well as critical issues"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "stigmerig_policy_check",
+      "description": "Validate rig.json policy schema and coherence fail-closed (read-only).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "strict": {
+            "type": "boolean",
+            "description": "Fail on warnings as well as policy violations"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "stigmerig_policy_diff",
+      "description": "Preview additive rig.json policy profile upgrades (solo|team|enterprise) fail-closed (read-only).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "profile": {
+            "type": "string",
+            "enum": [
+              "solo",
+              "team",
+              "enterprise"
+            ],
+            "description": "Target profile to preview (solo, team, or enterprise)"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "profile"
+        ]
+      }
+    },
+    {
+      "name": "stigmerig_audit_summary",
+      "description": "Emit compact read-only audit digest without raw payloads.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "min_entries": {
+            "type": "integer",
+            "description": "Minimum verified audit entries required (anti-truncation floor)"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "stigmerig_audit_verify",
+      "description": "Verify WORM audit SHA-256 chain integrity, optional Merkle witness receipt, and entry floor (read-only).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "witness": {
+            "type": "string",
+            "description": "Optional repo-relative witness JSON receipt path to verify alongside audit.db"
+          },
+          "min_entries": {
+            "type": "integer",
+            "description": "Minimum verified audit entries required (anti-truncation floor)"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "stigmerig_nist_report",
+      "description": "Export read-only NIST AI / SP 800-218A / CAISI report with optional control assertions.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "require_control": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ],
+            "description": "Required control ID(s) that must have status 'met'"
+          },
+          "strict": {
+            "type": "boolean",
+            "description": "Fail closed (exit 1) if any control is not 'met'"
+          },
+          "min_entries": {
+            "type": "integer",
+            "description": "Minimum verified audit entries required (anti-truncation floor)"
+          },
+          "format": {
+            "type": "string",
+            "description": "Output format (json or markdown)"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "stigmerig_telemetry_budget",
+      "description": "Evaluate recorded token and USD spend against rig.json budgets (read-only).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "strict": {
+            "type": "boolean",
+            "description": "Fail (exit 1) on budget warning/downgrade while preserving exit 2 on halt"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "stigmerig_telemetry_rbac",
+      "description": "Summarize aggregate MCP RBAC allow/deny counters without database writes (read-only).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "strict": {
+            "type": "boolean",
+            "description": "Fail (exit 1) when recorded deny count > 0"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "stigmerig_telemetry_bundle",
+      "description": "Export redacted governance evidence bundle/manifest or verify saved bundles offline (read-only).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "manifest": {
+            "type": "boolean",
+            "description": "Emit compact deterministic integrity manifest instead of full bundle"
+          },
+          "verify_manifest": {
+            "type": "string",
+            "description": "Repo-relative governance bundle manifest JSON file to verify"
+          },
+          "verify_bundle": {
+            "type": "string",
+            "description": "Repo-relative saved governance bundle JSON file to verify offline"
+          },
+          "min_entries": {
+            "type": "integer",
+            "description": "Minimum verified audit entries required (requires verify_bundle or verify_manifest)"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "stigmerig_telemetry_otel",
+      "description": "Export read-only OpenTelemetry GenAI and optional governance spans without file writes.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "include_governance": {
+            "type": "boolean",
+            "description": "Include read-only stigmerig.mcp_rbac and stigmerig.audit_chain governance spans"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "stigmerig_telemetry_bands",
+      "description": "Evaluate Western Electric statistical control bands across task metrics without writes (read-only).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "stigmerig_telemetry_metrics",
+      "description": "Export task duration, Anti-DMV ratios, wave topology, control bands, budget, and RBAC metrics (read-only).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "stigmerig_telemetry_friction",
+      "description": "Export active post-ship agent friction notes without archiving or disk writes (read-only).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory (default .stigmerig)"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum recent active friction entries to return (default 100)"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "open_stigmerig_companion",
+      "title": "StigmeRig Companion",
+      "description": "Open the interactive StigmeRig companion panel.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string",
+            "description": "Repo-relative .stigmerig directory"
+          },
+          "view": {
+            "type": "string",
+            "enum": [
+              "needs",
+              "press"
+            ]
+          },
+          "repo": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "_meta": {
+        "ui": {
+          "resourceUri": "ui://stigmerig/companion.html",
+          "visibility": [
+            "model",
+            "app"
+          ]
+        },
+        "com.google.antigravity/ui": {
+          "entrypoints": [
+            {
+              "type": "aux_pane",
+              "title": "StigmeRig"
+            },
+            {
+              "type": "global",
+              "title": "StigmeRig"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "companion_state",
+      "description": "Read-only companion snapshot (Needs You, summary, projects).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "ensure_ui": {
+            "type": "boolean"
+          },
+          "open_browser": {
+            "type": "boolean"
+          },
+          "restart_if_stale": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "_meta": {
+        "ui": {
+          "visibility": [
+            "app"
+          ]
+        }
+      }
+    },
+    {
+      "name": "companion_resolve",
+      "description": "Resolve a Needs You item while preserving WORM Done and SoD guards.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string"
+          },
+          "task_id": {
+            "type": "string"
+          },
+          "disposition": {
+            "type": "string"
+          },
+          "rationale": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id",
+          "disposition",
+          "rationale"
+        ],
+        "additionalProperties": false
+      },
+      "_meta": {
+        "ui": {
+          "visibility": [
+            "app"
+          ]
+        }
+      }
+    },
+    {
+      "name": "companion_get_context",
+      "description": "Read task Context.md safely inside the tasks directory.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string"
+          },
+          "task_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id"
+        ],
+        "additionalProperties": false
+      },
+      "_meta": {
+        "ui": {
+          "visibility": [
+            "app"
+          ]
+        }
+      }
+    },
+    {
+      "name": "companion_press",
+      "description": "Read-only 3-tier Press digest payload for companion reader.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rig_dir": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "front_page",
+              "journal",
+              "post"
+            ]
+          },
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope"
+        ],
+        "additionalProperties": false
+      },
+      "_meta": {
+        "ui": {
+          "visibility": [
+            "app"
+          ]
+        }
+      }
+    }
+  ],
+  "compact": [
+    {
+      "name": "stigmerig_discover",
+      "description": "Route discovery and policy inspection actions (guide, doctor, policy_check, policy_diff).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "guide",
+              "doctor",
+              "policy_check",
+              "policy_diff"
+            ],
+            "description": "Underlying StigmeRig action to execute."
+          },
+          "rig_dir": {
+            "type": "string",
+            "description": "Optional repo-relative .stigmerig directory."
+          },
+          "args": {
+            "type": "object",
+            "description": "Arguments forwarded verbatim to the target action."
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "stigmerig_task",
+      "description": "Route task, plan, and board lifecycle actions.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "task_create",
+              "task_list",
+              "task_get",
+              "task_claim",
+              "task_review",
+              "task_approve",
+              "task_done",
+              "task_fail",
+              "task_cancel",
+              "task_defer",
+              "plan_phases",
+              "plan_advance",
+              "board_sync"
+            ],
+            "description": "Underlying StigmeRig action to execute."
+          },
+          "rig_dir": {
+            "type": "string",
+            "description": "Optional repo-relative .stigmerig directory."
+          },
+          "args": {
+            "type": "object",
+            "description": "Arguments forwarded verbatim to the target action."
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "stigmerig_gate",
+      "description": "Route security, trap, health, pushback, and escalation gate actions.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "secrets_scan",
+              "traps_scan",
+              "traps_verify_receipt",
+              "health_diff",
+              "pushback_check",
+              "escalation_check"
+            ],
+            "description": "Underlying StigmeRig action to execute."
+          },
+          "rig_dir": {
+            "type": "string",
+            "description": "Optional repo-relative .stigmerig directory."
+          },
+          "args": {
+            "type": "object",
+            "description": "Arguments forwarded verbatim to the target action."
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "stigmerig_oversight",
+      "description": "Route oversight, digest, audit, NIST, and telemetry actions.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "needs_you",
+              "press",
+              "audit_log",
+              "audit_verify",
+              "audit_summary",
+              "nist_report",
+              "telemetry_budget",
+              "telemetry_rbac",
+              "telemetry_bundle",
+              "telemetry_otel",
+              "telemetry_bands",
+              "telemetry_metrics",
+              "telemetry_friction"
+            ],
+            "description": "Underlying StigmeRig action to execute."
+          },
+          "rig_dir": {
+            "type": "string",
+            "description": "Optional repo-relative .stigmerig directory."
+          },
+          "args": {
+            "type": "object",
+            "description": "Arguments forwarded verbatim to the target action."
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

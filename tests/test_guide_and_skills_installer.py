@@ -315,3 +315,45 @@ def test_uninstall_ui_autostart_preserves_existing_hooks(
     capsys.readouterr()
     assert json.loads(ag_hooks.read_text(encoding="utf-8")) == existing_ag
     assert json.loads(cl_hooks.read_text(encoding="utf-8")) == existing_cl
+
+
+def test_guide_high_friction_globs_defaults_normalization_and_validation(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """guide --json defaults, normalizes, and validates high_friction_globs from rig.json."""
+    rig_dir = tmp_path / ".stigmerig"
+    _write_json(rig_dir / "rig.json", {})
+
+    assert cli.main(["--rig-dir", str(rig_dir), "guide", "--json"]) == 0
+    default_payload = json.loads(capsys.readouterr().out)
+    assert default_payload["policy"]["high_friction_globs"] == []
+
+    _write_json(
+        rig_dir / "rig.json",
+        {"high_friction_globs": [" src/auth/** ", "contracts/*.json  "]},
+    )
+    assert cli.main(["--rig-dir", str(rig_dir), "guide", "--json"]) == 0
+    norm_payload = json.loads(capsys.readouterr().out)
+    assert norm_payload["policy"]["high_friction_globs"] == ["src/auth/**", "contracts/*.json"]
+
+    expected_msg = r"^Invalid high_friction_globs in rig\.json: must be a list of strings$"
+    for bad_value in ("src/**", ["src/**", 123]):
+        _write_json(rig_dir / "rig.json", {"high_friction_globs": bad_value})
+        with pytest.raises(ValueError, match=expected_msg):
+            render_guide(rig_dir=rig_dir, as_json=True)
+
+
+def test_guide_json_capabilities_and_l1_strict_token_budget(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """guide --json emits capability counts and L1 markdown stays <= 250 tokens."""
+    rig_dir = tmp_path / ".stigmerig"
+    _write_json(rig_dir / "rig.json", {})
+
+    assert cli.main(["--rig-dir", str(rig_dir), "guide", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["policy"]["capabilities"] == {"core": 36, "compact": 4, "companion": 5}
+
+    l1_text = render_guide(rig_dir=rig_dir, tier="L1", as_json=False)
+    assert estimate_text_tokens(l1_text)["estimated_tokens_composite"] <= 250
+

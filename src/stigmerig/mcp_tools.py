@@ -7,6 +7,14 @@ from pathlib import Path
 import sys
 from typing import Any, Mapping, Optional
 
+from stigmerig.capabilities import (
+    CORE_CAPABILITIES,
+    CapabilitySpec,
+    to_compact_descriptions,
+    to_compact_router_map,
+    to_mcp_tool_schema,
+)
+
 FORBIDDEN_FLAGS: frozenset[str] = frozenset(
     {
         "--allow-self-approval",
@@ -36,55 +44,78 @@ class ToolSpec:
     pass_session_id: bool = False
 
 
-def _schema(props: dict[str, dict[str, Any]], required: tuple[str, ...] = ()) -> dict[str, Any]:
-    """Build a JSON Schema object that always includes optional repo-relative rig_dir."""
-    full_props: dict[str, dict[str, Any]] = {
-        "rig_dir": {"type": "string", "description": "Repo-relative .stigmerig directory (default .stigmerig)"},
-        **props,
-    }
-    schema: dict[str, Any] = {"type": "object", "properties": full_props, "additionalProperties": False}
-    if required:
-        schema["required"] = list(required)
-    return schema
+_CLI_META: dict[str, dict[str, Any]] = {
+    "stigmerig_guide": {"json_flag": True},
+    "stigmerig_plan_phases": {"path_fields": ("plan",), "json_flag": True},
+    "stigmerig_plan_advance": {"path_fields": ("plan",), "json_flag": True},
+    "stigmerig_task_claim": {"json_flag": True},
+    "stigmerig_task_review": {
+        "repeatable": ("evidence", "touched"),
+        "list_path_fields": ("evidence", "touched"),
+    },
+    "stigmerig_task_approve": {
+        "repeatable": ("evidence", "touched", "follow_up"),
+        "list_path_fields": ("evidence", "touched"),
+        "pass_session_id": True,
+    },
+    "stigmerig_task_done": {
+        "repeatable": ("evidence", "touched", "follow_up"),
+        "list_path_fields": ("evidence", "touched"),
+        "timeout_sec": 60,
+        "pass_session_id": True,
+    },
+    "stigmerig_task_cancel": {"json_flag": True},
+    "stigmerig_task_defer": {"json_flag": True},
+    "stigmerig_secrets_scan": {
+        "multi_value": ("paths",),
+        "list_path_fields": ("paths",),
+        "json_flag": True,
+    },
+    "stigmerig_traps_scan": {
+        "path_fields": ("registry", "baseline"),
+        "json_flag": True,
+    },
+    "stigmerig_traps_verify_receipt": {"path_fields": ("file",), "json_flag": True},
+    "stigmerig_health_diff": {"json_flag": True, "timeout_sec": 60},
+    "stigmerig_needs_you": {"json_flag": True},
+    "stigmerig_pushback_check": {
+        "multi_value": ("paths",),
+        "list_path_fields": ("paths",),
+        "json_flag": True,
+    },
+    "stigmerig_escalation_check": {"json_flag": True},
+    "stigmerig_doctor": {"json_flag": True},
+    "stigmerig_policy_check": {"json_flag": True},
+    "stigmerig_policy_diff": {"json_flag": True},
+    "stigmerig_audit_summary": {"json_flag": True},
+    "stigmerig_audit_verify": {"path_fields": ("witness",), "json_flag": True},
+    "stigmerig_nist_report": {"repeatable": ("require_control",)},
+    "stigmerig_telemetry_budget": {"json_flag": True},
+    "stigmerig_telemetry_rbac": {"json_flag": True},
+    "stigmerig_telemetry_bundle": {
+        "path_fields": ("verify_manifest", "verify_bundle"),
+        "json_flag": True,
+    },
+    "stigmerig_telemetry_bands": {"json_flag": True},
+    "stigmerig_telemetry_metrics": {"json_flag": True},
+    "stigmerig_telemetry_friction": {"json_flag": True},
+}
 
 
-def _str_prop(desc: str) -> dict[str, Any]:
-    return {"type": "string", "description": desc}
-
-
-def _int_prop(desc: str) -> dict[str, Any]:
-    return {"type": "integer", "description": desc}
-
-
-def _bool_prop(desc: str) -> dict[str, Any]:
-    return {"type": "boolean", "description": desc}
-
-
-def _str_or_list_prop(desc: str) -> dict[str, Any]:
-    return {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "description": desc}
-
-
-def _str_list_prop(desc: str) -> dict[str, Any]:
-    return {"type": "array", "items": {"type": "string"}, "description": desc}
-
-
-def _spec(
-    name: str,
-    description: str,
-    subcommand: tuple[str, ...],
-    props: dict[str, dict[str, Any]],
-    flag_map: dict[str, str],
-    **opts: Any,
-) -> ToolSpec:
-    """Construct a ToolSpec while keeping parameter count minimal."""
+def _build_tool_spec(cap: CapabilitySpec) -> ToolSpec:
+    """Derive a ToolSpec from a CapabilitySpec and per-tool CLI dispatch metadata."""
+    opts = _CLI_META.get(cap.name, {})
+    tool_def = to_mcp_tool_schema(cap)
+    flag_map = {p.name: p.cli_flag for p in cap.params if p.cli_flag is not None}
+    bool_flags = frozenset(p.name for p in cap.params if p.json_type == "boolean" and p.cli_flag is not None)
     return ToolSpec(
-        name=name,
-        description=description,
-        subcommand=subcommand,
-        input_schema=_schema(props, opts.get("required", ())),
+        name=cap.name,
+        description=cap.description,
+        subcommand=cap.cli_verb,
+        input_schema=tool_def["inputSchema"],
         flag_map=flag_map,
         repeatable_flags=frozenset(opts.get("repeatable", ())),
-        bool_flags=frozenset(opts.get("bool_fields", ())),
+        bool_flags=bool_flags,
         path_fields=frozenset(opts.get("path_fields", ())),
         list_path_fields=frozenset(opts.get("list_path_fields", ())),
         multi_value_flags=frozenset(opts.get("multi_value", ())),
@@ -94,506 +125,13 @@ def _spec(
     )
 
 
-_SPECS: tuple[ToolSpec, ...] = (
-    _spec(
-        "stigmerig_guide",
-        "Inspect StigmeRig L1 capability guide or topic reference.",
-        ("guide",),
-        {"tier": _str_prop("Guide tier (L1)"), "topic": _str_prop("Optional guide topic")},
-        {"tier": "--tier", "topic": "--topic"},
-        json_flag=True,
-    ),
-    _spec(
-        "stigmerig_plan_phases",
-        "Parse markdown plan phases and completion counts.",
-        ("plan", "phases"),
-        {"plan": _str_prop("Repo-relative markdown plan path")},
-        {"plan": "--plan"},
-        required=("plan",),
-        path_fields=("plan",),
-        json_flag=True,
-    ),
-    _spec(
-        "stigmerig_plan_advance",
-        "Seed tasks for the next rolling-wave phase from a plan.",
-        ("plan", "advance"),
-        {
-            "epic": _str_prop("Parent epic task ID"),
-            "plan": _str_prop("Repo-relative markdown plan path"),
-            "phase": _str_prop("Optional explicit phase ID"),
-            "author": _str_prop("Author attribution"),
-            "dry_run": _bool_prop("Preview without mutating queue"),
-        },
-        {"epic": "--epic", "plan": "--plan", "phase": "--phase", "author": "--author", "dry_run": "--dry-run"},
-        required=("epic", "plan"),
-        bool_fields=("dry_run",),
-        path_fields=("plan",),
-        json_flag=True,
-    ),
-    _spec(
-        "stigmerig_task_create",
-        "Create a task or epic in the StigmeRig queue.",
-        ("task", "create"),
-        {
-            "id": _str_prop("Unique task ID"),
-            "title": _str_prop("Task title"),
-            "parent": _str_prop("Optional parent epic ID"),
-            "tags": _str_prop("Comma-separated tags"),
-            "author": _str_prop("Author name"),
-            "archetype": _str_prop("Assigned archetype"),
-            "priority": _int_prop("Integer priority"),
-        },
-        {
-            "id": "--id",
-            "title": "--title",
-            "parent": "--parent",
-            "tags": "--tags",
-            "author": "--author",
-            "archetype": "--archetype",
-            "priority": "--priority",
-        },
-        required=("id", "title"),
-    ),
-    _spec(
-        "stigmerig_task_list",
-        "List tasks in the StigmeRig queue with optional filters.",
-        ("task", "list"),
-        {"status": _str_prop("Optional status filter"), "parent": _str_prop("Optional parent ID filter")},
-        {"status": "--status", "parent": "--parent"},
-    ),
-    _spec(
-        "stigmerig_task_get",
-        "Retrieve full details for a single task ID.",
-        ("task", "get"),
-        {"id": _str_prop("Task ID")},
-        {"id": "--id"},
-        required=("id",),
-    ),
-    _spec(
-        "stigmerig_task_claim",
-        "Acquire an atomic CAS lease on a task.",
-        ("task", "claim"),
-        {"id": _str_prop("Task ID"), "agent": _str_prop("Claiming agent"), "ttl": _int_prop("Lease TTL seconds")},
-        {"id": "--id", "agent": "--agent", "ttl": "--ttl"},
-        required=("id", "agent"),
-        json_flag=True,
-    ),
-    _spec(
-        "stigmerig_task_review",
-        "Submit a claimed task for independent review.",
-        ("task", "review"),
-        {
-            "id": _str_prop("Task ID"),
-            "agent": _str_prop("Submitting agent"),
-            "summary": _str_prop("Change and verification summary"),
-            "verification_cmd": _str_prop("Verification command run"),
-            "evidence": _str_or_list_prop("Repo-relative evidence file path(s)"),
-            "touched": _str_or_list_prop("Repo-relative touched file path(s)"),
-            "check_code_health": _bool_prop("Enforce code-health diff ratchet"),
-        },
-        {
-            "id": "--id",
-            "agent": "--agent",
-            "summary": "--summary",
-            "verification_cmd": "--verification-cmd",
-            "evidence": "--evidence",
-            "touched": "--touched",
-            "check_code_health": "--check-code-health",
-        },
-        required=("id", "agent", "summary"),
-        repeatable=("evidence", "touched"),
-        bool_fields=("check_code_health",),
-        list_path_fields=("evidence", "touched"),
-    ),
-    _spec(
-        "stigmerig_task_approve",
-        "Approve a task in review as an independent verifier.",
-        ("task", "approve"),
-        {
-            "id": _str_prop("Task ID"),
-            "verifier": _str_prop("Independent verifier"),
-            "evidence": _str_or_list_prop("Repo-relative evidence file path(s)"),
-            "touched": _str_or_list_prop("Repo-relative touched file path(s)"),
-            "follow_up": _str_or_list_prop("Follow-up task title(s)"),
-            "check_code_health": _bool_prop("Enforce code-health diff ratchet"),
-        },
-        {
-            "id": "--id",
-            "verifier": "--verifier",
-            "evidence": "--evidence",
-            "touched": "--touched",
-            "follow_up": "--follow-up",
-            "check_code_health": "--check-code-health",
-        },
-        required=("id", "verifier"),
-        repeatable=("evidence", "touched", "follow_up"),
-        bool_fields=("check_code_health",),
-        list_path_fields=("evidence", "touched"),
-        pass_session_id=True,
-    ),
-    _spec(
-        "stigmerig_task_done",
-        "Complete a task with optional verifier and evidence receipts.",
-        ("task", "done"),
-        {
-            "id": _str_prop("Task ID"),
-            "agent": _str_prop("Implementing agent"),
-            "verifier": _str_prop("Independent verifier"),
-            "evidence": _str_or_list_prop("Repo-relative evidence file path(s)"),
-            "follow_up": _str_or_list_prop("Follow-up task title(s)"),
-            "touched": _str_or_list_prop("Repo-relative touched file path(s)"),
-            "check_code_health": _bool_prop("Enforce code-health diff ratchet"),
-        },
-        {
-            "id": "--id",
-            "agent": "--agent",
-            "verifier": "--verifier",
-            "evidence": "--evidence",
-            "follow_up": "--follow-up",
-            "touched": "--touched",
-            "check_code_health": "--check-code-health",
-        },
-        required=("id", "agent"),
-        repeatable=("evidence", "touched", "follow_up"),
-        bool_fields=("check_code_health",),
-        list_path_fields=("evidence", "touched"),
-        timeout_sec=60,
-        pass_session_id=True,
-    ),
-    _spec(
-        "stigmerig_task_fail",
-        "Mark a task as blocked or failed with a reason.",
-        ("task", "fail"),
-        {
-            "id": _str_prop("Task ID"),
-            "agent": _str_prop("Reporting agent"),
-            "reason": _str_prop("Blocker reason"),
-            "friction": _str_prop("Optional friction note"),
-        },
-        {"id": "--id", "agent": "--agent", "reason": "--reason", "friction": "--friction"},
-        required=("id", "agent", "reason"),
-    ),
-    _spec(
-        "stigmerig_task_cancel",
-        "Cancel a task atomically (terminal status) with an audit reason.",
-        ("task", "cancel"),
-        {
-            "id": _str_prop("Task ID"),
-            "agent": _str_prop("Reporting agent"),
-            "reason": _str_prop("Cancellation reason"),
-        },
-        {"id": "--id", "agent": "--agent", "reason": "--reason"},
-        required=("id", "agent", "reason"),
-        json_flag=True,
-    ),
-    _spec(
-        "stigmerig_task_defer",
-        "Defer a task back to todo with the deferred tag and an audit reason.",
-        ("task", "defer"),
-        {
-            "id": _str_prop("Task ID"),
-            "agent": _str_prop("Reporting agent"),
-            "reason": _str_prop("Deferral reason"),
-        },
-        {"id": "--id", "agent": "--agent", "reason": "--reason"},
-        required=("id", "agent", "reason"),
-        json_flag=True,
-    ),
-    _spec(
-        "stigmerig_audit_log",
-        "Append a WORM SHA-256 audit log entry.",
-        ("audit", "log"),
-        {
-            "task": _str_prop("Task ID"),
-            "action": _str_prop("Action label"),
-            "agent": _str_prop("Acting agent"),
-            "status": _str_prop("Verification status"),
-            "payload": _str_prop("Optional payload"),
-        },
-        {"task": "--task", "action": "--action", "agent": "--agent", "status": "--status", "payload": "--payload"},
-        required=("task", "action", "agent", "status"),
-    ),
-    _spec(
-        "stigmerig_board_sync",
-        "Synchronize read-only Task_Board.md from SQLite queue.",
-        ("board", "sync"),
-        {},
-        {},
-        json_flag=False,
-    ),
-    _spec(
-        "stigmerig_secrets_scan",
-        "Scan repo paths, staged files, or git history for secrets.",
-        ("secrets", "scan"),
-        {
-            "staged": _bool_prop("Scan git staged files"),
-            "paths": _str_list_prop("Repo-relative path(s) to scan"),
-            "git_history": _int_prop("Recent commits to scan"),
-        },
-        {"staged": "--staged", "paths": "--paths", "git_history": "--git-history"},
-        bool_fields=("staged",),
-        multi_value=("paths",),
-        list_path_fields=("paths",),
-        json_flag=True,
-    ),
-    _spec(
-        "stigmerig_traps_scan",
-        "Scan source files against active trap invariants.",
-        ("traps", "scan"),
-        {
-            "registry": _str_prop("Repo-relative trap registry JSON"),
-            "include_candidates": _bool_prop("Include candidate traps"),
-            "baseline": _str_prop("Repo-relative baseline JSON"),
-        },
-        {"registry": "--registry", "include_candidates": "--include-candidates", "baseline": "--baseline"},
-        bool_fields=("include_candidates",),
-        path_fields=("registry", "baseline"),
-        json_flag=True,
-    ),
-    _spec(
-        "stigmerig_traps_verify_receipt",
-        "Validate a Hunter-Verifier AppSec receipt JSON file.",
-        ("traps", "verify-receipt"),
-        {"file": _str_prop("Repo-relative receipt JSON file")},
-        {"file": "--file"},
-        required=("file",),
-        path_fields=("file",),
-        json_flag=True,
-    ),
-    _spec(
-        "stigmerig_health_diff",
-        "Audit monotonic code health across a git diff.",
-        ("health", "diff"),
-        {"base": _str_prop("Base git ref"), "target": _str_prop("Optional target git ref")},
-        {"base": "--base", "target": "--target"},
-        json_flag=True,
-        timeout_sec=60,
-    ),
-    _spec(
-        "stigmerig_needs_you",
-        "List tasks awaiting human escalation or review verification (read-only).",
-        ("task", "list"),
-        {"status": _str_prop("Filter status (waiting_human, blocked, or review)"), "parent": _str_prop("Optional parent epic ID")},
-        {"status": "--status", "parent": "--parent"},
-        json_flag=True,
-    ),
-    _spec(
-        "stigmerig_press",
-        "Render three-tier Post, Journal, or Front Page progress digest (read-only).",
-        ("press",),
-        {"scope": _str_prop("Digest tier (front_page, journal, post)"), "id": _str_prop("Optional epic or task ID"), "format": _str_prop("Output format (json or markdown)")},
-        {"scope": "--scope", "id": "--id", "format": "--format"},
-    ),
-    _spec(
-        "stigmerig_pushback_check",
-        "Run deterministic preflight pushback tripwires on repo-relative paths (read-only).",
-        ("pushback", "check"),
-        {"paths": _str_or_list_prop("Repo-relative paths to check"), "task": _str_prop("Optional task ID"), "new_subsystem": _bool_prop("Flag new subsystem creation")},
-        {"paths": "--paths", "task": "--task", "new_subsystem": "--new-subsystem"},
-        required=("paths",),
-        bool_fields=("new_subsystem",),
-        multi_value=("paths",),
-        list_path_fields=("paths",),
-        json_flag=True,
-    ),
-    _spec(
-        "stigmerig_escalation_check",
-        "Check effective escalation band, CODEOWNERS owners, and fan-in drift (read-only).",
-        ("escalation", "check"),
-        {"scope": _str_prop("Repo-relative scope path"), "decision_class": _str_prop("Optional decision class"), "tags": _str_prop("Comma-separated task tags"), "fan_in": _int_prop("Optional fan-in count override")},
-        {"scope": "--scope", "decision_class": "--decision-class", "tags": "--tags", "fan_in": "--fan-in"},
-        required=("scope",),
-        json_flag=True,
-    ),
-    _spec(
-        "stigmerig_doctor",
-        "Run read-only 4-chunk health triage with optional skill drift and strict mode.",
-        ("doctor",),
-        {"check_skills": _bool_prop("Include read-only installed skill drift and version check"), "strict": _bool_prop("Fail on warnings as well as critical issues")},
-        {"check_skills": "--check-skills", "strict": "--strict"},
-        bool_fields=("check_skills", "strict"),
-        json_flag=True,
-    ),
-    _spec(
-        "stigmerig_policy_check",
-        "Validate rig.json policy schema and coherence fail-closed (read-only).",
-        ("policy", "check"),
-        {"strict": _bool_prop("Fail on warnings as well as policy violations")},
-        {"strict": "--strict"},
-        bool_fields=("strict",),
-        json_flag=True,
-    ),
-    _spec(
-        "stigmerig_policy_diff",
-        "Preview additive rig.json policy profile upgrades (solo|team|enterprise) fail-closed (read-only).",
-        ("policy", "diff"),
-        {"profile": {"type": "string", "enum": ["solo", "team", "enterprise"], "description": "Target profile to preview (solo, team, or enterprise)"}},
-        {"profile": "--profile"},
-        required=("profile",),
-        json_flag=True,
-    ),
-    _spec(
-        "stigmerig_audit_summary",
-        "Emit compact read-only audit digest without raw payloads.",
-        ("audit", "summary"),
-        {"min_entries": _int_prop("Minimum verified audit entries required (anti-truncation floor)")},
-        {"min_entries": "--min-entries"},
-        json_flag=True,
-    ),
-    _spec(
-        "stigmerig_audit_verify",
-        "Verify WORM audit SHA-256 chain integrity, optional Merkle witness receipt, and entry floor (read-only).",
-        ("audit", "verify"),
-        {
-            "witness": _str_prop("Optional repo-relative witness JSON receipt path to verify alongside audit.db"),
-            "min_entries": _int_prop("Minimum verified audit entries required (anti-truncation floor)"),
-        },
-        {"witness": "--witness", "min_entries": "--min-entries"},
-        path_fields=("witness",),
-        json_flag=True,
-    ),
-    _spec(
-        "stigmerig_nist_report",
-        "Export read-only NIST AI / SP 800-218A / CAISI report with optional control assertions.",
-        ("audit", "report"),
-        {
-            "require_control": _str_or_list_prop("Required control ID(s) that must have status 'met'"),
-            "strict": _bool_prop("Fail closed (exit 1) if any control is not 'met'"),
-            "min_entries": _int_prop("Minimum verified audit entries required (anti-truncation floor)"),
-            "format": _str_prop("Output format (json or markdown)"),
-        },
-        {"require_control": "--require-control", "strict": "--strict", "min_entries": "--min-entries", "format": "--format"},
-        bool_fields=("strict",),
-        repeatable=("require_control",),
-        json_flag=False,
-    ),
-    _spec(
-        "stigmerig_telemetry_budget",
-        "Evaluate recorded token and USD spend against rig.json budgets (read-only).",
-        ("telemetry", "budget"),
-        {"strict": _bool_prop("Fail (exit 1) on budget warning/downgrade while preserving exit 2 on halt")},
-        {"strict": "--strict"},
-        bool_fields=("strict",),
-        json_flag=True,
-    ),
-    _spec(
-        "stigmerig_telemetry_rbac",
-        "Summarize aggregate MCP RBAC allow/deny counters without database writes (read-only).",
-        ("telemetry", "rbac"),
-        {"strict": _bool_prop("Fail (exit 1) when recorded deny count > 0")},
-        {"strict": "--strict"},
-        bool_fields=("strict",),
-        json_flag=True,
-    ),
-    _spec(
-        "stigmerig_telemetry_bundle",
-        "Export redacted governance evidence bundle/manifest or verify saved bundles offline (read-only).",
-        ("telemetry", "bundle"),
-        {
-            "manifest": _bool_prop("Emit compact deterministic integrity manifest instead of full bundle"),
-            "verify_manifest": _str_prop("Repo-relative governance bundle manifest JSON file to verify"),
-            "verify_bundle": _str_prop("Repo-relative saved governance bundle JSON file to verify offline"),
-            "min_entries": _int_prop("Minimum verified audit entries required (requires verify_bundle or verify_manifest)"),
-        },
-        {
-            "manifest": "--manifest",
-            "verify_manifest": "--verify-manifest",
-            "verify_bundle": "--verify-bundle",
-            "min_entries": "--min-entries",
-        },
-        bool_fields=("manifest",),
-        path_fields=("verify_manifest", "verify_bundle"),
-        json_flag=True,
-    ),
-    _spec(
-        "stigmerig_telemetry_otel",
-        "Export read-only OpenTelemetry GenAI and optional governance spans without file writes.",
-        ("telemetry", "otel"),
-        {
-            "include_governance": _bool_prop(
-                "Include read-only stigmerig.mcp_rbac and stigmerig.audit_chain governance spans"
-            ),
-        },
-        {"include_governance": "--include-governance"},
-        bool_fields=("include_governance",),
-        json_flag=False,
-    ),
-    _spec(
-        "stigmerig_telemetry_bands",
-        "Evaluate Western Electric statistical control bands across task metrics without writes (read-only).",
-        ("telemetry", "bands"),
-        {},
-        {},
-        json_flag=True,
-    ),
-    _spec(
-        "stigmerig_telemetry_metrics",
-        "Export task duration, Anti-DMV ratios, wave topology, control bands, budget, and RBAC metrics (read-only).",
-        ("telemetry", "metrics"),
-        {},
-        {},
-        json_flag=True,
-    ),
-    _spec(
-        "stigmerig_telemetry_friction",
-        "Export active post-ship agent friction notes without archiving or disk writes (read-only).",
-        ("telemetry", "friction"),
-        {"limit": _int_prop("Maximum recent active friction entries to return (default 100)")},
-        {"limit": "--limit"},
-        json_flag=True,
-    ),
-)
+_SPECS: tuple[ToolSpec, ...] = tuple(_build_tool_spec(cap) for cap in CORE_CAPABILITIES)
 
-TOOL_SPECS: dict[str, ToolSpec] = {spec.name: spec for spec in _SPECS}
+TOOL_SPECS: dict[str, ToolSpec] = {spec.name: spec for spec in _SPECS}  # @remove-when v0.18.0
 
-COMPACT_TOOL_MAP: dict[str, tuple[str, ...]] = {
-    "stigmerig_discover": ("guide", "doctor", "policy_check", "policy_diff"),
-    "stigmerig_task": (
-        "task_create",
-        "task_list",
-        "task_get",
-        "task_claim",
-        "task_review",
-        "task_approve",
-        "task_done",
-        "task_fail",
-        "task_cancel",
-        "task_defer",
-        "plan_phases",
-        "plan_advance",
-        "board_sync",
-    ),
-    "stigmerig_gate": (
-        "secrets_scan",
-        "traps_scan",
-        "traps_verify_receipt",
-        "health_diff",
-        "pushback_check",
-        "escalation_check",
-    ),
-    "stigmerig_oversight": (
-        "needs_you",
-        "press",
-        "audit_log",
-        "audit_verify",
-        "audit_summary",
-        "nist_report",
-        "telemetry_budget",
-        "telemetry_rbac",
-        "telemetry_bundle",
-        "telemetry_otel",
-        "telemetry_bands",
-        "telemetry_metrics",
-        "telemetry_friction",
-    ),
-}
+COMPACT_TOOL_MAP: dict[str, tuple[str, ...]] = to_compact_router_map()
 
-_COMPACT_DESCRIPTIONS: dict[str, str] = {
-    "stigmerig_discover": "Route discovery and policy inspection actions (guide, doctor, policy_check, policy_diff).",
-    "stigmerig_task": "Route task, plan, and board lifecycle actions.",
-    "stigmerig_gate": "Route security, trap, health, pushback, and escalation gate actions.",
-    "stigmerig_oversight": "Route oversight, digest, audit, NIST, and telemetry actions.",
-}
+_COMPACT_DESCRIPTIONS: dict[str, str] = to_compact_descriptions()
 
 
 def resolve_compact_tool_action(router_name: str, action: Any) -> str:
@@ -630,7 +168,7 @@ def list_compact_tool_definitions(
                             "enum": allowed_actions,
                             "description": "Underlying StigmeRig action to execute.",
                         },
-                        "rig_dir": _str_prop("Optional repo-relative .stigmerig directory."),
+                        "rig_dir": {"type": "string", "description": "Optional repo-relative .stigmerig directory."},
                         "args": {
                             "type": "object",
                             "description": "Arguments forwarded verbatim to the target action.",

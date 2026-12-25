@@ -729,7 +729,12 @@ def _check_release_editable_version(repo_root: Path, pyproj_txt: Any = _RELEASE_
     except importlib.metadata.PackageNotFoundError:
         return {"id": "editable_version_parity", "status": "warn", "detail": "stigmerig package metadata not installed"}
     if expected and installed != expected:
-        return {"id": "editable_version_parity", "status": "fail", "detail": f"installed={installed} != repo={expected}"}
+        return {
+            "id": "editable_version_parity",
+            "status": "fail",
+            "detail": f"installed={installed} != repo={expected}",
+            "hint": "pip install --no-build-isolation --no-deps -e .",
+        }
     return {"id": "editable_version_parity", "status": "ok", "detail": f"version={installed}"}
 
 

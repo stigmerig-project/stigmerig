@@ -97,3 +97,25 @@ def test_task_done_forwards_rework_rounds(tmp_path: Path) -> None:
     assert rc == 0
     row = rig.get_task("TSK-RW1")
     assert row is not None and int(row["rework_rounds"]) == 3
+
+
+def test_editable_version_parity_mismatch_emits_reinstall_hint(tmp_path: Path) -> None:
+    _, rig_dir = _make_release_rig(tmp_path, pkg_ver="0.6.0", pin_ver="0.6.0")
+    with patch("importlib.metadata.version", return_value="0.3.4"):
+        with patch("subprocess.run", side_effect=FileNotFoundError("no gh")):
+            res = run_doctor_release_check(rig_dir)
+    by_id = {c["id"]: c for c in res["checks"]}
+    parity = by_id["editable_version_parity"]
+    assert parity["status"] == "fail"
+    assert parity.get("hint") == "pip install --no-build-isolation --no-deps -e ."
+
+
+def test_editable_version_parity_match_ok_without_hint(tmp_path: Path) -> None:
+    _, rig_dir = _make_release_rig(tmp_path, pkg_ver="0.6.0", pin_ver="0.6.0")
+    with patch("importlib.metadata.version", return_value="0.6.0"):
+        with patch("subprocess.run", side_effect=FileNotFoundError("no gh")):
+            res = run_doctor_release_check(rig_dir)
+    by_id = {c["id"]: c for c in res["checks"]}
+    parity = by_id["editable_version_parity"]
+    assert parity["status"] == "ok"
+    assert "hint" not in parity

@@ -189,6 +189,15 @@ def _resolve_guide_rig_dir(rig_dir: Optional[Path | str]) -> Path:
     return (Path.cwd() / ".stigmerig").resolve()
 
 
+def _parse_high_friction_globs(raw: Any) -> list[str]:
+    """Validate and normalize high_friction_globs from rig.json."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or any(not isinstance(item, str) for item in raw):
+        raise ValueError("Invalid high_friction_globs in rig.json: must be a list of strings")
+    return [item.strip() for item in raw]
+
+
 def _load_guide_policy(rig_dir: Optional[Path | str]) -> Dict[str, Any]:
     """Load rig.json policy safely without importing db or creating files."""
     resolved = _resolve_guide_rig_dir(rig_dir)
@@ -215,6 +224,7 @@ def _load_guide_policy(rig_dir: Optional[Path | str]) -> Dict[str, Any]:
         raise ValueError("Invalid traps in rig.json: must be an object")
     tags = cfg.get("high_friction_tags")
     norm_tags = sorted(str(t).strip().lower() for t in tags) if isinstance(tags, list) else []
+    norm_globs = _parse_high_friction_globs(cfg.get("high_friction_globs"))
     return {
         "rig_dir": str(resolved),
         "plans_dir": cfg.get("plans_dir", "docs/plans"),
@@ -226,6 +236,8 @@ def _load_guide_policy(rig_dir: Optional[Path | str]) -> Dict[str, Any]:
         "enforce_code_health": bool(cfg.get("enforce_code_health", False)),
         "max_diff_lines": int(cfg.get("max_diff_lines", 400)),
         "high_friction_tags": norm_tags,
+        "high_friction_globs": norm_globs,
+        "capabilities": _capability_summary(),
         "traps_registry": traps_cfg.get("registry_path"),
     }
 
@@ -272,6 +284,21 @@ def _render_topic_markdown(topic: str, info: Dict[str, Any], policy: Dict[str, A
     )
 
 
+def _capability_summary() -> Dict[str, int]:
+    """Return capability counts projected lazily from stigmerig.capabilities."""
+    from stigmerig.capabilities import (
+        COMPACT_ROUTER_CAPABILITIES,
+        COMPANION_CAPABILITIES,
+        CORE_CAPABILITIES,
+    )
+
+    return {
+        "core": len(CORE_CAPABILITIES),
+        "compact": len(COMPACT_ROUTER_CAPABILITIES),
+        "companion": len(COMPANION_CAPABILITIES),
+    }
+
+
 def render_guide(
     rig_dir: Optional[Path | str] = None,
     tier: str = "L1",
@@ -286,7 +313,16 @@ def render_guide(
             raise ValueError(f"Unknown guide topic {topic!r}; valid: {', '.join(GUIDE_TOPICS)}")
         info = GUIDE_TOPICS[key]
         if as_json:
-            return json.dumps({"ok": True, "tier": "L2", "topic": key, "spec": info, "policy": policy}, indent=2)
+            return json.dumps(
+                {
+                    "ok": True,
+                    "tier": "L2",
+                    "topic": key,
+                    "spec": info,
+                    "policy": policy,
+                },
+                indent=2,
+            )
         return _render_topic_markdown(key, info, policy)
 
     tier_norm = (tier or "L1").strip().upper()

@@ -74,18 +74,35 @@ def _validate_traps_text_and_glob_args(args: argparse.Namespace) -> None:
         raise ValueError("--target-globs must not be empty or contain whitespace-only entries")
 
 
+class _ConflictingFlagsError(ValueError):
+    """Raised when mutually exclusive CLI flags are combined (exit code 2)."""
+
+
+def _validate_scan_subcommand_args(
+    args: argparse.Namespace,
+    scan_paths_arg: Sequence[Any],
+    root_arg: Any,
+    rig_dir: Optional[Path],
+) -> None:
+    """Validate `traps scan` flag conflicts and baseline paths."""
+    if getattr(args, "staged", False) and scan_paths_arg and root_arg is None:
+        raise ValueError("--staged cannot be combined with explicit scan paths")
+    raw_write, raw_base = getattr(args, "write_baseline", None), getattr(args, "baseline", None)
+    if raw_write is not None and raw_base is not None:
+        raise ValueError("--write-baseline and --baseline cannot be used together")
+    for p_arg in (raw_write, raw_base):
+        if p_arg is not None:
+            _traps_mod()._resolve_validated_registry_path(p_arg, rig_dir)
+
+
 def _validate_scan_or_freshness_args(args: argparse.Namespace, subcommand: str, rig_dir: Optional[Path]) -> None:
+    root_arg = getattr(args, "root", None)
+    if root_arg is not None:
+        _validate_trap_scan_paths([root_arg], rig_dir)
     scan_paths_arg = getattr(args, "paths", None) or []
     _validate_trap_scan_paths(scan_paths_arg, rig_dir)
     if subcommand == "scan":
-        if getattr(args, "staged", False) and scan_paths_arg:
-            raise ValueError("--staged cannot be combined with explicit scan paths")
-        raw_write, raw_base = getattr(args, "write_baseline", None), getattr(args, "baseline", None)
-        if raw_write is not None and raw_base is not None:
-            raise ValueError("--write-baseline and --baseline cannot be used together")
-        for p_arg in (raw_write, raw_base):
-            if p_arg is not None:
-                _traps_mod()._resolve_validated_registry_path(p_arg, rig_dir)
+        _validate_scan_subcommand_args(args, scan_paths_arg, root_arg, rig_dir)
         return
     raw_targets_json = getattr(args, "targets_json", None)
     if raw_targets_json is not None:
@@ -123,6 +140,7 @@ def _add_scan_parser(traps_sub: Any) -> None:
     """Register `stigmerig traps scan` subparser with --full and baseline flags."""
     p_scan = traps_sub.add_parser("scan", help="Scan polyglot source files against active trap invariants")
     p_scan.add_argument("paths", nargs="*", default=None, help="Files or directories to scan (defaults to '.' if omitted)")
+    p_scan.add_argument("--root", default=None, dest="root", help="Root directory to scan (merged ahead of positional paths)")
     p_scan.add_argument("--registry", default=None, help="Path to trap registry JSON (defaults to <rig_dir>/traps.json)")
     p_scan.add_argument("--include-candidates", action="store_true", help="Include candidate traps in addition to promoted traps")
     p_scan.add_argument("--json", action="store_true", help="Emit structured JSON scan report")
@@ -417,6 +435,7 @@ def _build_scan_cache_opts(
         getattr(args, "full", False)
         or getattr(args, "staged", False)
         or getattr(args, "write_baseline", None) is not None
+        or getattr(args, "root", None) is not None
         or getattr(args, "paths", None)
         or ws_root is None
         or not rig_dir.is_dir()
@@ -441,10 +460,12 @@ def _resolve_scan_targets(
     if getattr(args, "staged", False):
         staged_targets = _collect_git_staged_paths(ws_root or Path.cwd())
         return staged_targets, rig_scan.get("exclude_rel_prefixes", ())
-    if getattr(args, "full", False) and not getattr(args, "paths", None):
+    root_arg = getattr(args, "root", None)
+    explicit_paths = ([root_arg] if root_arg is not None else []) + list(getattr(args, "paths", None) or [])
+    if getattr(args, "full", False) and not explicit_paths:
         return ["."], rig_scan.get("exclude_rel_prefixes", ())
-    if getattr(args, "paths", None):
-        return list(args.paths), ()
+    if explicit_paths:
+        return explicit_paths, ()
     return (_resolve_existing_default_targets(rig_scan, ws_root) or ["."]), rig_scan.get("exclude_rel_prefixes", ())
 
 
@@ -812,10 +833,24 @@ def _run_dismiss_cli(args: argparse.Namespace, reg_path: Path) -> int:
     return 0
 
 
+def _emit_conflicting_flags(args: argparse.Namespace, exc: _ConflictingFlagsError) -> int:
+    """Emit structured JSON or stderr message for conflicting flags and return exit code 2."""
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": False, "error": {"code": "CONFLICTING_FLAGS", "message": str(exc)}}, indent=2))
+    else:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+    return 2
+
+
 def run_traps_command(args: argparse.Namespace, rig_dir: Path) -> int:
     """Execute a `stigmerig traps` subcommand and return an exit status code."""
-    reg_path = validate_traps_cli_args(args, rig_dir)
-    sub = args.subcommand
+    try:
+        reg_path = validate_traps_cli_args(args, rig_dir)
+        sub = args.subcommand
+        if sub == "scan" and getattr(args, "root", None) is not None and getattr(args, "staged", False):
+            raise _ConflictingFlagsError("CONFLICTING_FLAGS: --root cannot be combined with --staged")
+    except _ConflictingFlagsError as exc:
+        return _emit_conflicting_flags(args, exc)
     if sub == "scan":
         return _run_scan_cli(args, rig_dir, reg_path)
     if sub == "verify":

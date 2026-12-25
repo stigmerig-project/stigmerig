@@ -22,7 +22,15 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from stigmerig import __version__
-import stigmerig.traps as _traps_mod
+
+
+def trap_file_lock(*args: Any, **kwargs: Any) -> Any:
+    """Lazy proxy preserving stigmerig.db.trap_file_lock monkeypatch compatibility."""
+    from stigmerig.traps import trap_file_lock as _trap_file_lock
+
+    return _trap_file_lock(*args, **kwargs)
+
+
 from stigmerig.rules import (
     SCHEMA_VERSION,
     ApproveReviewRequest,
@@ -35,7 +43,6 @@ from stigmerig.rules import (
     sanitize_repo_id,
     validate_closure_receipt,
 )
-from stigmerig.traps import trap_file_lock
 from stigmerig.db_schema import _DBSchemaMixin
 from stigmerig.db_tasks import _DBTasksMixin
 
@@ -566,6 +573,17 @@ class StigmeRigDB(_DBSchemaMixin, _DBTasksMixin):
         summary = "; ".join(f"{v['path']}:{v['unit']}:{v['metric']}={v['after']}" for v in remaining[:3])
         raise PermissionError(f"Code-health gate blocked task '{task['id']}': {summary}")
 
+    @staticmethod
+    def _apply_mmap_pragma(conn: sqlite3.Connection, schema: str = "main") -> None:
+        """Apply 256 MB memory-mapped I/O pragma for an allowed SQLite schema."""
+        if schema not in ("main", "audit_db"):
+            raise ValueError(f"Unsupported SQLite schema for mmap pragma: {schema!r}")
+        pragma_sql = "PRAGMA mmap_size = 268435456;" if schema == "main" else "PRAGMA audit_db.mmap_size = 268435456;"
+        try:
+            conn.execute(pragma_sql)
+        except sqlite3.OperationalError:
+            pass
+
     @contextmanager
     def get_queue_conn(self):
         """Create a connection to queue.db with WAL pragmas, closing on context exit."""
@@ -576,6 +594,7 @@ class StigmeRigDB(_DBSchemaMixin, _DBTasksMixin):
             conn.execute("PRAGMA busy_timeout = 5000;")
             conn.execute("PRAGMA cache_size = -64000;")
             conn.execute("PRAGMA temp_store = MEMORY;")
+            self._apply_mmap_pragma(conn, "main")
             conn.row_factory = sqlite3.Row
             yield conn
         finally:
@@ -591,6 +610,7 @@ class StigmeRigDB(_DBSchemaMixin, _DBTasksMixin):
             conn.execute("PRAGMA busy_timeout = 5000;")
             conn.execute("PRAGMA cache_size = -64000;")
             conn.execute("PRAGMA temp_store = MEMORY;")
+            self._apply_mmap_pragma(conn, "main")
             conn.row_factory = sqlite3.Row
             yield conn
         finally:
@@ -629,7 +649,9 @@ class StigmeRigDB(_DBSchemaMixin, _DBTasksMixin):
         conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute("PRAGMA synchronous = NORMAL;")
         conn.execute("PRAGMA busy_timeout = 5000;")
+        self._apply_mmap_pragma(conn, "main")
         conn.execute("ATTACH DATABASE ? AS audit_db", (str(self.audit_db_path),))
+        self._apply_mmap_pragma(conn, "audit_db")
         conn.execute("PRAGMA audit_db.synchronous = NORMAL;")
         conn.execute("BEGIN IMMEDIATE;")
         return conn

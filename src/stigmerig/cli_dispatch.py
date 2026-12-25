@@ -893,6 +893,7 @@ def _fast_parse_gate(rig_dir: Optional[str], tail: Sequence[str]) -> Optional[Si
     opts: dict[str, Any] = {
         "changed": False, "staged": False, "full": False, "json": False,
         "compact": False, "progress": False, "entropy": False, "policy_check": False,
+        "no_cache": False,
         "verify_red": None, "ci_record": False, "ci_watch": False, "provider": "local",
         "ref": "", "timeout": 1200.0, "agent": None,
         "runner": "auto", "task": None, "rig_dir": rig_dir, "command": "gate",
@@ -901,6 +902,7 @@ def _fast_parse_gate(rig_dir: Optional[str], tail: Sequence[str]) -> Optional[Si
         "--changed": "changed", "--staged": "staged", "--full": "full",
         "--json": "json", "--compact": "compact", "--progress": "progress",
         "--entropy": "entropy", "--policy-check": "policy_check",
+        "--no-cache": "no_cache",
     }
     i = 0
     while i < len(tail):

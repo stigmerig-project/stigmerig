@@ -3,6 +3,24 @@
 All notable public changes to StigmeRig are documented in this file.
 This project uses Semantic Versioning and keeps zero runtime dependencies (`dependencies = []`).
 
+## [0.16.0] - 2026-12-24
+
+### Added
+
+- **Pure Result Kernel & Single Capability Registry (`result_types.py`, `capabilities.py`):** Added frozen `Ok`, `Err`, and `StigmerigError` types plus `format_error_json`. Added a declarative `CapabilitySpec` registry covering all 36 core MCP tools, 4 compact routers, and 5 SEP-1865 companion tools.
+- **Reparse-Safe Blob-SHA Gate Cache (`gate_blob_cache.py`, `gate.py`):** Added content-addressed per-file caching at `.stigmerig/cache/gate_blobs_v1.json` with `safe_io` symlink/reparse checks, airgap exclusions, dict-order LRU eviction (`10,000` entries), atomic `os.replace` skip-and-warn handling, and `--no-cache` / `CI` / `release_check` bypass while preserving legacy `gate_scan_cache.json` compatibility.
+- **Black-Box Differential Conformance Runner (`conformance.py`, `tests/test_differential_conformance.py`):** Added a stdlib-only `STIGMERIG_BIN` runner validating `--help`, `guide --json`, distinct-SoD task lifecycle and self-approval rejection, `gate --changed --json`, `traps scan --root`, `audit verify --json`, and WORM SHA-256 chain vectors with normalized volatile fields.
+- **Regression & Golden Schema Tests (`tests/test_mcp_schema_golden.py`, `tests/test_capabilities_registry.py`, `tests/test_gate_blob_cache.py`):** Froze v0.15.0 MCP full, compact, and companion schemas and added unit coverage for registry parity, cache eviction/bypass, doctor reinstall hints, and guide policy validation.
+
+### Changed
+
+- **MCP & Guide Registry Projection (`mcp_tools.py`, `mcp_companion.py`, `guide.py`):** Projected `TOOL_SPECS` (`@remove-when v0.18.0`), `COMPACT_TOOL_MAP`, `_COMPACT_DESCRIPTIONS`, and `COMPANION_TOOL_SPECS` (`@remove-when v0.18.0`) from `capabilities.py`. Exposed validated `high_friction_globs` and capability counts in `guide --json` while keeping L1 markdown within 250 tokens.
+- **SQLite Memory Mapping & Deferred Trap Imports (`db.py`):** Applied `PRAGMA mmap_size = 268435456` on queue, audit, and coupled `main`/`audit_db` connections with narrow `OperationalError` fallback and deferred `trap_file_lock` imports into call sites.
+
+### Fixed
+
+- **CLI Diagnostics & Grammar Alignment (`traps_cli.py`, `doctor.py`, `cli_dispatch.py`):** Added `traps scan --root <dir>` with `CONFLICTING_FLAGS` exit 2 on `--root` + `--staged`, added the one-line editable reinstall hint on `doctor --release-check` version mismatch, and updated `_fast_parse_gate` for `--no-cache` parity.
+
 ## [0.15.0] - 2026-12-23
 
 ### Added
