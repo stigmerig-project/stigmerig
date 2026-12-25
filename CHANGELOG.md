@@ -3,6 +3,23 @@
 All notable public changes to StigmeRig are documented in this file.
 This project uses Semantic Versioning and keeps zero runtime dependencies (`dependencies = []`).
 
+## [0.18.0] - 2026-12-25
+
+### Added
+
+- **Extracted Leaf & Application Modules (`db_audit.py`, `db_templates.py`, `traps_lexer.py`, `cli_fast_parse.py`, `policy_format.py`, `mcp_inproc.py`):** Split pure lexers, static templates, WAL/audit ledger helpers, table-driven fast parsers, policy formatters, and all 36 in-process MCP tool handlers into focused modules.
+- **Persistent Python MCP Session Cache (`mcp_server.py`, `db.py`, `db_audit.py`):** Added `_McpSessionCache`, pooled `queue.db` connection reuse via `enable_persistent_mode()`, and mtime/size-keyed `rig.json` caching (`p50=2.216 ms`, `p95=3.654 ms`, `0` child `stigmerig` spawns across all 36 core tools).
+- **Predictive-Coding Errors & Guard Suites (`result_types.py`, `tests/test_mcp_persistent_latency.py`, `tests/test_zero_silent_catches.py`):** Added `format_error_text`, `err_result`, `log_suppressed_error`, persistent MCP latency/zero-spawn tests, and AST guards enforcing zero silent catches and retired aliases.
+
+### Changed
+
+- **Shared `safe_io.py` Primitives & 3-Layer Acyclic DAG:** Consolidated `atomic_write_text`, `has_sentinel_ancestor`, `open_regular_nonlink`, `GIT_ENV_STRIP`, and `run_git_bounded`. Slimmed all 12 oversized modules (`>1,100` LOC) while keeping `src/` `max_fan_in=30` (`<= 80`), `0` cycles, and `0` clones.
+- **Zero Silent Catches:** Eliminated all 27 `except ...: pass` handlers across 14 source files with explicit narrow-exception handling or structured `log_suppressed_error` diagnostics.
+
+### Removed
+
+- **Retired `@remove-when v0.18.0` Aliases:** Removed `TOOL_SPECS` (`mcp_tools.py`), `COMPANION_TOOL_SPECS` (`mcp_companion.py`), and `_resolve_gate_scan_cache_meta` / legacy dual scan cache (`gate.py`).
+
 ## [0.17.0] - 2026-12-25
 
 ### Added

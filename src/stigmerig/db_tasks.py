@@ -9,7 +9,6 @@ import math
 import os as _stdlib_os
 import re
 import sqlite3
-import stat
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple

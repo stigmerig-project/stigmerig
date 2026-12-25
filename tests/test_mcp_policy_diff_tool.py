@@ -18,10 +18,11 @@ if str(SRC_DIR) not in sys.path:
 
 from stigmerig import cli  # noqa: E402
 from stigmerig import policy as policy_mod  # noqa: E402
+from stigmerig.capabilities import CORE_CAPABILITIES  # noqa: E402
 from stigmerig.db_helpers import merge_rig_profile_dict  # noqa: E402
 from stigmerig.mcp_guard import GuardConfig, load_guard_config  # noqa: E402
 from stigmerig.mcp_server import _INPROCESS_TOOLS, handle_jsonrpc_message  # noqa: E402
-from stigmerig.mcp_tools import FORBIDDEN_FLAGS, TOOL_SPECS, build_argv, list_tool_definitions  # noqa: E402
+from stigmerig.mcp_tools import FORBIDDEN_FLAGS, _build_tool_spec, build_argv, list_tool_definitions  # noqa: E402
 from stigmerig.policy import diff_rig_profile, validate_rig_policy  # noqa: E402
 
 TOOL_NAME = "stigmerig_policy_diff"
@@ -95,12 +96,13 @@ def _assert_diff_parity(root: Path, cfg_data: dict[str, Any], target: str, req_i
 
 def test_catalog_schema_and_build_argv_contract(tmp_path: Path) -> None:
     """Catalog (36/36/28), schema enum/required, forbidden flags, and build_argv guards hold."""
-    assert len(TOOL_SPECS) == 36
+    caps = {c.name: c for c in CORE_CAPABILITIES}
+    assert len(caps) == 36
     assert len(list_tool_definitions()) == 36
     assert len(_INPROCESS_TOOLS) == 28
-    assert TOOL_NAME in TOOL_SPECS and TOOL_NAME in _INPROCESS_TOOLS
+    assert TOOL_NAME in caps and TOOL_NAME in _INPROCESS_TOOLS
 
-    spec = TOOL_SPECS[TOOL_NAME]
+    spec = _build_tool_spec(caps[TOOL_NAME])
     assert spec.subcommand == ("policy", "diff")
     assert spec.json_flag is True
     assert spec.path_fields == frozenset()

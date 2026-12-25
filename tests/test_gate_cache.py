@@ -13,10 +13,18 @@ SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from stigmerig import __version__  # noqa: E402
 from stigmerig import gate as gate_mod  # noqa: E402
-from stigmerig import traps_cache as cache_mod  # noqa: E402
-from stigmerig.gate import _resolve_gate_scan_cache_meta, run_gate  # noqa: E402
-from stigmerig.traps_cache import CACHE_SCHEMA_VERSION, load_gate_scan_cache, save_gate_scan_cache  # noqa: E402
+from stigmerig import gate_blob_cache as gbc  # noqa: E402
+from stigmerig.gate import run_gate  # noqa: E402
+from stigmerig.gate_blob_cache import (  # noqa: E402
+    CACHE_SCHEMA_VERSION,
+    cache_file_path,
+    compute_config_digest,
+    hash_blob_bytes,
+    load_blob_cache,
+    save_blob_cache,
+)
 
 _SYNTH_TRAP_CALL = "FORBIDDEN_TEST_" + "CALL()"
 _SYNTH_AWS_SECRET = "AKIA" + "1234567890ABCDEF"
@@ -90,7 +98,7 @@ def test_gate_cache_warm_hit_skips_scanners_and_matches_cold_output(
     assert cold["gates"]["secrets"] is False
     assert cold["gates"]["traps"] is False
     assert len(cold["violations"]) == 2
-    assert (rig_dir / "gate_scan_cache.json").is_file()
+    assert cache_file_path(rig_dir.resolve()).is_file()
 
     warm = run_gate(rig_dir, mode="changed")
     assert counts == {"secrets": 1, "traps": 1}
@@ -113,8 +121,9 @@ def test_gate_cache_content_sha_change_triggers_rescan(
     first = run_gate(rig_dir, mode="changed")
     assert first["ok"] is True
     assert counts == {"secrets": 1, "traps": 1}
-    cache_before = json.loads((rig_dir / "gate_scan_cache.json").read_text(encoding="utf-8"))
-    sha_before = cache_before["files"]["app.py"]["sha256"]
+    cache_path = cache_file_path(rig_dir.resolve())
+    cache_before = json.loads(cache_path.read_text(encoding="utf-8"))
+    sha_before = cache_before["entries"]["app.py"]["sha256"]
 
     # Same-length edit introducing a secret must bust SHA-256 cache without stale poisoning.
     app_file.write_text(f'VAL = "{_SYNTH_AWS_ALT}"\n', encoding="utf-8")
@@ -122,8 +131,8 @@ def test_gate_cache_content_sha_change_triggers_rescan(
     assert second["ok"] is False
     assert second["gates"]["secrets"] is False
     assert counts == {"secrets": 2, "traps": 2}
-    cache_after = json.loads((rig_dir / "gate_scan_cache.json").read_text(encoding="utf-8"))
-    assert cache_after["files"]["app.py"]["sha256"] != sha_before
+    cache_after = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert cache_after["entries"]["app.py"]["sha256"] != sha_before
 
 
 def test_gate_cache_fail_closed_invalidation_on_corrupt_version_registry_and_config(
@@ -139,19 +148,26 @@ def test_gate_cache_fail_closed_invalidation_on_corrupt_version_registry_and_con
     assert run_gate(rig_dir, mode="changed")["ok"] is True
     assert counts == {"secrets": 1, "traps": 1}
 
-    cache_path, meta = _resolve_gate_scan_cache_meta(ws_root, rig_dir)
+    resolved_rig = rig_dir.resolve()
+    cache_path = cache_file_path(resolved_rig)
+    config_digest = compute_config_digest(
+        resolved_rig,
+        trap_files=[resolved_rig / "traps.json"],
+        baseline_files=(),
+        scanners=("secrets:entropy=0", "traps"),
+    )
 
     # 2. Corrupt JSON -> fail-closed {} and rescan
     cache_path.write_text("{corrupt-json", encoding="utf-8")
-    assert load_gate_scan_cache(cache_path, meta["registry_sha"], meta["config_sha"], meta["scanner_version"]) == {}
+    assert load_blob_cache(cache_path, config_digest, __version__) == {}
     assert run_gate(rig_dir, mode="changed")["ok"] is True
     assert counts == {"secrets": 2, "traps": 2}
 
     # 3. Wrong version -> fail-closed {} and rescan
     raw_cache = json.loads(cache_path.read_text(encoding="utf-8"))
-    raw_cache["version"] = CACHE_SCHEMA_VERSION + 99
+    raw_cache["schema_version"] = CACHE_SCHEMA_VERSION + 99
     cache_path.write_text(json.dumps(raw_cache), encoding="utf-8")
-    assert load_gate_scan_cache(cache_path, meta["registry_sha"], meta["config_sha"], meta["scanner_version"]) == {}
+    assert load_blob_cache(cache_path, config_digest, __version__) == {}
     assert run_gate(rig_dir, mode="changed")["ok"] is True
     assert counts == {"secrets": 3, "traps": 3}
 
@@ -193,7 +209,7 @@ def test_gate_cache_fail_closed_invalidation_on_corrupt_version_registry_and_con
 def test_gate_cache_prunes_deleted_or_reverted_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Deleted or reverted file paths are pruned from gate_scan_cache.json without rescanning hits."""
+    """Deleted or reverted file paths are pruned from gate_blobs_v1.json without rescanning hits."""
     ws_root, rig_dir = _setup_workspace(tmp_path)
     (ws_root / "a.py").write_text("a = 1\n", encoding="utf-8")
     (ws_root / "b.py").write_text("b = 2\n", encoding="utf-8")
@@ -203,50 +219,55 @@ def test_gate_cache_prunes_deleted_or_reverted_paths(
 
     assert run_gate(rig_dir, mode="changed")["ok"] is True
     assert counts == {"secrets": 1, "traps": 1}
-    cache_first = json.loads((rig_dir / "gate_scan_cache.json").read_text(encoding="utf-8"))
-    assert set(cache_first["files"].keys()) == {"a.py", "b.py"}
+    cache_path = cache_file_path(rig_dir.resolve())
+    cache_first = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert set(cache_first["entries"].keys()) == {"a.py", "b.py"}
 
     # Simulate b.py deleted/reverted while a.py remains unchanged.
     (ws_root / "b.py").unlink()
     active_paths[:] = ["a.py"]
     assert run_gate(rig_dir, mode="changed")["ok"] is True
     assert counts == {"secrets": 1, "traps": 1}
-    cache_pruned = json.loads((rig_dir / "gate_scan_cache.json").read_text(encoding="utf-8"))
-    assert set(cache_pruned["files"].keys()) == {"a.py"}
+    cache_pruned = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert set(cache_pruned["entries"].keys()) == {"a.py"}
 
 
 def test_gate_cache_symlink_ignored_on_read_and_refused_on_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Symlinked gate_scan_cache.json is ignored on read and refused on write without overwriting target."""
+    """Symlinked gate_blobs_v1.json is ignored on read and refused on write without overwriting target."""
     ws_root, rig_dir = _setup_workspace(tmp_path)
-    (ws_root / "app.py").write_text(f'KEY = "{_SYNTH_AWS_SECRET}"\n', encoding="utf-8")
-    cache_path, meta = _resolve_gate_scan_cache_meta(ws_root, rig_dir)
+    app_file = ws_root / "app.py"
+    app_file.write_text(f'KEY = "{_SYNTH_AWS_SECRET}"\n', encoding="utf-8")
+    resolved_rig = rig_dir.resolve()
+    cache_path = cache_file_path(resolved_rig)
+    config_digest = compute_config_digest(
+        resolved_rig,
+        trap_files=[resolved_rig / "traps.json"],
+        baseline_files=(),
+        scanners=("secrets:entropy=0", "traps"),
+    )
 
     sentinel_payload = {
-        "version": CACHE_SCHEMA_VERSION,
-        "registry_sha256": meta["registry_sha"],
-        "config_sha256": meta["config_sha"],
-        "scanner_version": meta["scanner_version"],
-        "files": {
+        "schema_version": CACHE_SCHEMA_VERSION,
+        "config_digest": config_digest,
+        "tool_version": __version__,
+        "entries": {
             "app.py": {
-                "sha256": "deadbeef",
-                "size": 1,
-                "secrets": [],
-                "traps": [],
-                "trap_scanned": True,
+                "sha256": hash_blob_bytes(app_file.read_bytes()),
+                "findings": [],
             }
         },
     }
     sentinel_text = json.dumps(sentinel_payload)
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
     cache_path.write_text(sentinel_text, encoding="utf-8")
 
-    monkeypatch.setattr(cache_mod, "_is_link", lambda p: Path(p) == cache_path)
+    monkeypatch.setattr(gbc, "is_reparse_or_junction", lambda p: Path(p) == cache_path)
 
-    # Direct traps_cache API checks
-    assert load_gate_scan_cache(cache_path, meta["registry_sha"], meta["config_sha"], meta["scanner_version"]) == {}
-    with pytest.raises(OSError, match="Refusing to write cache through link"):
-        save_gate_scan_cache(cache_path, meta, {"app.py": {"sha256": "x"}})
+    # Direct gate_blob_cache API checks
+    assert load_blob_cache(cache_path, config_digest, __version__) == {}
+    assert save_blob_cache(cache_path, config_digest, __version__, {"app.py": {"sha256": "0" * 64, "findings": []}}) is False
     assert cache_path.read_text(encoding="utf-8") == sentinel_text
 
     # Integrated run_gate ignores symlinked cache, runs scanners, and leaves target untouched

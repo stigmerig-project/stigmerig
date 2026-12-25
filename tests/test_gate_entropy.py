@@ -15,6 +15,7 @@ if str(SRC_DIR) not in sys.path:
 
 from stigmerig import cli  # noqa: E402
 from stigmerig import gate as gate_mod  # noqa: E402
+from stigmerig import gate_blob_cache  # noqa: E402
 from stigmerig.cli_dispatch import _fast_parse_gate, try_fast_stateless_argv  # noqa: E402
 from stigmerig.gate import _scan_texts_for_secrets, run_gate  # noqa: E402
 from stigmerig.leaks import find_entropy_findings, shannon_entropy  # noqa: E402
@@ -74,12 +75,12 @@ def test_gate_entropy_catches_high_entropy_assignment_across_modes(
 def test_gate_entropy_cache_isolation_and_toggle_parity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Toggling entropy busts gate_scan_cache via scanner_version without stale leak or false hit."""
+    """Toggling entropy busts gate_blob_cache via config_digest without stale leak or false hit."""
     ws_root, rig_dir = _setup_workspace(tmp_path, monkeypatch)
     (ws_root / "app.py").write_text(f'token = "{_HIGH_ENTROPY_SECRET}"\n', encoding="utf-8")
     monkeypatch.setattr(gate_mod, "_collect_mode_paths", lambda _ws, _m: ["app.py"])
     counts = _install_secret_counter(monkeypatch)
-    cache_path = rig_dir / "gate_scan_cache.json"
+    cache_path = gate_blob_cache.cache_file_path(rig_dir.resolve())
 
     # 1. Cold run with entropy=False misses entropy secret and seeds :entropy=0 cache.
     res_off_1 = run_gate(rig_dir, mode="changed", entropy=False)
@@ -87,7 +88,8 @@ def test_gate_entropy_cache_isolation_and_toggle_parity(
     assert res_off_1["gates"]["secrets"] is True
     assert counts["secrets"] == 1
     cache_1 = json.loads(cache_path.read_text(encoding="utf-8"))
-    assert cache_1["scanner_version"].endswith(":entropy=0")
+    assert cache_1["schema_version"] == 1
+    assert isinstance(cache_1["config_digest"], str) and cache_1["config_digest"]
 
     # 2. Subsequent run with entropy=True busts cache (:entropy=0 -> :entropy=1) and catches secret.
     res_on_1 = run_gate(rig_dir, mode="changed", entropy=True)
@@ -96,7 +98,7 @@ def test_gate_entropy_cache_isolation_and_toggle_parity(
     assert len(res_on_1["violations"]) == 1
     assert counts["secrets"] == 2
     cache_2 = json.loads(cache_path.read_text(encoding="utf-8"))
-    assert cache_2["scanner_version"].endswith(":entropy=1")
+    assert cache_2["config_digest"] != cache_1["config_digest"]
 
     # 3. Second entropy=True run is a warm cache hit (counter does not increment).
     res_on_2 = run_gate(rig_dir, mode="changed", entropy=True)
@@ -110,7 +112,8 @@ def test_gate_entropy_cache_isolation_and_toggle_parity(
     assert res_off_2["violations"] == []
     assert counts["secrets"] == 3
     cache_3 = json.loads(cache_path.read_text(encoding="utf-8"))
-    assert cache_3["scanner_version"].endswith(":entropy=0")
+    assert cache_3["config_digest"] == cache_1["config_digest"]
+    assert cache_3["config_digest"] != cache_2["config_digest"]
 
 
 def test_gate_entropy_suppresses_comments_sha256_placeholders_and_non_scannable_exts(

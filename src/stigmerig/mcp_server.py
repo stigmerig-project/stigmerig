@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextvars import ContextVar
 from dataclasses import dataclass
 import datetime
 import json
@@ -28,23 +29,28 @@ from stigmerig.mcp_guard import (
     validate_tool_access,
 )
 from stigmerig.safe_io import is_reparse_or_junction, read_regular_nonlink_json
+from stigmerig.capabilities import COMPANION_CAPABILITIES, CORE_CAPABILITIES
 from stigmerig.mcp_companion import (
     COMPANION_APP_MIME,
     COMPANION_APP_URI,
-    COMPANION_TOOL_SPECS,
     dispatch_companion_tool,
     list_companion_tool_definitions,
     load_companion_html,
 )
 from stigmerig.mcp_tools import (
     COMPACT_TOOL_MAP,
-    TOOL_SPECS,
     ToolSpec,
+    _build_tool_spec,
     build_argv,
     list_compact_tool_definitions,
     list_tool_definitions,
     resolve_compact_tool_action,
 )
+from stigmerig.result_types import log_suppressed_error
+from stigmerig.safe_io import atomic_write_text as _safe_atomic_write_text, has_sentinel_ancestor as _safe_has_sentinel
+
+_CORE_SPECS: dict[str, ToolSpec] = {c.name: _build_tool_spec(c) for c in CORE_CAPABILITIES}
+_COMPANION_NAMES: frozenset[str] = frozenset(c.name for c in COMPANION_CAPABILITIES)
 
 SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("2024-11-05", "2025-03-26", "2025-06-18")
 VALID_SURFACES: tuple[str, ...] = ("full", "compact")
@@ -78,6 +84,8 @@ def _bump_rbac_counters(stats: dict[str, Any], tool_key: str, role_key: str, dec
 
 
 def _has_sentinel(rig_dir: Path, sentinel_files: Sequence[str]) -> bool:
+    if _safe_has_sentinel(rig_dir, stop_root=rig_dir.parent):
+        return True
     return any((d / name).exists() for d in (rig_dir, rig_dir.parent) for name in sentinel_files)
 
 
@@ -91,19 +99,16 @@ def _load_existing_rbac_stats(stats_path: Path) -> dict[str, Any]:
         loaded = read_regular_nonlink_json(stats_path, max_bytes=_MAX_RBAC_STATS_BYTES)
         if isinstance(loaded, dict) and loaded.get("schema_version") == 1:
             return loaded
-    except (OSError, ValueError):
-        pass
+    except (OSError, ValueError) as exc:
+        log_suppressed_error("mcp_server.load_rbac_stats", exc)
     return empty
 
 
 def _write_atomic_rbac_stats(stats_path: Path, rig_dir: Path, data: dict[str, Any]) -> None:
-    fd, tmp_name = tempfile.mkstemp(prefix=".mcp_rbac.", suffix=".tmp", dir=str(rig_dir))
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, separators=(",", ":"))
-        os.replace(tmp_name, stats_path)
-    except OSError:
-        Path(tmp_name).unlink(missing_ok=True)
+        _safe_atomic_write_text(stats_path, json.dumps(data, separators=(",", ":")))
+    except (OSError, ValueError) as exc:
+        log_suppressed_error("mcp_server.write_rbac_stats", exc)
 
 
 def _validate_surface(surface: str) -> str:
@@ -160,7 +165,7 @@ def _record_mcp_rbac_decision(
 ) -> None:
     if not config.audit_rbac:
         return
-    tool_key = tool_name if (tool_name in TOOL_SPECS or tool_name in COMPANION_TOOL_SPECS) else "<unknown_tool>"
+    tool_key = tool_name if (tool_name in _CORE_SPECS or tool_name in _COMPANION_NAMES) else "<unknown_tool>"
     clean_role = (role or "default").strip() or "default"
     role_key = clean_role if (clean_role == "default" or clean_role in config.role_tool_allowlists) else "<unknown_role>"
     if decision == "deny":
@@ -269,398 +274,116 @@ def _open_initialized_rig(resolved_rig: Path) -> Any:
     return rig
 
 
-def _inproc_nist_report(arguments: Mapping[str, Any], resolved_rig: Path) -> tuple[int, str]:
-    from stigmerig.nist_report import (
-        build_nist_compliance_report,
-        evaluate_nist_report_assertions,
-        render_nist_report_markdown,
+def _rig_fingerprint(resolved_rig: Path) -> tuple[int, int, int]:
+    """Return (queue.db inode, audit.db inode, rig.json mtime_ns) for cache invalidation."""
+    def _stat_attr(path: Path, attr: str) -> int:
+        try:
+            return int(getattr(os.stat(path), attr, 0))
+        except OSError:
+            return 0
+    return (
+        _stat_attr(resolved_rig / "queue.db", "st_ino"),
+        _stat_attr(resolved_rig / "audit.db", "st_ino"),
+        _stat_attr(resolved_rig / "rig.json", "st_mtime_ns"),
     )
 
-    fmt = arguments.get("format") or "json"
-    if fmt not in ("json", "markdown"):
-        raise ValueError("format must be 'json' or 'markdown'")
-    req_controls = _as_str_list(arguments.get("require_control"))
-    if req_controls is not None:
-        for item in req_controls:
-            if not isinstance(item, str) or not item.strip():
-                raise ValueError("--require-control must not be empty or whitespace")
-    rep, rc = evaluate_nist_report_assertions(
-        build_nist_compliance_report(resolved_rig),
-        req_controls,
-        strict=bool(arguments.get("strict", False)),
-        min_entries=arguments.get("min_entries"),
-    )
-    body = json.dumps(rep, indent=2) if fmt == "json" else render_nist_report_markdown(rep)
-    return rc, body
 
-
-def _inproc_telemetry_bundle(arguments: Mapping[str, Any], resolved_rig: Path) -> tuple[int, str]:
-    from types import SimpleNamespace
-    from stigmerig.cli_dispatch import _build_bundle_manifest, _check_bundle_flag_conflicts, _load_safe_json_object
-    from stigmerig.ui_actions import (
-        _guard_rig_dir_paths,
-        build_governance_bundle,
-        verify_governance_bundle,
-        verify_governance_bundle_manifest,
-        verify_governance_bundle_pair,
-    )
-
-    vb = arguments.get("verify_bundle")
-    vm = arguments.get("verify_manifest")
-    mf = bool(arguments.get("manifest", False))
-    min_entries = arguments.get("min_entries")
-    _check_bundle_flag_conflicts(SimpleNamespace(verify_bundle=vb, verify_manifest=vm, manifest=mf, min_entries=min_entries))
-    vb_path = str(resolved_rig.parent / vb) if vb is not None else None
-    vm_path = str(resolved_rig.parent / vm) if vm is not None else None
-    if vb_path is not None and vm_path is not None:
-        b_data, b_err = _load_safe_json_object(vb_path, noun="bundle")
-        m_data, m_err = _load_safe_json_object(vm_path, noun="manifest")
-        res = verify_governance_bundle_pair(b_data, m_data, bundle_error=b_err, manifest_error=m_err, min_entries=min_entries)
-        return (0 if res.get("verified") else 1), json.dumps(res, indent=2)
-    if vb_path is not None:
-        b_data, b_err = _load_safe_json_object(vb_path, noun="bundle")
-        res = verify_governance_bundle(b_data, error_override=b_err, min_entries=min_entries)
-        return (0 if res.get("verified") else 1), json.dumps(res, indent=2)
-    if vm_path is not None:
-        _guard_rig_dir_paths(resolved_rig)
-        m_data, m_err = _load_safe_json_object(vm_path, noun="manifest")
-        override = (m_err or "invalid_manifest_json") if (m_err is not None or m_data is None) else None
-        res = verify_governance_bundle_manifest(resolved_rig, m_data, min_entries=min_entries, error_override=override)
-        return (0 if res.get("verified") else 1), json.dumps(res, indent=2)
-    bundle = build_governance_bundle(resolved_rig)
-    out_obj = _build_bundle_manifest(bundle) if mf else bundle
-    return 0, json.dumps(out_obj, indent=2)
-
-
-def _inproc_audit_verify(arguments: Mapping[str, Any], rig: Any, resolved_rig: Path) -> tuple[int, str]:
-    from types import SimpleNamespace
-    from stigmerig.cli_dispatch import _fetch_audit_chain_detail, _load_witness_receipt, _parse_min_entries_arg
-    from stigmerig.nist_report import verify_audit_witness
-
-    min_entries = _parse_min_entries_arg(SimpleNamespace(min_entries=arguments.get("min_entries")))
-    chain = _fetch_audit_chain_detail(rig, min_entries)
-    witness_arg = arguments.get("witness")
-    if not witness_arg:
-        return (0 if chain.get("ok") else 1), json.dumps(chain, indent=2)
-    wit_data, err_code = _load_witness_receipt(str(resolved_rig.parent / str(witness_arg)))
-    wit_res = (
-        {"ok": False, "prefix_only": False, "anchor_verified": False, "message": f"Witness load failed: {err_code}"}
-        if err_code is not None or wit_data is None
-        else verify_audit_witness(rig.rig_dir, wit_data)
-    )
-    overall_ok = bool(chain.get("ok")) and bool(wit_res.get("ok"))
-    payload = {**chain, "ok": overall_ok, "chain_ok": bool(chain.get("chain_ok", chain.get("ok"))), "witness": wit_res}
-    return (0 if overall_ok else 1), json.dumps(payload, indent=2)
-
-
-def _inproc_telemetry(tool_name: str, arguments: Mapping[str, Any], rig: Any) -> tuple[int, str]:
-    from stigmerig.telemetry import TelemetryExporter, render_friction_report
-
-    exporter = TelemetryExporter(rig)
-    if tool_name == "stigmerig_telemetry_budget":
-        strict = bool(arguments.get("strict", False))
-        status = exporter.evaluate_budget_status(strict=True) if strict else exporter.evaluate_budget_status()
-        if status["status"] in ("halt", "error"):
-            rc = 2
-        elif strict and status["status"] in ("downgrade", "warn"):
-            rc = 1
-        else:
-            rc = 0
-        return rc, json.dumps(status, indent=2)
-    if tool_name == "stigmerig_telemetry_otel":
-        inc_gov = bool(arguments.get("include_governance", False))
-        return 0, json.dumps(exporter.export_otel_genai_spans(include_governance=inc_gov), indent=2)
-    if tool_name == "stigmerig_telemetry_metrics":
-        return 0, json.dumps(exporter.export_metrics_json(), indent=2)
-    if tool_name == "stigmerig_telemetry_friction":
-        raw_limit = arguments.get("limit")
-        limit = 100 if raw_limit is None else raw_limit
-        return 0, render_friction_report(rig.read_friction(limit=limit), as_json=True)
-    if tool_name == "stigmerig_telemetry_bands":
-        return 0, json.dumps(exporter.evaluate_control_bands(), indent=2)
-    raise ValueError(f"Unknown telemetry in-process tool: {tool_name}")
-
-
-def _inproc_policy(tool_name: str, arguments: Mapping[str, Any], resolved_rig: Path) -> tuple[int, str]:
-    if tool_name == "stigmerig_policy_check":
-        from stigmerig.policy import validate_rig_policy
-
-        res = validate_rig_policy(resolved_rig, strict=bool(arguments.get("strict", False)))
-        return int(res["exit_code"]), json.dumps(res, indent=2)
-    from stigmerig.policy import diff_rig_profile
-
-    profile = arguments.get("profile")
-    if not isinstance(profile, str) or profile not in ("solo", "team", "enterprise"):
-        raise ValueError("profile must be one of 'solo', 'team', or 'enterprise'")
-    res = diff_rig_profile(resolved_rig, profile)
-    return int(res["exit_code"]), json.dumps(res, indent=2)
-
-
-def _inproc_guide(arguments: Mapping[str, Any], resolved_rig: Path) -> tuple[int, str]:
-    from stigmerig.guide import render_guide
-
-    return 0, render_guide(rig_dir=resolved_rig, tier=arguments.get("tier") or "L1", topic=arguments.get("topic"), as_json=True)
-
-
-def _inproc_doctor(arguments: Mapping[str, Any], resolved_rig: Path) -> tuple[int, str]:
-    from stigmerig.doctor import run_rig_doctor
-
-    strict = bool(arguments.get("strict", False))
-    report = run_rig_doctor(resolved_rig, check_skills=bool(arguments.get("check_skills", False)), strict=strict)
-    rc = (0 if report["status"] == "healthy" else 1) if strict else (1 if report["status"] == "critical" else 0)
-    return rc, json.dumps(report, indent=2)
-
-
-def _inproc_telemetry_rbac(arguments: Mapping[str, Any], resolved_rig: Path) -> tuple[int, str]:
-    from stigmerig.telemetry import summarize_mcp_rbac_dir
-
-    strict = bool(arguments.get("strict", False))
-    summary = summarize_mcp_rbac_dir(resolved_rig, strict=strict)
-    rc = 1 if (strict and int(summary.get("deny") or 0) > 0) else 0
-    return rc, json.dumps(summary, indent=2)
-
-
-def _inproc_plan_phases(arguments: Mapping[str, Any], resolved_rig: Path) -> tuple[int, str]:
-    from stigmerig.plan import discover_plan_phases
-
-    plan_arg = str(arguments["plan"])
-    phases = discover_plan_phases(resolved_rig.parent / plan_arg)
-    return 0, json.dumps({"ok": True, "plan": plan_arg, "phases": phases}, indent=2)
-
-
-def _inproc_stateless(tool_name: str, arguments: Mapping[str, Any], resolved_rig: Path) -> tuple[int, str]:
-    handler = _STATELESS_INPROC_HANDLERS.get(tool_name)
-    if handler is None:
-        raise ValueError(f"Unknown stateless in-process tool: {tool_name}")
-    return handler(arguments, resolved_rig)
-
-
-def _h_task_list(arguments: Mapping[str, Any], rig: Any, _resolved_rig: Path, _session_id: str) -> tuple[int, str]:
-    status = arguments.get("status")
-    parent = arguments.get("parent")
-    if status == "waiting_human":
-        from stigmerig.rules import classify_wait_state
-
-        rows = rig.list_tasks(status="blocked", parent_id=parent, active_only=False)
-        tasks = [
-            t for t in rows
-            if classify_wait_state("blocked", [s.strip() for s in str(t.get("tags") or "").split(",") if s.strip()]) == "waiting_human"
-        ]
-        return 0, json.dumps(tasks, indent=2)
-    return 0, json.dumps(rig.list_tasks(status=status, parent_id=parent, active_only=(status is None)), indent=2)
-
-
-def _h_task_claim(arguments: Mapping[str, Any], rig: Any, _resolved_rig: Path, _session_id: str) -> tuple[int, str]:
-    tid, agent = arguments["id"], arguments["agent"]
-    raw_ttl = arguments.get("ttl")
-    ttl = 1800 if raw_ttl is None else raw_ttl
-    if isinstance(ttl, bool) or not isinstance(ttl, int) or ttl <= 0:
-        raise ValueError("ttl must be a positive integer (> 0)")
-    if not rig.claim_task(task_id=tid, agent=agent, ttl_seconds=ttl):
-        from stigmerig.cli_dispatch import _claim_failure_reason
-
-        return 1, f"[ERROR] Failed to claim task {tid}: {_claim_failure_reason(rig, tid, agent)}"
-    payload: dict[str, Any] = {"ok": True, "task_id": tid, "claimed_by": agent}
-    if rubric := rig.get_high_friction_rubric(rig.get_task(tid) or {}):
-        payload["high_friction_rubric"] = list(rubric)
-    return 0, json.dumps(payload, indent=2)
-
-
-def _h_task_create(arguments: Mapping[str, Any], rig: Any, _resolved_rig: Path, _session_id: str) -> tuple[int, str]:
-    task = rig.create_task(
-        task_id=arguments["id"], title=arguments["title"], parent_id=arguments.get("parent"),
-        tags=arguments.get("tags"), author=arguments.get("author"),
-        archetype=arguments.get("archetype") or "diff_synthesizer", priority=arguments.get("priority", 100),
-    )
-    return 0, json.dumps(task, indent=2)
-
-
-def _h_task_get(arguments: Mapping[str, Any], rig: Any, _resolved_rig: Path, _session_id: str) -> tuple[int, str]:
-    task = rig.get_task(arguments["id"])
-    if not task:
-        return 1, f"[ERROR] Task {arguments['id']} not found"
-    out = dict(task)
-    if rubric := rig.get_high_friction_rubric(task):
-        out["high_friction_rubric"] = list(rubric)
-    return 0, json.dumps(out, indent=2)
-
-
-def _h_task_fail(arguments: Mapping[str, Any], rig: Any, _resolved_rig: Path, _session_id: str) -> tuple[int, str]:
-    if not rig.fail_task(task_id=arguments["id"], agent=arguments["agent"], reason=arguments["reason"]):
-        return 1, f"[ERROR] Failed to mark task {arguments['id']} blocked"
-    if friction := arguments.get("friction"):
-        rig.record_friction(arguments["id"], arguments["agent"], "fail", [friction])
-    return 0, f"Task {arguments['id']} marked blocked: {arguments['reason']}"
-
-
-def _h_task_cancel(arguments: Mapping[str, Any], rig: Any, _resolved_rig: Path, _session_id: str) -> tuple[int, str]:
-    tid, agent, reason = arguments["id"], arguments["agent"], arguments["reason"]
-    ok, msg = rig.transition_status(task_id=tid, new_status="cancelled", agent=agent, reason=reason)
-    if not ok:
-        return 1, f"[ERROR] Failed to cancel task {tid}: {msg}"
-    return 0, json.dumps({"ok": True, "task_id": tid, "status": msg, "action": "cancel", "reason": reason}, indent=2)
-
-
-def _h_task_defer(arguments: Mapping[str, Any], rig: Any, _resolved_rig: Path, _session_id: str) -> tuple[int, str]:
-    tid, agent, reason = arguments["id"], arguments["agent"], arguments["reason"]
-    ok, msg = rig.transition_status(task_id=tid, new_status="todo", agent=agent, reason=reason, extra_tag="deferred")
-    if not ok:
-        return 1, f"[ERROR] Failed to defer task {tid}: {msg}"
-    return 0, json.dumps({"ok": True, "task_id": tid, "status": msg, "action": "defer", "reason": reason}, indent=2)
-
-
-def _inproc_task_basic(tool_name: str, arguments: Mapping[str, Any], rig: Any) -> Optional[tuple[int, str]]:
-    basic_names = (
-        "stigmerig_task_create",
-        "stigmerig_task_list",
-        "stigmerig_task_get",
-        "stigmerig_task_claim",
-        "stigmerig_task_fail",
-        "stigmerig_task_cancel",
-        "stigmerig_task_defer",
-    )
-    if tool_name not in basic_names:
-        return None
-    return _RIG_INPROC_HANDLERS[tool_name](arguments, rig, rig.rig_dir, "")
-
-
-def _inproc_task_review(tool_name: str, arguments: Mapping[str, Any], rig: Any, session_id: str) -> tuple[int, str]:
-    from stigmerig.cli_dispatch import detect_git_diff_metrics, detect_git_touched_paths
-
-    tid = arguments["id"]
-    touched = _as_str_list(arguments.get("touched"))
-    merged_touched = list(dict.fromkeys([*(touched or ()), *detect_git_touched_paths(rig.rig_dir, tid)])) or None
-    evidence = _as_str_list(arguments.get("evidence"))
-    check_health = bool(arguments.get("check_code_health", False))
-    if tool_name == "stigmerig_task_review":
-        diff_metrics = detect_git_diff_metrics(rig.rig_dir, tid)
-        ok, msg = rig.submit_for_review(
-            task_id=tid, agent=arguments["agent"], summary=arguments["summary"],
-            verification_cmd=arguments.get("verification_cmd"), evidence_paths=evidence,
-            diff_metrics=diff_metrics, touched_paths=merged_touched, check_code_health=check_health,
-        )
-        if not ok:
-            return 1, f"[ERROR] Failed to submit task {tid} for review: {msg}"
-        return 0, json.dumps({"ok": True, "task_id": tid, "message": msg}, indent=2)
-    follow_ups = _as_str_list(arguments.get("follow_up"))
-    fu_ids: list[str] = []
-    if tool_name == "stigmerig_task_approve":
-        ok, msg = rig.approve_review(
-            task_id=tid, verifier=arguments["verifier"], session_id=session_id,
-            evidence_paths=evidence, touched_paths=merged_touched, follow_ups=follow_ups,
-            follow_up_ids_out=fu_ids, check_code_health=check_health,
-        )
-    else:
-        ok, msg = rig.complete_task(
-            task_id=tid, agent=arguments["agent"], verifier=arguments.get("verifier"),
-            session_id=session_id, evidence_paths=evidence, touched_paths=merged_touched,
-            follow_ups=follow_ups, follow_up_ids_out=fu_ids,
-            diff_metrics=detect_git_diff_metrics(rig.rig_dir, tid), check_code_health=check_health,
-        )
-    if not ok:
-        return 1, f"[ERROR] Failed task {tid}: {msg}"
-    res: dict[str, Any] = {"ok": True, "task_id": tid, "message": msg, "next_workflow_step": rig.get_next_workflow_step(tid)}
-    if fu_ids:
-        res["follow_up_ids"] = fu_ids
-    return 0, json.dumps(res, indent=2)
-
-
-def _h_plan_advance(arguments: Mapping[str, Any], rig: Any, resolved_rig: Path, _session_id: str) -> tuple[int, str]:
-    from stigmerig.plan import advance_plan_phase
-
-    res = advance_plan_phase(
-        rig=rig, epic_id=arguments["epic"], plan_path=str(resolved_rig.parent / arguments["plan"]),
-        phase_override=arguments.get("phase"), dry_run=bool(arguments.get("dry_run", False)),
-        author=arguments.get("author") or "stigmerig",
-    )
-    return (0 if res.get("ok") else 1), json.dumps(res, indent=2)
-
-
-def _h_audit_log(arguments: Mapping[str, Any], rig: Any, _resolved_rig: Path, _session_id: str) -> tuple[int, str]:
-    entry_hash = rig.log_audit(
-        task_id=arguments["task"], action=arguments["action"], agent=arguments["agent"],
-        verification_status=arguments["status"], payload=arguments.get("payload") or "",
-    )
-    return 0, f"Logged audit entry: {entry_hash}"
-
-
-def _h_audit_summary(arguments: Mapping[str, Any], rig: Any, _resolved_rig: Path, _session_id: str) -> tuple[int, str]:
-    from stigmerig.cli_dispatch import _apply_summary_min_entries
-
-    min_entries = arguments.get("min_entries")
-    if min_entries is not None and (isinstance(min_entries, bool) or not isinstance(min_entries, int) or min_entries < 0):
-        raise ValueError("--min-entries must be a non-negative integer (>= 0)")
-    raw = rig.summarize_audit_log()
-    summary = dict(raw) if isinstance(raw, dict) else {"ok": False, "error": "invalid_summary_shape"}
-    summary = _apply_summary_min_entries(summary, min_entries)
-    return (0 if summary.get("ok") is True else 1), json.dumps(summary, indent=2)
-
-
-def _h_audit_verify(arguments: Mapping[str, Any], rig: Any, resolved_rig: Path, _session_id: str) -> tuple[int, str]:
-    return _inproc_audit_verify(arguments, rig, resolved_rig)
-
-
-def _h_board_sync(_arguments: Mapping[str, Any], rig: Any, _resolved_rig: Path, _session_id: str) -> tuple[int, str]:
-    return 0, f"Board synchronized: {rig.sync_board()}"
-
-
-def _inproc_misc(tool_name: str, arguments: Mapping[str, Any], rig: Any, resolved_rig: Path) -> tuple[int, str]:
-    handler = _RIG_INPROC_HANDLERS.get(tool_name)
-    if handler is None:
-        raise ValueError(f"Unknown in-process tool: {tool_name}")
-    return handler(arguments, rig, resolved_rig, "")
-
-
-def _make_review_handler(name: str) -> Callable[[Mapping[str, Any], Any, Path, str], tuple[int, str]]:
-    return lambda a, r, _rp, sid: _inproc_task_review(name, a, r, sid)
-
-
-def _make_telem_handler(name: str) -> Callable[[Mapping[str, Any], Any, Path, str], tuple[int, str]]:
-    return lambda a, r, _rp, _sid: _inproc_telemetry(name, a, r)
-
-
-_STATELESS_INPROC_HANDLERS: dict[str, Callable[[Mapping[str, Any], Path], tuple[int, str]]] = {
-    "stigmerig_guide": _inproc_guide,
-    "stigmerig_plan_phases": _inproc_plan_phases,
-    "stigmerig_doctor": _inproc_doctor,
-    "stigmerig_policy_check": lambda a, rp: _inproc_policy("stigmerig_policy_check", a, rp),
-    "stigmerig_policy_diff": lambda a, rp: _inproc_policy("stigmerig_policy_diff", a, rp),
-    "stigmerig_nist_report": _inproc_nist_report,
-    "stigmerig_telemetry_bundle": _inproc_telemetry_bundle,
-    "stigmerig_telemetry_rbac": _inproc_telemetry_rbac,
-}
-
-_RIG_INPROC_HANDLERS: dict[str, Callable[[Mapping[str, Any], Any, Path, str], tuple[int, str]]] = {
-    "stigmerig_plan_advance": _h_plan_advance,
-    "stigmerig_task_create": _h_task_create,
-    "stigmerig_task_list": _h_task_list,
-    "stigmerig_task_get": _h_task_get,
-    "stigmerig_task_claim": _h_task_claim,
-    "stigmerig_task_review": _make_review_handler("stigmerig_task_review"),
-    "stigmerig_task_approve": _make_review_handler("stigmerig_task_approve"),
-    "stigmerig_task_done": _make_review_handler("stigmerig_task_done"),
-    "stigmerig_task_fail": _h_task_fail,
-    "stigmerig_task_cancel": _h_task_cancel,
-    "stigmerig_task_defer": _h_task_defer,
-    "stigmerig_audit_log": _h_audit_log,
-    "stigmerig_audit_summary": _h_audit_summary,
-    "stigmerig_audit_verify": _h_audit_verify,
-    "stigmerig_board_sync": _h_board_sync,
-    "stigmerig_telemetry_budget": _make_telem_handler("stigmerig_telemetry_budget"),
-    "stigmerig_telemetry_otel": _make_telem_handler("stigmerig_telemetry_otel"),
-    "stigmerig_telemetry_bands": _make_telem_handler("stigmerig_telemetry_bands"),
-    "stigmerig_telemetry_metrics": _make_telem_handler("stigmerig_telemetry_metrics"),
-    "stigmerig_telemetry_friction": _make_telem_handler("stigmerig_telemetry_friction"),
-}
-
-_INPROCESS_TOOLS: frozenset[str] = frozenset(_STATELESS_INPROC_HANDLERS) | frozenset(_RIG_INPROC_HANDLERS)
-
-
-def _dispatch_inprocess(tool_name: str, arguments: Mapping[str, Any], resolved_rig: Path, session_id: str) -> dict[str, Any]:
+class _McpSessionCache:
+    """Per-stdio-session cache of initialized StigmeRigDB handles keyed by resolved rig_dir."""
+
+    def __init__(self) -> None:
+        self._entries: dict[Path, tuple[tuple[int, int, int], Any]] = {}
+        self._lock = threading.Lock()
+
+    def get_rig(self, resolved_rig: Path) -> Any:
+        key = resolved_rig.resolve()
+        fp = _rig_fingerprint(key)
+        with self._lock:
+            existing = self._entries.get(key)
+            if existing is not None and existing[0] == fp:
+                return existing[1]
+            if existing is not None:
+                self._safe_close(existing[1])
+                del self._entries[key]
+            rig = _open_initialized_rig(resolved_rig)
+            if callable(getattr(rig, "enable_persistent_mode", None)):
+                rig.enable_persistent_mode()
+            self._entries[key] = (fp, rig)
+            return rig
+
+    @staticmethod
+    def _safe_close(rig: Any) -> None:
+        closer = getattr(rig, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception as exc:
+                log_suppressed_error("mcp_server.cache_close", exc)
+
+    def close_all(self) -> None:
+        with self._lock:
+            items = list(self._entries.values())
+            self._entries.clear()
+        for _fp, rig in items:
+            self._safe_close(rig)
+
+
+from stigmerig.mcp_inproc import (
+    _NATIVE_INPROC_HANDLERS,
+    _NATIVE_NEEDS_RIG,
+    _RIG_INPROC_HANDLERS,
+    _STATELESS_INPROC_HANDLERS,
+    _h_audit_log,
+    _h_audit_summary,
+    _h_audit_verify,
+    _h_board_sync,
+    _h_plan_advance,
+    _h_task_cancel,
+    _h_task_claim,
+    _h_task_create,
+    _h_task_defer,
+    _h_task_fail,
+    _h_task_get,
+    _h_task_list,
+    _inproc_audit_verify,
+    _inproc_doctor,
+    _inproc_guide,
+    _inproc_misc,
+    _inproc_nist_report,
+    _inproc_plan_phases,
+    _inproc_policy,
+    _inproc_stateless,
+    _inproc_task_basic,
+    _inproc_task_review,
+    _inproc_telemetry,
+    _inproc_telemetry_bundle,
+    _inproc_telemetry_rbac,
+)
+
+_INPROCESS_TOOLS: frozenset[str] = (
+    frozenset(_STATELESS_INPROC_HANDLERS) | frozenset(_RIG_INPROC_HANDLERS)
+)
+_ALL_INPROC_TOOLS: frozenset[str] = _INPROCESS_TOOLS | frozenset(_NATIVE_INPROC_HANDLERS)
+
+
+_ACTIVE_SESSION_CACHE: ContextVar[Optional[_McpSessionCache]] = ContextVar("_ACTIVE_SESSION_CACHE", default=None)
+
+
+def _dispatch_inprocess(
+    tool_name: str,
+    arguments: Mapping[str, Any],
+    resolved_rig: Path,
+    session_id: str,
+    session_cache: Optional[_McpSessionCache] = None,
+) -> dict[str, Any]:
     try:
+        active_cache = session_cache if session_cache is not None else _ACTIVE_SESSION_CACHE.get()
         if (stateless := _STATELESS_INPROC_HANDLERS.get(tool_name)) is not None:
             return _format_inproc_result(*stateless(arguments, resolved_rig))
-        rig = _open_initialized_rig(resolved_rig)
+        if (native := _NATIVE_INPROC_HANDLERS.get(tool_name)) is not None:
+            rig = (active_cache.get_rig(resolved_rig) if active_cache is not None else _open_initialized_rig(resolved_rig)) if tool_name in _NATIVE_NEEDS_RIG else None
+            return _format_inproc_result(*native(arguments, rig, resolved_rig, session_id))
+        rig = active_cache.get_rig(resolved_rig) if active_cache is not None else _open_initialized_rig(resolved_rig)
         if (handler := _RIG_INPROC_HANDLERS.get(tool_name)) is None:
             raise ValueError(f"Unknown in-process tool: {tool_name}")
         return _format_inproc_result(*handler(arguments, rig, resolved_rig, session_id))
@@ -805,6 +528,7 @@ class _CallContext:
     default_timeout: int
     runner: Optional[Callable[..., subprocess.CompletedProcess[str]]] = None
     surface: str = "full"
+    session_cache: Optional[_McpSessionCache] = None
 
 
 def _prepare_tool_call(
@@ -873,10 +597,10 @@ def _execute_tool_call(
     if prep_err is not None or tool_name is None or arguments is None:
         return prep_err or _jsonrpc_error(req_id, -32602, "Invalid tool call")
 
-    if tool_name in COMPANION_TOOL_SPECS:
+    if tool_name in _COMPANION_NAMES:
         return _execute_companion_tool_call(req_id, tool_name, arguments, config)
 
-    spec = TOOL_SPECS.get(tool_name)
+    spec = _CORE_SPECS.get(tool_name)
     if spec is None:
         return _jsonrpc_error(req_id, -32602, f"Unknown tool: {tool_name}")
 
@@ -890,8 +614,8 @@ def _execute_tool_call(
     )
     if err is not None or resolved_rig is None or argv is None:
         return err or _jsonrpc_error(req_id, -32602, "Authorization failed")
-    if ctx.runner is None and tool_name in _INPROCESS_TOOLS:
-        return _jsonrpc_result(req_id, _dispatch_inprocess(tool_name, arguments, resolved_rig, ctx.session_id))
+    if ctx.runner is None and tool_name in _ALL_INPROC_TOOLS:
+        return _jsonrpc_result(req_id, _dispatch_inprocess(tool_name, arguments, resolved_rig, ctx.session_id, ctx.session_cache))
     return _run_subprocess_tool(req_id, argv, resolved_rig.parent, max(ctx.default_timeout, spec.timeout_sec), ctx.runner)
 
 
@@ -1058,32 +782,38 @@ def run_stdio_server(
         out_stream.reconfigure(encoding="utf-8")
 
     session_id = f"mcp-{uuid.uuid4().hex[:12]}"
-    while True:
-        try:
-            raw_line, oversized = _read_bounded_line(in_stream)
-        except UnicodeDecodeError:
-            _write_jsonrpc(out_stream, _jsonrpc_error(None, -32700, "Invalid UTF-8 encoding"))
-            continue
-        if oversized:
-            _write_jsonrpc(out_stream, _jsonrpc_error(None, -32600, "Request exceeds maximum line size"))
-            continue
-        if raw_line == "":
-            break
-        if not raw_line.strip():
-            continue
-        try:
-            response = handle_jsonrpc_message(
-                raw_line,
-                config,
-                session_id=session_id,
-                default_timeout=default_timeout,
-                surface=surface,
-            )
-        except Exception as exc:  # pragma: no cover - defensive loop guard
-            print(f"[stigmerig-mcp] Internal error: {exc}", file=err_stream, flush=True)
-            continue
-        if response is not None:
-            _write_jsonrpc(out_stream, response)
+    session_cache = _McpSessionCache()
+    cache_token = _ACTIVE_SESSION_CACHE.set(session_cache)
+    try:
+        while True:
+            try:
+                raw_line, oversized = _read_bounded_line(in_stream)
+            except UnicodeDecodeError:
+                _write_jsonrpc(out_stream, _jsonrpc_error(None, -32700, "Invalid UTF-8 encoding"))
+                continue
+            if oversized:
+                _write_jsonrpc(out_stream, _jsonrpc_error(None, -32600, "Request exceeds maximum line size"))
+                continue
+            if raw_line == "":
+                break
+            if not raw_line.strip():
+                continue
+            try:
+                response = handle_jsonrpc_message(
+                    raw_line,
+                    config,
+                    session_id=session_id,
+                    default_timeout=default_timeout,
+                    surface=surface,
+                )
+            except Exception as exc:  # pragma: no cover - defensive loop guard
+                print(f"[stigmerig-mcp] Internal error: {exc}", file=err_stream, flush=True)
+                continue
+            if response is not None:
+                _write_jsonrpc(out_stream, response)
+    finally:
+        _ACTIVE_SESSION_CACHE.reset(cache_token)
+        session_cache.close_all()
     return 0
 
 

@@ -13,20 +13,8 @@ import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from stigmerig.rules import SCHEMA_VERSION
-
-_GIT_ENV_STRIP = frozenset({
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_EXTERNAL_DIFF",
-    "GIT_CONFIG_GLOBAL",
-    "GIT_CONFIG_SYSTEM",
-    "GIT_CONFIG_COUNT",
-    "GIT_CONFIG_PARAMETERS",
-})
+from stigmerig.safe_io import GIT_ENV_STRIP as _GIT_ENV_STRIP, has_sentinel_ancestor as _safe_has_sentinel
+from stigmerig.term_sanitize import sanitize_cowan_text as _clean_gate_line
 _GIT_EXCLUDES = (
     ":(exclude).stigmerig",
     ":(exclude).stigmerig/**",
@@ -496,32 +484,6 @@ def _emit_gate_tick(enabled: bool, idx: int, stage: str, t0: float) -> None:
         print(f"[gate {idx}/4] {stage} ({ms:.1f}ms)", file=sys.stderr, flush=True)
 
 
-def _resolve_gate_scan_cache_meta(  # @remove-when v0.18.0
-    ws_root: Path,
-    resolved_rig: Path,
-    *,
-    entropy: bool = False,
-) -> tuple[Path, Dict[str, str]]:
-    from stigmerig import __version__
-    from stigmerig.traps_cache import compute_config_sha, compute_registry_sha
-    from stigmerig.traps_config import _load_traps_rig_defaults
-    from stigmerig.traps_engine import discover_repo_trap_registries
-
-    defaults = _load_traps_rig_defaults(resolved_rig)
-    reg_override = defaults.get("registry_path")
-    regs = (
-        [reg_override]
-        if reg_override is not None and reg_override.exists()
-        else discover_repo_trap_registries(ws_root, resolved_rig)
-    )
-    meta = {
-        "registry_sha": compute_registry_sha(regs),
-        "config_sha": compute_config_sha(resolved_rig),
-        "scanner_version": f"{__version__}:secrets+traps:entropy={int(bool(entropy))}",
-    }
-    return resolved_rig / "gate_scan_cache.json", meta
-
-
 def _resolve_blob_cache_meta(
     ws_root: Path,
     resolved_rig: Path,
@@ -558,61 +520,6 @@ def _split_blob_findings(
         elif item.get("gate") == "traps":
             trap_items.append(item)
     return sec_items, trap_items
-
-
-def _build_legacy_cache_entries(
-    ws_root: Path,
-    cfg: Mapping[str, Any],
-    texts: Mapping[str, str],
-    eligible_hashes: Mapping[str, str],
-    by_rel: Mapping[str, tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
-) -> Dict[str, Any]:
-    from stigmerig.traps_engine import DEFAULT_EXCLUDED_FILENAMES, POLYGLOT_EXTENSIONS
-
-    rel_prefixes = tuple(
-        str(p).strip().replace("\\", "/").strip("/")
-        for p in cfg.get("scan", {}).get("exclude_rel_prefixes", ())
-        if str(p).strip()
-    )
-    excluded = set(DEFAULT_EXCLUDED_FILENAMES)
-    legacy: Dict[str, Any] = {}
-    for rel, content in texts.items():
-        if rel not in eligible_hashes:
-            continue
-        posix_rel = rel.replace("\\", "/")
-        p = ws_root / rel
-        f_sec, f_trap = by_rel.get(rel, ([], []))
-        trap_ok = (
-            p.name not in excluded
-            and p.suffix.lower() in POLYGLOT_EXTENSIONS
-            and not any(posix_rel == pref or posix_rel.startswith(pref + "/") for pref in rel_prefixes)
-        )
-        legacy[posix_rel] = {
-            "sha256": eligible_hashes[rel],
-            "size": len(content.encode("utf-8", errors="ignore")),
-            "secrets": f_sec,
-            "traps": f_trap,
-            "trap_scanned": trap_ok,
-        }
-    return legacy
-
-
-def _load_dual_cache_state(
-    ws_root: Path,
-    resolved_rig: Path,
-    entropy: bool,
-) -> tuple[tuple[Path, str, str], Dict[str, Dict[str, Any]], tuple[Path, Dict[str, str]], Dict[str, Any], bool]:
-    from stigmerig.gate_blob_cache import load_blob_cache
-    from stigmerig.traps_cache import load_gate_scan_cache
-
-    blob_meta = _resolve_blob_cache_meta(ws_root, resolved_rig, entropy=entropy)
-    legacy_path, legacy_meta = _resolve_gate_scan_cache_meta(ws_root, resolved_rig, entropy=entropy)
-    legacy_cached = load_gate_scan_cache(
-        legacy_path, legacy_meta["registry_sha"], legacy_meta["config_sha"], legacy_meta["scanner_version"]
-    )
-    legacy_trustworthy = (not legacy_path.exists()) or bool(legacy_cached)
-    entries = load_blob_cache(*blob_meta) if legacy_trustworthy else {}
-    return blob_meta, entries, (legacy_path, legacy_meta), legacy_cached, legacy_trustworthy
 
 
 def _partition_blob_cache_hits(
@@ -680,30 +587,6 @@ def _scan_and_record_blob_misses(
             )
 
 
-def _persist_dual_caches(
-    ws_root: Path,
-    cfg: Mapping[str, Any],
-    blob_bundle: tuple[tuple[Path, str, str], Dict[str, Dict[str, Any]]],
-    legacy_bundle: tuple[tuple[Path, Dict[str, str]], Dict[str, Any]],
-    scan_bundle: tuple[Mapping[str, str], Mapping[str, str], Mapping[str, tuple[List[Dict[str, Any]], List[Dict[str, Any]]]], bool],
-) -> None:
-    from stigmerig.gate_blob_cache import save_blob_cache
-    from stigmerig.traps_cache import save_gate_scan_cache
-
-    blob_meta, entries = blob_bundle
-    (legacy_path, legacy_meta), legacy_cached = legacy_bundle
-    texts, eligible_hashes, by_rel, has_misses = scan_bundle
-    legacy_entries = _build_legacy_cache_entries(ws_root, cfg, texts, eligible_hashes, by_rel)
-    legacy_stale = set(legacy_cached.keys()) != set(legacy_entries.keys())
-    if has_misses:
-        save_blob_cache(*blob_meta, entries)
-    if has_misses or legacy_stale:
-        try:
-            save_gate_scan_cache(legacy_path, legacy_meta, legacy_entries)
-        except OSError:
-            pass
-
-
 def _collect_ordered_findings(
     texts: Mapping[str, str],
     env_viols: Sequence[Dict[str, Any]],
@@ -740,14 +623,19 @@ def _run_gate_content_scans(
         sec_viols = _scan_texts_for_secrets(texts, cfg, env_viols, entropy=entropy)
         trap_viols, _ = _scan_texts_for_traps(ws_root, resolved_rig, texts, cfg)
     else:
-        blob_meta, entries, legacy_pair, legacy_cached, _ = _load_dual_cache_state(ws_root, resolved_rig, entropy)
+        from stigmerig.gate_blob_cache import load_blob_cache, save_blob_cache
+
+        blob_meta = _resolve_blob_cache_meta(ws_root, resolved_rig, entropy=entropy)
+        entries = load_blob_cache(*blob_meta)
         eligible_hashes, miss_texts, by_rel = _partition_blob_cache_hits(ws_root, texts, entries)
         _scan_and_record_blob_misses(
             ws_root, resolved_rig, cfg, (miss_texts, eligible_hashes, entries), by_rel, entropy=entropy
         )
-        _persist_dual_caches(
-            ws_root, cfg, (blob_meta, entries), (legacy_pair, legacy_cached), (texts, eligible_hashes, by_rel, bool(miss_texts))
-        )
+        stale_keys = [k for k in entries if k not in eligible_hashes]
+        for k in stale_keys:
+            entries.pop(k, None)
+        if miss_texts or stale_keys:
+            save_blob_cache(*blob_meta, entries)
         sec_viols, trap_viols = _collect_ordered_findings(texts, env_viols, by_rel)
     _emit_gate_tick(progress, 1, "secrets", t_s)
     _emit_gate_tick(progress, 2, "traps", t_s)
@@ -1006,10 +894,7 @@ _NONZERO_FAIL_WORD_RE = r"(?<![-\d])[1-9]\d*[ \t]+failed\b"
 
 
 def _has_sentinel_ancestor(path: Path) -> bool:
-    for parent in path.resolve().parents:
-        if (parent / "DO_NOT_READ_UNLESS_REQUESTED.md").exists():
-            return True
-    return False
+    return _safe_has_sentinel(path)
 
 
 def _module_exists_under_root(ws_root: Path, mod_name: str) -> bool:
@@ -1179,12 +1064,6 @@ def _suggest_gate_fix_command(report: Mapping[str, Any]) -> str:
     mode = str(report.get("mode") or "changed")
     flag = "--staged" if mode == "staged" else ("--full" if mode == "full" else "--changed")
     return f"stigmerig gate {shlex.quote(flag)} --json"
-
-
-def _clean_gate_line(text: Any) -> str:
-    from stigmerig.term_sanitize import sanitize_cowan_text
-
-    return sanitize_cowan_text(text)
 
 
 def format_gate_blocked_cowan(report: Mapping[str, Any]) -> str:

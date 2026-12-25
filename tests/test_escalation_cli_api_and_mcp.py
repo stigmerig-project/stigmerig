@@ -17,10 +17,10 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from stigmerig import cli  # noqa: E402
+from stigmerig.capabilities import CORE_CAPABILITIES  # noqa: E402
 from stigmerig.db import StigmeRigDB  # noqa: E402
 from stigmerig.mcp_tools import (  # noqa: E402
     FORBIDDEN_FLAGS,
-    TOOL_SPECS,
     build_argv,
     list_tool_definitions,
 )
@@ -302,14 +302,14 @@ def test_post_needs_you_resolve_sod_verified_principal_and_worm(
 
 def test_mcp_catalog_21_tools_readonly_escalation_contract() -> None:
     """Verify MCP catalog has 36 tools and exposes zero mutating escalation subcommands."""
-    assert len(TOOL_SPECS) == 36
+    assert len(CORE_CAPABILITIES) == 36
     assert len(list_tool_definitions()) == 36
     assert all(
-        spec.subcommand[:2] not in (("escalation", "resolve"), ("escalation", "promote"))
-        for spec in TOOL_SPECS.values()
+        cap.cli_verb[:2] not in (("escalation", "resolve"), ("escalation", "promote"))
+        for cap in CORE_CAPABILITIES
     )
-    for spec in TOOL_SPECS.values():
-        assert FORBIDDEN_FLAGS.isdisjoint(spec.flag_map.values())
+    for cap in CORE_CAPABILITIES:
+        assert FORBIDDEN_FLAGS.isdisjoint(p.cli_flag for p in cap.params if p.cli_flag is not None)
 
 
 def test_mcp_build_argv_new_oversight_tools(tmp_path: Path) -> None:

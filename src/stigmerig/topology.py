@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from stigmerig.result_types import log_suppressed_error
+
 import ast
 from collections import deque
 import os
@@ -910,8 +912,8 @@ def _parse_pyproject_scripts(text: str) -> set[str]:
                     if isinstance(val, str) and ":" in val:
                         modules.add(val.split(":", 1)[0].strip().replace(".", "/"))
                 return modules
-        except ValueError:
-            pass
+        except ValueError as exc:
+            log_suppressed_error("topology.pyproject_parse", exc)
     in_scripts = False
     for raw in text.splitlines():
         line = raw.strip()

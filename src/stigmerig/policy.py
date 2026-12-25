@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import errno
 import hashlib
 import hmac
 import json
 import os
 from pathlib import Path
 import re
-import stat
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from stigmerig.db_helpers import (
@@ -99,6 +97,31 @@ def _add_issue(issues: List[Dict[str, str]], level: str, code: str, field: str, 
 
 _MAX_POLICY_FILE_BYTES: int = 2 * 1024 * 1024
 
+from stigmerig.policy_format import (
+    _STARTER_TEAM_ROLES,
+    _clean_policy_line,
+    _format_policy_tier_text,
+    _policy_fix_hint as _pf_policy_fix_hint,
+    format_policy_apply_text,
+    format_policy_blocked_cowan as _pf_format_policy_blocked_cowan,
+    format_policy_diff_text,
+    format_policy_explain_list_text,
+    format_policy_explain_text,
+    format_policy_migrate_text,
+    format_policy_simulate_text,
+    format_policy_text as _pf_format_policy_text,
+)
+
+def _policy_fix_hint(result: Mapping[str, Any]) -> str:
+    return _pf_policy_fix_hint(result, explain_fn=explain_policy_code)
+
+def format_policy_blocked_cowan(result: Mapping[str, Any]) -> str:
+    return _pf_format_policy_blocked_cowan(result, explain_fn=explain_policy_code)
+
+def format_policy_text(result: Mapping[str, Any]) -> str:
+    return _pf_format_policy_text(result, explain_fn=explain_policy_code)
+
+
 
 def _open_regular_nonlink_bytes(
     path: Path,
@@ -106,34 +129,25 @@ def _open_regular_nonlink_bytes(
     max_bytes: int = _MAX_POLICY_FILE_BYTES,
 ) -> Tuple[Optional[bytes], Optional[str]]:
     """Read raw bytes from path after symlink/junction, size, and fd fstat checks."""
+    from stigmerig.safe_io import open_regular_nonlink
+
     if _is_reparse_link(path) or _has_rig_reparse_link(path):
         return None, "policy_symlink_blocked"
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(str(path), flags)
-    except OSError as exc:
-        if exc.errno in (errno.ELOOP, getattr(errno, "ENXIO", -1)):
+        with open_regular_nonlink(path, "rb") as fh:
+            if os.fstat(fh.fileno()).st_size > max_bytes:
+                return None, "invalid_rig_json"
+            data = fh.read(max_bytes + 1)
+            return (None, "invalid_rig_json") if len(data) > max_bytes else (data, None)
+    except ValueError as exc:
+        msg = str(exc)
+        if "symlink" in msg or "junction" in msg or "not a regular" in msg:
             return None, "policy_symlink_blocked"
-        if exc.errno == errno.ENOENT:
+        if "No such file" in msg or "ENOENT" in msg:
             return None, "missing_rig_json"
         return None, "invalid_rig_json"
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
-            return None, "policy_symlink_blocked"
-        if st.st_size > max_bytes:
-            return None, "invalid_rig_json"
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            data = fh.read(max_bytes + 1)
-            if len(data) > max_bytes:
-                return None, "invalid_rig_json"
-            return data, None
     except OSError:
         return None, "invalid_rig_json"
-    finally:
-        if fd >= 0:
-            os.close(fd)
 
 
 def _open_regular_nonlink_text(
@@ -335,12 +349,13 @@ def _check_teams_section(raw: Mapping[str, Any], issues: List[Dict[str, str]]) -
 
 
 def _check_mcp_tool_names(tools: Sequence[str], field: str, issues: List[Dict[str, str]]) -> set[str]:
+    from stigmerig.capabilities import CORE_CAPABILITIES
     from stigmerig.mcp_plugin import COMPANION_REQUIRED_TOOLS
-    from stigmerig.mcp_tools import TOOL_SPECS
 
+    core_names = {c.name for c in CORE_CAPABILITIES}
     valid: set[str] = set()
     for name in tools:
-        if name not in TOOL_SPECS and name not in COMPANION_REQUIRED_TOOLS:
+        if name not in core_names and name not in COMPANION_REQUIRED_TOOLS:
             _add_issue(issues, "FAIL", "unknown_mcp_tool", field, "Unknown MCP tool name in policy list")
         else:
             valid.add(name)
@@ -941,7 +956,7 @@ _POLICY_EXPLANATIONS: Mapping[str, Mapping[str, str]] = {
     "invalid_allowed_teams": {"title": "Invalid allowed_teams", "severity": "FAIL", "explanation": "allowed_teams is not a non-empty list of valid lowercase team slugs.", "fix_command": "Set allowed_teams to lowercase slugs such as [\"default\", \"platform\"]."},
     "duplicate_team": {"title": "Duplicate team slug", "severity": "WARN", "explanation": "allowed_teams contains duplicate entries.", "fix_command": "Deduplicate entries in allowed_teams inside rig.json."},
     "missing_default_team": {"title": "Default team omitted", "severity": "WARN", "explanation": "Team 'default' is absent from allowed_teams; task create defaults to 'default'.", "fix_command": "Add \"default\" to allowed_teams in rig.json."},
-    "unknown_mcp_tool": {"title": "Unknown MCP tool name", "severity": "FAIL", "explanation": "An MCP policy list names a tool absent from TOOL_SPECS.", "fix_command": "Replace the unknown name with a valid StigmeRig MCP tool name."},
+    "unknown_mcp_tool": {"title": "Unknown MCP tool name", "severity": "FAIL", "explanation": "An MCP policy list names a tool absent from CORE_CAPABILITIES.", "fix_command": "Replace the unknown name with a valid StigmeRig MCP tool name."},
     "invalid_mcp": {"title": "Invalid mcp section", "severity": "FAIL", "explanation": "The mcp object or one of its RBAC or boolean fields is malformed.", "fix_command": "Fix mcp fields in rig.json and rerun: stigmerig policy check --json"},
     "mcp_allow_deny_overlap": {"title": "MCP allow/deny overlap", "severity": "WARN", "explanation": "A tool appears in both mcp.allowed_tools and mcp.denied_tools.", "fix_command": "Remove the overlapping tool from allowed_tools or denied_tools."},
     "mcp_role_denied_overlap": {"title": "MCP role includes denied tool", "severity": "WARN", "explanation": "A role allowlist grants a tool that is globally denied.", "fix_command": "Remove the denied tool from mcp.roles or mcp.denied_tools."},
@@ -1166,16 +1181,6 @@ def simulate_policy_decision(
     }
 
 
-def format_policy_simulate_text(result: Mapping[str, Any]) -> str:
-    """Render concise Cowan-bounded (<=4 line) policy simulate verdict."""
-    verdict = "ALLOW" if result.get("allowed") else "DENY"
-    lines = [f"Policy Simulate: {verdict} (layer={result['deciding_layer']}, reason={result['reason_code']}, exit={result['exit_code']})"]
-    layers = result.get("layers") or {}
-    for key in ("rbac", "airgap", "escalation"):
-        if key in layers:
-            info = layers[key]
-            lines.append(f"  {key}: {info['status']} ({info['reason_code']})")
-    return "\n".join(lines)
 
 
 def _run_policy_simulate(args: Any, rig_dir: Path) -> int:
@@ -1233,84 +1238,20 @@ def add_policy_parser(subparsers: Any) -> None:
     p_tier.add_argument("--json", action="store_true", default=False, help="Emit structured JSON report")
 
 
-def format_policy_explain_list_text(result: Mapping[str, Any]) -> str:
-    """Render concise alphabetical catalog of policy issue codes."""
-    lines = [f"Policy Codes ({result.get('count', 0)}):"]
-    for item in result.get("codes") or ():
-        lines.append(f"  [{item['severity']}] {item['code']}: {item['title']}")
-    return "\n".join(lines)
 
 
-def format_policy_explain_text(result: Mapping[str, Any]) -> str:
-    """Render concise plain-text policy issue explanation."""
-    if not result.get("ok"):
-        return "Policy Explain: UNKNOWN (exit=1) — run 'stigmerig policy explain --list' to view all codes."
-    return f"[{result['severity']}] {result['code']}: {result['title']}\n  {result['explanation']}\n  Fix: {result['fix_command']}"
 
 
-def _policy_fix_hint(result: Mapping[str, Any]) -> str:
-    issues = list(result.get("issues") or ())
-    if issues and isinstance(issues[0], Mapping) and issues[0].get("code"):
-        exp = explain_policy_code(str(issues[0]["code"]))
-        if exp.get("ok") and exp.get("fix_command"):
-            return str(exp["fix_command"])
-    return "stigmerig policy explain --list"
 
 
-def _clean_policy_line(text: Any) -> str:
-    from stigmerig.term_sanitize import sanitize_cowan_text
-
-    return sanitize_cowan_text(text)
 
 
-def format_policy_blocked_cowan(result: Mapping[str, Any]) -> str:
-    """Render Cowan-capped (<=4 lines) blocked policy summary with one copyable fix command."""
-    s = result.get("summary") or {}
-    lines = [f"Policy Check: {_clean_policy_line(result['status'])} (exit={result['exit_code']}, fail={s.get('fail_count', 0)}, warn={s.get('warn_count', 0)})"]
-    issues = list(result.get("issues") or ())
-    if issues:
-        top = issues[0]
-        extra = f" (+{len(issues) - 1} more)" if len(issues) > 1 else ""
-        detail = _clean_policy_line(f"[{top['level']}] {top['code']} ({top['field']}): {top['message']}{extra}")
-        lines.append(f"  {detail}")
-    if result.get("status") != "PASS" or int(result.get("exit_code") or 0) != 0:
-        lines.append(f"  Fix: {_policy_fix_hint(result)}")
-    return "\n".join(lines[:4])
 
 
-def format_policy_text(result: Mapping[str, Any]) -> str:
-    """Render concise plain-text policy validation summary."""
-    s = result.get("summary") or {}
-    lines = [f"Policy Check: {result['status']} (exit={result['exit_code']}, fail={s.get('fail_count', 0)}, warn={s.get('warn_count', 0)})"]
-    for item in result.get("issues") or ():
-        lines.append(f"  [{item['level']}] {item['code']} ({item['field']}): {item['message']}")
-    if result.get("status") != "PASS" or int(result.get("exit_code") or 0) != 0:
-        lines.append(f"  Fix: {_policy_fix_hint(result)}")
-    return "\n".join(lines)
 
 
-def format_policy_diff_text(result: Mapping[str, Any]) -> str:
-    """Render concise plain-text profile upgrade diff preview."""
-    if not result.get("ok"):
-        return f"Policy Diff: FAIL ({result.get('error', 'invalid_rig_json')}, exit={result.get('exit_code', 2)})"
-    lines = [f"Policy Diff: {result['current_profile_guess']} -> {result['target_profile']} (add={len(result['additions'])}, change={len(result['changes'])}, issues={len(result['policy_warnings_after'])})"]
-    for k, v in (result.get("additions") or {}).items():
-        lines.append(f"  + {k}: {json.dumps(v)}")
-    for k, ch in (result.get("changes") or {}).items():
-        lines.append(f"  ~ {k}: {ch.get('from')} -> {ch.get('to')}")
-    for item in result.get("policy_warnings_after") or ():
-        lines.append(f"  [{item['level']}] {item['code']} ({item['field']}): {item['message']}")
-    return "\n".join(lines)
 
 
-def format_policy_apply_text(result: Mapping[str, Any]) -> str:
-    """Render concise plain-text policy apply summary."""
-    if not result.get("ok"):
-        tag = "ROLLED_BACK" if result.get("rolled_back") else "FAIL"
-        return f"Policy Apply: {tag} ({result.get('error', 'preflight_policy_failed')}, exit={result.get('exit_code', 1)})"
-    state = "DRY_RUN" if result.get("dry_run") else "APPLIED"
-    bak = "yes" if result.get("backup_written") else "no"
-    return f"Policy Apply: {state} ({result['current_profile_guess']} -> {result['target_profile']}, add={len(result['additions'])}, change={len(result['changes'])}, backup={bak})"
 
 
 def _run_policy_explain(args: Any) -> int:
@@ -1329,56 +1270,6 @@ def _run_policy_explain(args: Any) -> int:
     return int(result["exit_code"])
 
 
-_STARTER_TEAM_ROLES: Dict[str, List[str]] = {
-    "observer": [
-        "stigmerig_task_get",
-        "stigmerig_task_list",
-        "stigmerig_needs_you",
-        "stigmerig_press",
-        "stigmerig_audit_summary",
-        "stigmerig_audit_verify",
-        "stigmerig_policy_check",
-        "stigmerig_doctor",
-    ],
-    "builder": [
-        "stigmerig_task_get",
-        "stigmerig_task_list",
-        "stigmerig_task_claim",
-        "stigmerig_task_review",
-        "stigmerig_task_fail",
-        "stigmerig_traps_scan",
-        "stigmerig_health_diff",
-        "stigmerig_secrets_scan",
-        "stigmerig_pushback_check",
-        "stigmerig_escalation_check",
-    ],
-    "verifier": [
-        "stigmerig_task_get",
-        "stigmerig_task_list",
-        "stigmerig_task_approve",
-        "stigmerig_task_done",
-        "stigmerig_audit_summary",
-        "stigmerig_audit_verify",
-        "stigmerig_traps_scan",
-        "stigmerig_traps_verify_receipt",
-        "stigmerig_health_diff",
-        "stigmerig_secrets_scan",
-        "stigmerig_nist_report",
-    ],
-    "operator": [
-        "open_stigmerig_companion",
-        "companion_state",
-        "companion_resolve",
-        "companion_get_context",
-        "companion_press",
-        "stigmerig_guide",
-        "stigmerig_task_list",
-        "stigmerig_task_get",
-        "stigmerig_doctor",
-        "stigmerig_press",
-        "stigmerig_audit_verify",
-    ],
-}
 
 
 def _parse_migration_teams(teams: Sequence[str]) -> List[str]:
@@ -1533,25 +1424,8 @@ def migrate_rig_rbac(
     return preview
 
 
-def format_policy_migrate_text(result: Mapping[str, Any]) -> str:
-    """Render concise Cowan-bounded (<=4 line) policy migrate summary."""
-    if not result.get("ok"):
-        reason = result.get("error") or ("rolled_back" if result.get("rolled_back") else "policy_failed")
-        return f"Policy Migrate: FAIL ({reason}, exit={result.get('exit_code', 2)})"
-    return "\n".join(result.get("cowan_summary") or ())
 
 
-def _format_policy_tier_text(result: Mapping[str, Any]) -> str:
-    """Render concise Cowan-bounded (<= 4 line) policy tier verdict."""
-    if not result.get("ok"):
-        return f"Policy Tier: FAIL ({result.get('error', 'policy_tier_failed')}, exit={result.get('exit_code', 1)})"
-    mode = "dry-run" if result.get("dry_run") else "applied"
-    lines = [
-        f"Policy Tier: {result.get('target_tier')} ({mode}, db_migration=False, worm_intact={result.get('worm_triggers_intact')})",
-    ]
-    if result.get("backup_written"):
-        lines.append("Backup: rig.json.bak written")
-    return "\n".join(lines)
 
 
 def _emit_policy_tier(result: Dict[str, Any], as_json: bool) -> int:

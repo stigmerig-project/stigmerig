@@ -11,9 +11,9 @@ SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from stigmerig.capabilities import CORE_CAPABILITIES  # noqa: E402
 from stigmerig.mcp_tools import (  # noqa: E402
     FORBIDDEN_FLAGS,
-    TOOL_SPECS,
     build_argv,
     list_tool_definitions,
 )
@@ -173,9 +173,9 @@ def _has_pair(argv: list[str], flag: str, value: str) -> bool:
 
 
 def test_tool_specs_and_forbidden_flags_contract() -> None:
-    """TOOL_SPECS exposes exact 36 tools and FORBIDDEN_FLAGS blocks privilege bypasses."""
-    assert set(TOOL_SPECS.keys()) == EXPECTED_TOOLS
-    assert len(TOOL_SPECS) == 36
+    """CORE_CAPABILITIES exposes exact 36 tools and FORBIDDEN_FLAGS blocks privilege bypasses."""
+    assert {c.name for c in CORE_CAPABILITIES} == EXPECTED_TOOLS
+    assert len(CORE_CAPABILITIES) == 36
     assert FORBIDDEN_FLAGS == frozenset(
         {
             "--allow-self-approval",

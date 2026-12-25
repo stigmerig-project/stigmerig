@@ -25,6 +25,8 @@ import urllib.parse
 from stigmerig import __version__
 from stigmerig.db import StigmeRigDB, _is_link_or_junction
 from stigmerig.db_helpers import load_rig_config, resolve_rig_dir
+from stigmerig.result_types import log_suppressed_error
+from stigmerig.safe_io import has_sentinel_ancestor as _safe_has_sentinel
 from stigmerig.ui_actions import (
     _dir_has_sentinel_ci_local,
     apply_ui_needs_you_resolve,
@@ -705,21 +707,8 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
 
     def _has_sentinel_ancestor(self) -> bool:
         rig_dir, srv = self._rig_dir(), getattr(self, "server", None)
-        roots = [
-            Path(p)
-            for p in (getattr(srv, "_input_rig_dir", None), getattr(srv, "_raw_rig_dir", None), rig_dir)
-            if p is not None
-        ]
-        seen: set[str] = set()
-        for root in roots:
-            for node in (root, *root.parents):
-                key = str(node)
-                if key in seen:
-                    continue
-                seen.add(key)
-                if _dir_has_sentinel_ci_local(node):
-                    return True
-        return False
+        roots = (getattr(srv, "_input_rig_dir", None), getattr(srv, "_raw_rig_dir", None), rig_dir)
+        return any(_safe_has_sentinel(Path(p)) for p in roots if p is not None)
 
     def _handle_get_compliance_endpoint(self, parsed: urllib.parse.ParseResult, builder: Callable[[Path], tuple[int, dict[str, Any]]]) -> None:
         if parsed.query:
@@ -1096,12 +1085,12 @@ def run_ui_server(
         bound_port = httpd.server_address[1]
         try:
             print(f"Serving StigmeRig UI at http://127.0.0.1:{bound_port}")
-        except (OSError, ValueError):
-            pass
+        except (OSError, ValueError) as exc:
+            log_suppressed_error("ui_server.banner_print", exc)
         try:
             httpd.serve_forever()
-        except KeyboardInterrupt:
-            pass
+        except KeyboardInterrupt as exc:
+            log_suppressed_error("ui_server.keyboard_interrupt", exc)
 
 
 def _read_control_token(token_file: Optional[str]) -> Optional[str]:

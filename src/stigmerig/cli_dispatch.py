@@ -15,14 +15,25 @@ from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence
 if TYPE_CHECKING:
     import argparse
 
-_GIT_ENV_STRIP = frozenset({
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-})
+from stigmerig.cli_fast_parse import (
+    _BUNDLE_VALUE_FLAGS,
+    _DOCTOR_BOOL_FLAGS,
+    _consume_bundle_flag_value,
+    _consume_version_flag,
+    _fast_parse_doctor,
+    _fast_parse_gate,
+    _fast_parse_guide,
+    _fast_parse_policy,
+    _fast_parse_policy_explain,
+    _fast_parse_policy_profile,
+    _fast_parse_refocus,
+    _fast_parse_telemetry_bundle,
+    _fast_parse_traps_scan,
+    _fast_parse_ui,
+    _fast_parse_version,
+)
+
+from stigmerig.safe_io import GIT_ENV_STRIP as _GIT_ENV_STRIP
 _GIT_EXCLUDE_PATHSPECS = (
     ":(exclude).stigmerig",
     ":(exclude).stigmerig/**",
@@ -255,36 +266,6 @@ def _parse_rig_dir_prefix(raw_argv: Sequence[str]) -> Optional[tuple[Optional[st
     return rig_dir, rest
 
 
-def _fast_parse_refocus(rig_dir: Optional[str], tokens: Sequence[str]) -> Optional[SimpleNamespace]:
-    """Parse common `stigmerig refocus` flags without importing argparse or extension parsers."""
-    limit, team, no_git, as_json = 5, None, False, False
-    i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        if tok == "--no-git":
-            no_git = True
-        elif tok == "--json":
-            as_json = True
-        elif tok == "--limit" and i + 1 < len(tokens):
-            try:
-                limit = int(tokens[i + 1])
-            except ValueError:
-                return None
-            i += 1
-        elif tok.startswith("--limit="):
-            try:
-                limit = int(tok.split("=", 1)[1])
-            except ValueError:
-                return None
-        elif tok == "--team" and i + 1 < len(tokens):
-            team = tokens[i + 1]
-            i += 1
-        elif tok.startswith("--team="):
-            team = tok.split("=", 1)[1]
-        else:
-            return None
-        i += 1
-    return SimpleNamespace(command="refocus", rig_dir=rig_dir, limit=limit, team=team, no_git=no_git, json=as_json)
 
 
 def try_fast_stateless_argv(raw_argv: Sequence[str]) -> Optional[SimpleNamespace]:
@@ -314,50 +295,10 @@ def try_fast_stateless_argv(raw_argv: Sequence[str]) -> Optional[SimpleNamespace
     return None
 
 
-_BUNDLE_VALUE_FLAGS: dict[str, tuple[str, bool]] = {
-    "--output": ("output", True),
-    "--verify-manifest": ("verify_manifest", False),
-    "--verify-bundle": ("verify_bundle", False),
-    "--min-entries": ("min_entries", False),
-}
 
 
-def _consume_bundle_flag_value(tail: Sequence[str], idx: int) -> Optional[tuple[str, str, int]]:
-    tok = tail[idx]
-    if "=" in tok:
-        flag, val = tok.split("=", 1)
-        spec = _BUNDLE_VALUE_FLAGS.get(flag)
-        return (spec[0], val, idx + 1) if spec else None
-    spec = _BUNDLE_VALUE_FLAGS.get(tok)
-    if spec is None or idx + 1 >= len(tail):
-        return None
-    val = tail[idx + 1]
-    if not spec[1] and val.startswith("-"):
-        return None
-    return spec[0], val, idx + 2
 
 
-def _fast_parse_telemetry_bundle(rig_dir: Optional[str], tail: Sequence[str]) -> Optional[SimpleNamespace]:
-    vals: dict[str, Any] = {"output": None, "verify_manifest": None, "verify_bundle": None, "min_entries": None}
-    as_json, manifest, i = False, False, 0
-    while i < len(tail):
-        tok = tail[i]
-        if tok == "--json":
-            as_json, i = True, i + 1
-        elif tok == "--manifest":
-            manifest, i = True, i + 1
-        else:
-            parsed = _consume_bundle_flag_value(tail, i)
-            if parsed is None:
-                return None
-            key, val, i = parsed
-            if key == "min_entries":
-                try:
-                    val = int(val)
-                except ValueError:
-                    return None
-            vals[key] = val
-    return SimpleNamespace(command="telemetry", subcommand="bundle", manifest=manifest, json=as_json, rig_dir=rig_dir, **vals)
 
 
 def _check_bundle_flag_conflicts(args: Any) -> None:
@@ -517,114 +458,14 @@ def _run_telemetry_bundle(args: Any, rig: Any, write_output: Any) -> int:
     return 0
 
 
-def _fast_parse_policy_profile(sub: str, rig_dir: Optional[str], tail: Sequence[str]) -> Optional[SimpleNamespace]:
-    as_json, dry_run, backup, profile, i = False, False, False, None, 1
-    while i < len(tail):
-        tok = tail[i]
-        if tok == "--json":
-            as_json = True
-        elif tok == "--dry-run" and sub == "apply":
-            dry_run = True
-        elif tok == "--backup" and sub == "apply":
-            backup = True
-        elif tok == "--profile" and i + 1 < len(tail):
-            profile = tail[i + 1]
-            i += 1
-        elif tok.startswith("--profile="):
-            profile = tok.split("=", 1)[1]
-        else:
-            return None
-        i += 1
-    if profile not in ("solo", "team", "enterprise"):
-        return None
-    if sub == "diff":
-        return SimpleNamespace(command="policy", subcommand="diff", profile=profile, rig_dir=rig_dir, json=as_json)
-    return SimpleNamespace(command="policy", subcommand="apply", profile=profile, dry_run=dry_run, backup=backup, rig_dir=rig_dir, json=as_json)
 
 
-def _fast_parse_policy_explain(rig_dir: Optional[str], tail: Sequence[str]) -> Optional[SimpleNamespace]:
-    as_json, as_list, code = False, False, None
-    for tok in tail:
-        if tok == "--json":
-            as_json = True
-        elif tok == "--list":
-            as_list = True
-        elif tok.startswith("-"):
-            return None
-        elif code is None:
-            code = tok
-        else:
-            return None
-    if not ((as_list and code is None) or (not as_list and code is not None)):
-        return None
-    return SimpleNamespace(command="policy", subcommand="explain", code=code, list=as_list, rig_dir=rig_dir, json=as_json)
 
 
-_DOCTOR_BOOL_FLAGS: dict[str, str] = {
-    "--json": "json",
-    "--compact": "compact",
-    "--fix-preview": "fix_preview",
-    "--guided": "guided",
-    "--fix": "fix",
-    "--dry-run": "dry_run",
-    "--check-skills": "check_skills",
-    "--release-check": "release_check",
-    "--check-python-compat": "check_python_compat",
-    "--markdown": "markdown",
-    "--strict": "strict",
-}
 
 
-def _consume_version_flag(tail: Sequence[str], idx: int, vals: dict[str, Any], allowed: dict[str, Optional[frozenset[str]]]) -> Optional[int]:
-    tok = tail[idx]
-    if "=" in tok:
-        flag, val = tok.split("=", 1)
-        nxt = idx + 1
-    else:
-        if idx + 1 >= len(tail) or tail[idx + 1].startswith("-"):
-            return None
-        flag, val = tok, tail[idx + 1]
-        nxt = idx + 2
-    if flag not in allowed:
-        return None
-    choices = allowed[flag]
-    if choices is not None and val not in choices:
-        return None
-    vals[flag.lstrip("-").replace("-", "_")] = val
-    return nxt
 
 
-def _fast_parse_version(rig_dir: Optional[str], tail: Sequence[str]) -> Optional[SimpleNamespace]:
-    from stigmerig.versioning import BUMP_LEVELS, PRE_LABELS
-
-    if not tail or tail[0] not in ("check", "next", "bump"):
-        return None
-    sub, i = tail[0], 1
-    if sub == "check":
-        as_json = False
-        for tok in tail[1:]:
-            if tok != "--json":
-                return None
-            as_json = True
-        return SimpleNamespace(command="version", subcommand="check", rig_dir=rig_dir, json=as_json)
-    vals: dict[str, Any] = {"level": "auto", "pre": "rc", "json": False}
-    bools = {"--json": "json"}
-    allowed: dict[str, Optional[frozenset[str]]] = {"--level": BUMP_LEVELS, "--pre": PRE_LABELS}
-    if sub == "bump":
-        vals.update({"dry_run": False, "apply": False, "confirm_major": False, "task": None})
-        bools.update({"--dry-run": "dry_run", "--apply": "apply", "--confirm-major": "confirm_major"})
-        allowed["--task"] = None
-    while i < len(tail):
-        tok = tail[i]
-        if tok in bools:
-            vals[bools[tok]] = True
-            i += 1
-            continue
-        nxt = _consume_version_flag(tail, i, vals, allowed)
-        if nxt is None:
-            return None
-        i = nxt
-    return SimpleNamespace(command="version", subcommand=sub, rig_dir=rig_dir, **vals)
 
 
 def _emit_version_payload(payload: Mapping[str, Any], lines: Sequence[str], as_json: bool) -> None:
@@ -846,162 +687,16 @@ def run_version_command(args: Any, raw_rig: Path) -> int:
         return 2
 
 
-def _fast_parse_doctor(rig_dir: Optional[str], tail: Sequence[str]) -> Optional[SimpleNamespace]:
-    flags = {attr: False for attr in _DOCTOR_BOOL_FLAGS.values()}
-    output: Optional[str] = None
-    i = 0
-    while i < len(tail):
-        tok = tail[i]
-        if tok in _DOCTOR_BOOL_FLAGS:
-            flags[_DOCTOR_BOOL_FLAGS[tok]] = True
-            i += 1
-        elif tok == "--output":
-            if i + 1 >= len(tail):
-                return None
-            output = tail[i + 1]
-            i += 2
-        elif tok.startswith("--output="):
-            output = tok.split("=", 1)[1]
-            i += 1
-        else:
-            return None
-    return SimpleNamespace(command="doctor", rig_dir=rig_dir, output=output, **flags)
 
 
-def _fast_parse_policy(rig_dir: Optional[str], tail: Sequence[str]) -> Optional[SimpleNamespace]:
-    if not tail:
-        return None
-    sub = tail[0]
-    if sub == "check":
-        as_json, strict = False, False
-        for tok in tail[1:]:
-            if tok == "--json":
-                as_json = True
-            elif tok == "--strict":
-                strict = True
-            else:
-                return None
-        return SimpleNamespace(command="policy", subcommand="check", rig_dir=rig_dir, json=as_json, strict=strict)
-    if sub == "explain":
-        return _fast_parse_policy_explain(rig_dir, tail[1:])
-    if sub in ("diff", "apply"):
-        return _fast_parse_policy_profile(sub, rig_dir, tail)
-    return None
 
 
-def _fast_parse_gate(rig_dir: Optional[str], tail: Sequence[str]) -> Optional[SimpleNamespace]:
-    opts: dict[str, Any] = {
-        "changed": False, "staged": False, "full": False, "json": False,
-        "compact": False, "progress": False, "entropy": False, "policy_check": False,
-        "no_cache": False,
-        "verify_red": None, "ci_record": False, "ci_watch": False, "provider": "local",
-        "ref": "", "timeout": 1200.0, "agent": None,
-        "runner": "auto", "task": None, "rig_dir": rig_dir, "command": "gate",
-    }
-    flag_map = {
-        "--changed": "changed", "--staged": "staged", "--full": "full",
-        "--json": "json", "--compact": "compact", "--progress": "progress",
-        "--entropy": "entropy", "--policy-check": "policy_check",
-        "--no-cache": "no_cache",
-    }
-    i = 0
-    while i < len(tail):
-        tok = tail[i]
-        if tok in flag_map:
-            opts[flag_map[tok]] = True
-            i += 1
-        elif tok == "--task" and i + 1 < len(tail) and not tail[i + 1].startswith("-"):
-            opts["task"] = tail[i + 1]
-            i += 2
-        else:
-            return None
-    if (opts["changed"] + opts["staged"] + opts["full"]) > 1:
-        return None
-    return SimpleNamespace(**opts)
 
 
-def _fast_parse_guide(rig_dir: Optional[str], tail: Sequence[str]) -> Optional[SimpleNamespace]:
-    tier = "L1"
-    topic: Optional[str] = None
-    as_json = False
-    i = 0
-    while i < len(tail):
-        tok = tail[i]
-        if tok == "--json":
-            as_json = True
-            i += 1
-        elif tok == "--tier" and i + 1 < len(tail) and tail[i + 1] == "L1":
-            tier = "L1"
-            i += 2
-        elif tok == "--topic" and i + 1 < len(tail) and not tail[i + 1].startswith("-"):
-            topic = tail[i + 1]
-            i += 2
-        else:
-            return None
-    return SimpleNamespace(rig_dir=rig_dir, command="guide", tier=tier, topic=topic, json=as_json)
 
 
-def _fast_parse_ui(rig_dir: Optional[str], tail: Sequence[str]) -> Optional[SimpleNamespace]:
-    """Parse common `stigmerig ui` ensure/hook invocations without importing argparse."""
-    opts: dict[str, Any] = {
-        "ensure": False, "hook": False, "quiet": False, "json": False,
-        "auto_port": False, "allow_sentinel": False, "open": False, "app_window": False,
-        "port": None, "ui_action": None, "rig_dir": rig_dir,
-    }
-    flag_map = {
-        "--ensure": "ensure", "--hook": "hook", "--quiet": "quiet", "--json": "json",
-        "--auto-port": "auto_port", "--allow-sentinel": "allow_sentinel",
-        "--open": "open", "--app-window": "app_window",
-    }
-    i = 0
-    while i < len(tail):
-        tok = tail[i]
-        if tok in flag_map:
-            opts[flag_map[tok]] = True
-            i += 1
-        elif tok == "--port" and i + 1 < len(tail) and tail[i + 1].isdigit():
-            opts["port"] = int(tail[i + 1])
-            i += 2
-        elif tok == "--rig-dir" and i + 1 < len(tail):
-            opts["rig_dir"] = tail[i + 1]
-            i += 2
-        else:
-            return None
-    return SimpleNamespace(command="ui", **opts)
 
 
-def _fast_parse_traps_scan(rig_dir: Optional[str], tail: Sequence[str]) -> Optional[SimpleNamespace]:
-    as_json = False
-    staged = False
-    full = False
-    include_candidates = False
-    paths: list[str] = []
-    for tok in tail:
-        if tok == "--json":
-            as_json = True
-        elif tok == "--staged":
-            staged = True
-        elif tok == "--full":
-            full = True
-        elif tok == "--include-candidates":
-            include_candidates = True
-        elif tok.startswith("-"):
-            return None
-        else:
-            paths.append(tok)
-    return SimpleNamespace(
-        rig_dir=rig_dir,
-        command="traps",
-        subcommand="scan",
-        paths=paths or None,
-        registry=None,
-        include_candidates=include_candidates,
-        json=as_json,
-        write_baseline=None,
-        baseline=None,
-        staged=staged,
-        full=full,
-    )
 
 
 def _register_inline_stateless_parser(cmd: str, subparsers: Any) -> bool:
@@ -1674,10 +1369,6 @@ def _load_safe_json_object(
     if not isinstance(data, dict):
         return None, f"invalid_{noun}_json"
     return data, None
-
-
-def _validate_witness_path(raw_path: str) -> tuple[Optional[Path], Optional[str]]:
-    return _validate_safe_json_path(raw_path, noun="witness")
 
 
 def _load_witness_receipt(raw_path: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:

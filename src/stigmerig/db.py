@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import datetime
-import fnmatch
 import hashlib
 import json
 import logging
@@ -14,7 +13,6 @@ import re
 import sqlite3
 import stat
 import subprocess
-import tempfile
 import threading
 import time
 import uuid
@@ -31,6 +29,17 @@ def trap_file_lock(*args: Any, **kwargs: Any) -> Any:
     return _trap_file_lock(*args, **kwargs)
 
 
+from stigmerig.db_audit import (
+    AuditEntryHeader,
+    apply_mmap_pragma as _audit_apply_mmap_pragma,
+    compute_entry_hash as _audit_compute_entry_hash,
+    compute_payload_hash as _audit_compute_payload_hash,
+    get_persistent_queue_conn as _audit_get_persistent_queue_conn,
+    load_rig_config_cached as _audit_load_rig_config_cached,
+    open_wal_sqlite as _audit_open_wal_sqlite,
+    reset_persistent_queue_conn as _audit_reset_persistent_queue_conn,
+)
+from stigmerig.result_types import log_suppressed_error
 from stigmerig.rules import (
     SCHEMA_VERSION,
     ApproveReviewRequest,
@@ -287,9 +296,13 @@ class StigmeRigDB(_DBSchemaMixin, _DBTasksMixin):
             self._lock = _RIG_LOCKS.setdefault(str(self.rig_dir), threading.RLock())
         self._agent_events_ready: bool = False
 
+    def enable_persistent_mode(self) -> None:
+        """Enable persistent pooled SQLite and mtime-keyed rig.json caching for MCP."""
+        self._persistent_mode = True
+
     def _load_rig_config(self) -> Dict[str, Any]:
         """Parse optional review backpressure and intentional friction settings from rig.json."""
-        return load_rig_config(self.rig_dir)
+        return _audit_load_rig_config_cached(self, load_rig_config)
 
     def resolve_task_model(
         self,
@@ -573,45 +586,39 @@ class StigmeRigDB(_DBSchemaMixin, _DBTasksMixin):
         summary = "; ".join(f"{v['path']}:{v['unit']}:{v['metric']}={v['after']}" for v in remaining[:3])
         raise PermissionError(f"Code-health gate blocked task '{task['id']}': {summary}")
 
+    def close(self) -> None:
+        """Idempotently close any persistent cached connection handles."""
+        self._rig_config_cache = None
+        _audit_reset_persistent_queue_conn(self, log_suppressed_error)
+
     @staticmethod
     def _apply_mmap_pragma(conn: sqlite3.Connection, schema: str = "main") -> None:
         """Apply 256 MB memory-mapped I/O pragma for an allowed SQLite schema."""
-        if schema not in ("main", "audit_db"):
-            raise ValueError(f"Unsupported SQLite schema for mmap pragma: {schema!r}")
-        pragma_sql = "PRAGMA mmap_size = 268435456;" if schema == "main" else "PRAGMA audit_db.mmap_size = 268435456;"
-        try:
-            conn.execute(pragma_sql)
-        except sqlite3.OperationalError:
-            pass
+        _audit_apply_mmap_pragma(conn, schema=schema)
 
     @contextmanager
     def get_queue_conn(self):
-        """Create a connection to queue.db with WAL pragmas, closing on context exit."""
-        conn = sqlite3.connect(str(self.queue_db_path), timeout=5.0)
-        try:
-            conn.execute("PRAGMA journal_mode = WAL;")
-            conn.execute("PRAGMA synchronous = NORMAL;")
-            conn.execute("PRAGMA busy_timeout = 5000;")
-            conn.execute("PRAGMA cache_size = -64000;")
-            conn.execute("PRAGMA temp_store = MEMORY;")
-            self._apply_mmap_pragma(conn, "main")
-            conn.row_factory = sqlite3.Row
-            yield conn
-        finally:
-            conn.close()
+        """Create or reuse a WAL connection to queue.db."""
+        if not getattr(self, "_persistent_mode", False):
+            conn = _audit_open_wal_sqlite(self.queue_db_path, timeout=5.0)
+            try:
+                yield conn
+            finally:
+                conn.close()
+            return
+        with self._lock:
+            conn = _audit_get_persistent_queue_conn(self, log_suppressed_error)
+            try:
+                yield conn
+            except sqlite3.Error:
+                _audit_reset_persistent_queue_conn(self, log_suppressed_error)
+                raise
 
     @contextmanager
     def get_audit_conn(self):
         """Create a connection to audit.db with WAL pragmas, closing on context exit."""
-        conn = sqlite3.connect(str(self.audit_db_path), timeout=5.0)
+        conn = _audit_open_wal_sqlite(self.audit_db_path, timeout=5.0)
         try:
-            conn.execute("PRAGMA journal_mode = WAL;")
-            conn.execute("PRAGMA synchronous = NORMAL;")
-            conn.execute("PRAGMA busy_timeout = 5000;")
-            conn.execute("PRAGMA cache_size = -64000;")
-            conn.execute("PRAGMA temp_store = MEMORY;")
-            self._apply_mmap_pragma(conn, "main")
-            conn.row_factory = sqlite3.Row
             yield conn
         finally:
             conn.close()
@@ -644,12 +651,13 @@ class StigmeRigDB(_DBSchemaMixin, _DBTasksMixin):
             raise FileNotFoundError(f"Uninitialized queue database: {self.queue_db_path}; run 'stigmerig init'")
         if not self.audit_db_path.is_file():
             raise FileNotFoundError(f"Uninitialized audit database: {self.audit_db_path}")
-        conn = sqlite3.connect(str(self.queue_db_path), timeout=10.0, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode = WAL;")
-        conn.execute("PRAGMA synchronous = NORMAL;")
-        conn.execute("PRAGMA busy_timeout = 5000;")
-        self._apply_mmap_pragma(conn, "main")
+        conn = _audit_open_wal_sqlite(
+            self.queue_db_path,
+            timeout=10.0,
+            isolation_level=None,
+            cache_size=0,
+            temp_store=False,
+        )
         conn.execute("ATTACH DATABASE ? AS audit_db", (str(self.audit_db_path),))
         self._apply_mmap_pragma(conn, "audit_db")
         conn.execute("PRAGMA audit_db.synchronous = NORMAL;")
@@ -684,9 +692,10 @@ class StigmeRigDB(_DBSchemaMixin, _DBTasksMixin):
             header_err = _validate_audit_header_fields(aud_task_id, action, aud_agent, verification_status)
             if header_err is not None or not isinstance(payload_str, str):
                 raise ValueError(header_err or "payload must be a string")
-            payload_hash = hashlib.sha256(payload_str.encode("utf-8")).hexdigest()
-            raw_header = f"{tx_now}:{aud_task_id}:{action}:{aud_agent}:{verification_status}:{payload_hash}:{previous_hash}"
-            entry_hash = hashlib.sha256(raw_header.encode("utf-8")).hexdigest()
+            payload_hash = _audit_compute_payload_hash(payload_str)
+            entry_hash = _audit_compute_entry_hash(
+                AuditEntryHeader(tx_now, aud_task_id, action, aud_agent, verification_status, payload_hash, previous_hash)
+            )
             conn.execute(
                 "INSERT INTO audit_db.audit_log (timestamp, task_id, action, agent, verification_status, payload_hash, previous_hash, entry_hash) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -718,14 +727,14 @@ class StigmeRigDB(_DBSchemaMixin, _DBTasksMixin):
                 if conn.in_transaction:
                     try:
                         conn.execute("ROLLBACK;")
-                    except sqlite3.Error:
-                        pass
+                    except sqlite3.Error as exc:
+                        log_suppressed_error("db.coupled_rollback", exc)
                 raise
             finally:
                 try:
                     conn.execute("DETACH DATABASE audit_db")
-                except sqlite3.Error:
-                    pass
+                except sqlite3.Error as exc:
+                    log_suppressed_error("db.coupled_detach", exc)
                 conn.close()
 
     def claim_task(
@@ -1260,7 +1269,7 @@ class StigmeRigDB(_DBSchemaMixin, _DBTasksMixin):
         header_err = _validate_audit_header_fields(task_id, action, agent, verification_status)
         if header_err is not None or not isinstance(payload, str):
             raise ValueError(header_err or "payload must be a string")
-        payload_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        payload_hash = _audit_compute_payload_hash(payload)
         with self._lock:
             if not self.audit_db_path.is_file():
                 raise FileNotFoundError(f"Uninitialized audit database: {self.audit_db_path}")
@@ -1269,12 +1278,14 @@ class StigmeRigDB(_DBSchemaMixin, _DBTasksMixin):
     def _log_audit_unlocked(self, task_id: str, action: str, agent: str, verification_status: str, payload_hash: str) -> str:
         now = utc_now_iso()
 
-        conn = sqlite3.connect(str(self.audit_db_path), timeout=10.0, isolation_level=None)
-        conn.row_factory = sqlite3.Row
+        conn = _audit_open_wal_sqlite(
+            self.audit_db_path,
+            timeout=10.0,
+            isolation_level=None,
+            cache_size=0,
+            temp_store=False,
+        )
         try:
-            conn.execute("PRAGMA journal_mode = WAL;")
-            conn.execute("PRAGMA synchronous = NORMAL;")
-            conn.execute("PRAGMA busy_timeout = 5000;")
             conn.execute("BEGIN IMMEDIATE;")
             cur = conn.cursor()
             if not (tbl := cur.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='audit_log'").fetchone()) or "VIRTUAL TABLE" in (tbl["sql"] or "").upper():
@@ -1283,8 +1294,9 @@ class StigmeRigDB(_DBSchemaMixin, _DBTasksMixin):
             row = cur.fetchone()
             previous_hash = row["entry_hash"] if row else GENESIS_HASH
 
-            raw_header = f"{now}:{task_id}:{action}:{agent}:{verification_status}:{payload_hash}:{previous_hash}"
-            entry_hash = hashlib.sha256(raw_header.encode("utf-8")).hexdigest()
+            entry_hash = _audit_compute_entry_hash(
+                AuditEntryHeader(now, task_id, action, agent, verification_status, payload_hash, previous_hash)
+            )
 
             cur.execute(
                 """
@@ -1331,17 +1343,10 @@ class StigmeRigDB(_DBSchemaMixin, _DBTasksMixin):
         with self.get_audit_conn() as conn:
             return _read_audit_snapshot_from_conn(conn)
 
-    @staticmethod
-    def _verify_tier_b_audit_row(row: Mapping[str, Any], current_hash: Any) -> Optional[str]:
-        return _dh_verify_tier_b_audit_row(row, current_hash)
-
-    @staticmethod
-    def _verify_audit_row_link(idx: int, row: Mapping[str, Any], prev_hash: Optional[str], ctx: Tuple[str, bool, Tuple[Any, ...]]) -> Optional[str]:
-        return _dh_verify_audit_row_link(idx, row, prev_hash, ctx)
-
-    @classmethod
-    def _verify_audit_snapshot_rows(cls, snap: Mapping[str, Any]) -> Tuple[bool, str]:
-        return _dh_verify_audit_snapshot_rows(snap)
+    _verify_tier_b_audit_row = staticmethod(_dh_verify_tier_b_audit_row)
+    _verify_audit_row_link = staticmethod(_dh_verify_audit_row_link)
+    _verify_audit_snapshot_rows = staticmethod(_dh_verify_audit_snapshot_rows)
+    _build_audit_detailed_from_snapshot = staticmethod(_dh_build_audit_detailed_from_snapshot)
 
     def _is_verify_audit_chain_patched(self) -> bool:
         return type(self).verify_audit_chain is not _BASE_VERIFY_AUDIT_CHAIN or "verify_audit_chain" in self.__dict__
@@ -1354,15 +1359,6 @@ class StigmeRigDB(_DBSchemaMixin, _DBTasksMixin):
             and type(self)._read_audit_snapshot is _BASE_READ_AUDIT_SNAPSHOT
             and "_read_audit_snapshot" not in self.__dict__
         )
-
-    def _build_audit_detailed_from_snapshot(
-        self,
-        snap: Optional[Mapping[str, Any]],
-        min_entries: Optional[int],
-        chain_ok: bool,
-        msg: str,
-    ) -> Dict[str, Any]:
-        return _dh_build_audit_detailed_from_snapshot(snap, min_entries, chain_ok, msg)
 
     def _read_and_verify_audit_once(self) -> Tuple[Optional[Dict[str, Any]], bool, str]:
         if self._has_rig_instance_link() or _is_link_or_junction(self.audit_db_path):
@@ -1665,8 +1661,8 @@ class StigmeRigDB(_DBSchemaMixin, _DBTasksMixin):
                 adj = read_regular_nonlink_json(cache_path).get("adj") or {}
                 if isinstance(adj, Mapping) and adj:
                     return sum(1 for deps in adj.values() if isinstance(deps, Sequence) and clean in deps)
-            except (OSError, ValueError):
-                pass
+            except (OSError, ValueError) as exc:
+                log_suppressed_error("db.escalation_cache_read", exc)
         repo_root = self.rig_dir.parent.resolve()
         pkg_root = self._find_escalation_pkg_root(repo_root, clean)
         from stigmerig.topology import build_polyglot_topology, get_module_blast_radius

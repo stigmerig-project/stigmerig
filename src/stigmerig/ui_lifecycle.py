@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from stigmerig.result_types import log_suppressed_error
+
 import hashlib
 import json
 import os
@@ -32,8 +34,8 @@ def _read_ui_port_from_rig(rig_dir: Path) -> int:
         port = ui_cfg.get("port") if isinstance(ui_cfg, dict) else None
         if isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535:
             return port
-    except (OSError, ValueError):
-        pass
+    except (OSError, ValueError) as exc:
+        log_suppressed_error("ui_lifecycle.read_port", exc)
     return DEFAULT_PORT
 
 
@@ -59,8 +61,8 @@ def _read_bounded_stdin_json(is_hook: bool, timeout_sec: float = 0.15) -> dict[s
     def _reader() -> None:
         try:
             buf.append(sys.stdin.read(65536))
-        except OSError:
-            pass
+        except OSError as exc:
+            log_suppressed_error("ui_lifecycle.drain_stdin", exc)
 
     thr = threading.Thread(target=_reader, daemon=True)
     thr.start()
@@ -193,8 +195,8 @@ def _acquire_ui_lock(rig_dir: Path) -> Optional[int]:
                 if age > _LOCK_STALE_SECS:
                     lock_path.unlink(missing_ok=True)
                     continue
-            except OSError:
-                pass
+            except OSError as exc:
+                log_suppressed_error("ui_lifecycle.lock_probe", exc)
             time.sleep(0.05)
     return None
 
@@ -203,12 +205,12 @@ def _release_ui_lock(rig_dir: Path, fd: Optional[int]) -> None:
     if fd is not None:
         try:
             os.close(fd)
-        except OSError:
-            pass
+        except OSError as exc:
+            log_suppressed_error("ui_lifecycle.lock_fd_close", exc)
     try:
         (rig_dir / "ui.lock").unlink(missing_ok=True)
-    except OSError:
-        pass
+    except OSError as exc:
+        log_suppressed_error("ui_lifecycle.lock_unlink", exc)
 
 
 def _is_port_free(port: int) -> bool:
@@ -353,8 +355,8 @@ def _spawn_and_wait_ui(
         time.sleep(0.05)
     try:
         _terminate_pid(pid)
-    except OSError:
-        pass
+    except OSError as exc:
+        log_suppressed_error("ui_lifecycle.terminate_pid", exc)
     return {"ok": False, "error": f"StigmeRig UI failed to start on port {chosen_port}; check {resolved_rig / 'ui.log'}"}
 
 

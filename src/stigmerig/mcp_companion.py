@@ -23,20 +23,16 @@ from stigmerig.ui_federation import open_readonly_sqlite
 
 COMPANION_APP_MIME = "text/html;profile=mcp-app"
 
-COMPANION_TOOL_SPECS: dict[str, dict[str, Any]] = {  # @remove-when v0.18.0
-    spec.name: to_mcp_tool_schema(spec) for spec in COMPANION_CAPABILITIES
-}
-
 
 def list_companion_tool_definitions(
     allowed_predicate: Optional[Callable[[str], bool]] = None,
 ) -> list[dict[str, Any]]:
     """Return SEP-1865 companion tool definitions filtered by RBAC predicate."""
-    out: list[dict[str, Any]] = []
-    for name, spec in COMPANION_TOOL_SPECS.items():
-        if allowed_predicate is None or allowed_predicate(name):
-            out.append(dict(spec))
-    return out
+    return [
+        to_mcp_tool_schema(cap)
+        for cap in COMPANION_CAPABILITIES
+        if allowed_predicate is None or allowed_predicate(cap.name)
+    ]
 
 
 def load_companion_html() -> str:

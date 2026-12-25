@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from stigmerig.result_types import log_suppressed_error
+
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import fnmatch
@@ -285,8 +287,8 @@ def _symbolic_head(repo_path: Path) -> str:
                 return raw[5:].strip()
             if raw:
                 return ""
-    except OSError:
-        pass
+    except OSError as exc:
+        log_suppressed_error("wave.git_head_read", exc)
     res = subprocess.run(["git", "symbolic-ref", "-q", "HEAD"], cwd=str(repo_path), capture_output=True, text=True)
     return res.stdout.strip() if res.returncode == 0 else ""
 

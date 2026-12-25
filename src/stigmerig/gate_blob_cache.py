@@ -12,6 +12,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
+from stigmerig.result_types import log_suppressed_error
 from stigmerig.safe_io import (
     has_ancestor_reparse_link,
     is_reparse_or_junction,
@@ -261,8 +262,8 @@ def _cleanup_temp_file(tmp_path: str | None) -> None:
         return
     try:
         os.unlink(tmp_path)
-    except OSError:
-        pass
+    except OSError as exc:
+        log_suppressed_error("gate_blob_cache.cleanup_tmp", exc)
 
 
 def save_blob_cache(

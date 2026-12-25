@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
+import sys
 from typing import Any, Generic, TypeVar, Union
 
 T = TypeVar("T")
@@ -49,4 +51,40 @@ def format_error_json(err: StigmerigError) -> dict[str, Any]:
     }
 
 
-__all__ = ["Err", "Ok", "Result", "StigmerigError", "format_error_json"]
+def format_error_text(err: StigmerigError) -> str:
+    """Format a StigmerigError as a single-line predictive-coding diagnostic."""
+    return f"ERROR [{err.code}] ({err.invariant}): {err.message} | Fix: {err.hint}"
+
+
+def err_result(code: str, message: str, invariant: str, hint: str) -> Err[StigmerigError]:
+    """Construct an Err wrapping a StigmerigError payload."""
+    return Err(StigmerigError(code=code, message=message, invariant=invariant, hint=hint))
+
+
+def log_suppressed_error(
+    scope: str,
+    exc: BaseException,
+    *,
+    verbose: bool = False,
+) -> dict[str, str]:
+    """Return structured suppressed-error info; emit to stderr only when verbose."""
+    record = {
+        "scope": scope,
+        "error_type": type(exc).__name__,
+        "message": str(exc),
+    }
+    if verbose or os.environ.get("STIGMERIG_VERBOSE") == "1":
+        sys.stderr.write(f"[stigmerig:{scope}] {record['error_type']}: {record['message']}\n")
+    return record
+
+
+__all__ = [
+    "Err",
+    "Ok",
+    "Result",
+    "StigmerigError",
+    "err_result",
+    "format_error_json",
+    "format_error_text",
+    "log_suppressed_error",
+]

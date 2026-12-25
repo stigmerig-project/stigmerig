@@ -35,13 +35,22 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-GENESIS_HASH: str = "0" * 64
+from stigmerig.db_templates import (
+    DEFAULT_RIG_JSON_TEMPLATE,
+    GENESIS_HASH,
+    POLICY_TEMPLATES,
+    VERIFY_ONLY_ARCHETYPES,
+)
 
 SHA256_HEX_PATTERN: re.Pattern[str] = re.compile(r"^[0-9a-fA-F]{64}$")
 
 TIER_B_AUDIT_MARKERS: frozenset[str] = frozenset({"entry_hash", "payload_hash", "verification_status"})
 
-from stigmerig.safe_io import _LINK_REPARSE_TAGS, is_reparse_or_junction as _is_reparse_link
+from stigmerig.safe_io import (
+    _LINK_REPARSE_TAGS,
+    atomic_write_text as _safe_atomic_write_text,
+    is_reparse_or_junction as _is_reparse_link,
+)
 
 _ASCII_UINT_RE: re.Pattern[str] = re.compile(r"^[0-9]+$")
 
@@ -194,13 +203,6 @@ def parse_diffstat_metrics(raw: str) -> Dict[str, int]:
 
 
 WORKFLOW_RAILS: Tuple[str, ...] = ("diff_synthesizer", "unit_tester", "policy_gatekeeper")
-
-VERIFY_ONLY_ARCHETYPES: frozenset[str] = frozenset({
-    "unit_tester",
-    "prose_auditor",
-    "policy_gatekeeper",
-    "topology_reader",
-})
 
 DEFAULT_FRONTIER_MODEL_TOKENS: Tuple[str, ...] = _traps_mod.DEFAULT_FRONTIER_MODEL_TOKENS
 
@@ -356,29 +358,6 @@ Active multi-agent coordination environment managed by StigmeRig.
 ## Current State
 - Coordination Engine: Active
 - Task State: `.stigmerig/`
-"""
-
-DEFAULT_RIG_JSON_TEMPLATE = f"""{{
-  "version": "{__version__}",
-  "icm_enabled": true,
-  "enforce_code_health": true,
-  "max_pending_review": 3,
-  "high_friction_tags": [
-    "security",
-    "migration",
-    "infra",
-    "release",
-    "destructive"
-  ],
-  "platform_targets": {{}},
-  "freshness": {{
-    "stale_threshold_days": 180,
-    "protected_globs": [
-      "**/migrations/**",
-      "**/contracts/**"
-    ]
-  }}
-}}
 """
 
 def _dp_match_parts(pat_parts: List[str], path_parts: List[str]) -> bool:
@@ -1526,24 +1505,6 @@ def query_resource_meter_ro(rig_dir: Path) -> Dict[str, Any]:
     }
 
 
-POLICY_TEMPLATES: Dict[str, Dict[str, Any]] = {
-    "solo": {"enforce_code_health": True},
-    "team": {
-        "enforce_code_health": True,
-        "max_pending_review": 3,
-        "allowed_teams": ["default"],
-    },
-    "enterprise": {
-        "enforce_code_health": True,
-        "max_pending_review": 3,
-        "allowed_teams": ["default"],
-        "budgets": {"max_tokens": 500000, "warn_ratio": 0.8},
-        "mcp": {"denied_tools": []},
-        "plan_review": {"independence_mode": "cross_model"},
-    },
-}
-
-
 def build_profile_rig_patch(profile: str) -> Dict[str, Any]:
     """Return additive rig.json policy defaults for solo, team, or enterprise profiles."""
     import copy
@@ -1570,37 +1531,9 @@ def merge_rig_profile_dict(existing: Mapping[str, Any], profile: str) -> Dict[st
     return out
 
 
-def _replace_with_windows_retry(tmp_name: str, path: Path) -> None:
-    """Replace destination path, retrying transient Windows sharing/access locks."""
-    import time
-
-    for attempt in range(8):
-        try:
-            os.replace(tmp_name, path)
-            return
-        except PermissionError:
-            if os.name != "nt" or attempt == 7:
-                raise
-            time.sleep(0.01 * (attempt + 1))
-
-
 def atomic_write_text(path: Path, content: str) -> None:
     """Write UTF-8 text atomically via sibling temp file and os.replace."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if _is_reparse_link(path.parent) or _is_reparse_link(path):
-        raise ValueError(f"Refusing symlink or junction for atomic write: {path}")
-    import tempfile
-
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
-            fh.write(content)
-        if _is_reparse_link(path.parent) or _is_reparse_link(path):
-            raise ValueError(f"Refusing symlink or junction for atomic write: {path}")
-        _replace_with_windows_retry(tmp_name, path)
-    except BaseException:
-        Path(tmp_name).unlink(missing_ok=True)
-        raise
+    _safe_atomic_write_text(path, content, encoding="utf-8", newline="")
 
 
 def _read_rig_json_strict(rig_dir: Path) -> Optional[Dict[str, Any]]:

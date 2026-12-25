@@ -18,6 +18,7 @@ SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from stigmerig import mcp_server as mcp_server_mod  # noqa: E402
 from stigmerig.db import StigmeRigDB  # noqa: E402
 from stigmerig.mcp_guard import GuardConfig, load_guard_config  # noqa: E402
 from stigmerig.mcp_server import (  # noqa: E402
@@ -28,7 +29,7 @@ from stigmerig.mcp_server import (  # noqa: E402
     handle_jsonrpc_message,
     run_stdio_server,
 )
-from stigmerig.mcp_tools import FORBIDDEN_FLAGS, TOOL_SPECS, ToolSpec  # noqa: E402
+from stigmerig.mcp_tools import FORBIDDEN_FLAGS, ToolSpec, _append_field_args  # noqa: E402
 
 
 def _init_temp_rig(root: Path) -> Path:
@@ -262,8 +263,15 @@ def test_forbidden_flags_and_bypass_arguments_blocked_before_execution(
             flag_map={"bypass": flag},
             bool_flags=frozenset({"bypass"}),
         )
-        monkeypatch.setitem(TOOL_SPECS, "stigmerig_tampered_test", tampered_spec)
-        resp = _rpc(config, idx, "stigmerig_tampered_test", {"bypass": True}, runner=_never_run)
+        with pytest.raises(ValueError, match="Forbidden flag"):
+            _append_field_args([], tampered_spec, "bypass", True)
+
+        def _tampered_build_argv(*args: Any, **kwargs: Any) -> list[str]:
+            _append_field_args([], tampered_spec, "bypass", True)
+            return []
+
+        monkeypatch.setattr(mcp_server_mod, "build_argv", _tampered_build_argv)
+        resp = _rpc(config, idx, "stigmerig_task_list", {}, runner=_never_run)
         assert "error" in resp
         assert resp["error"]["code"] == -32602
         assert "Forbidden flag" in resp["error"]["message"]

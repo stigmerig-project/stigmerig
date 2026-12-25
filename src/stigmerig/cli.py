@@ -22,11 +22,7 @@ def StigmeRigDB(*args: Any, **kwargs: Any) -> Any:
     return _StigmeRigDB(*args, **kwargs)
 
 
-def _atomic_write_text(path: Path, content: str) -> None:
-    """Delegate atomic text write lazily to avoid eager db imports on fast paths."""
-    from stigmerig.db import _atomic_write_text as db_atomic_write
-
-    db_atomic_write(path, content)
+from stigmerig.safe_io import atomic_write_text as _atomic_write_text
 
 VALID_TASK_STATUSES = frozenset({"todo", "working", "review", "done", "blocked", "cancelled", "canceled", "archived"})
 
@@ -1948,45 +1944,41 @@ def _build_main_helpers(repo_root: Optional[Path]) -> dict[str, Any]:
     }
 
 
+_HELP_CMDS: tuple[tuple[str, str], ...] = (
+    ("init", "Initialize coordination state directory"),
+    ("task", "Manage task lifecycle"),
+    ("audit", "Manage WORM hash-chain audit log"),
+    ("nist", "Alias for NIST AI compliance report commands"),
+    ("board", "Sync Task_Board.md"),
+    ("telemetry", "Export telemetry and sequence diagrams"),
+    ("worktree", "Manage isolated git worktrees"),
+    ("traps", "Scan, seed, verify, and manage polyglot trap invariants"),
+    ("health", "Polyglot unit health, clone, and topology checks"),
+    ("secrets", "Scan files and staged diffs for credential leaks"),
+    ("checkpoint", "Create or safely restore pre-wave checkpoints"),
+    ("plan", "Parse markdown plans, check WIP caps, and advance rolling waves"),
+    ("guide", "Show on-demand CLI capabilities and rig.json policy"),
+    ("install", "Scan clients and install or check bundled StigmeRig skills"),
+    ("ui", "Serve or manage the local StigmeRig Kanban UI"),
+    ("refocus", "Print a compact post-compaction intent anchor"),
+    ("doctor", "Run read-only 4-chunk Cowan health triage"),
+    ("mcp", "Run native stdio MCP server"),
+    ("gate", "Run unified secrets, traps, health, test-lock, and Red-First receipt gate"),
+    ("policy", "Validate, preview, explain, simulate, or safely apply rig.json policy profiles"),
+    ("version", "Check, compute, and deterministically bump versions"),
+    ("escalation", "Inspect, resolve, promote, simulate, and export escalation precedents"),
+    ("pushback", "Run deterministic preflight pushback tripwires"),
+    ("press", "Render Post, Journal, and Front Page progress digests"),
+)
+_HELP_CHOICES = ",".join(name for name, _ in _HELP_CMDS)
 _TOP_LEVEL_HELP = (
-    "usage: stigmerig [-h] [--rig-dir RIG_DIR]\n"
-    "                 {init,task,audit,nist,board,telemetry,worktree,traps,health,secrets,checkpoint,plan,guide,install,ui,refocus,doctor,mcp,gate,policy,version,escalation,pushback,press} ...\n"
-    "\n"
-    "Sovereign local-first multi-agent stigmergy coordination engine\n"
-    "\n"
-    "positional arguments:\n"
-    "  {init,task,audit,nist,board,telemetry,worktree,traps,health,secrets,checkpoint,plan,guide,install,ui,refocus,doctor,mcp,gate,policy,version,escalation,pushback,press}\n"
-    "    init                Initialize coordination state directory\n"
-    "    task                Manage task lifecycle\n"
-    "    audit               Manage WORM hash-chain audit log\n"
-    "    nist                Alias for NIST AI compliance report commands\n"
-    "    board               Sync Task_Board.md\n"
-    "    telemetry           Export telemetry and sequence diagrams\n"
-    "    worktree            Manage isolated git worktrees\n"
-    "    traps               Scan, seed, verify, and manage polyglot trap invariants\n"
-    "    health              Polyglot unit health, clone, and topology checks\n"
-    "    secrets             Scan files and staged diffs for credential leaks\n"
-    "    checkpoint          Create or safely restore pre-wave checkpoints\n"
-    "    plan                Parse markdown plans, check WIP caps, and advance rolling waves\n"
-    "    guide               Show on-demand CLI capabilities and rig.json policy\n"
-    "    install             Scan clients and install or check bundled StigmeRig skills\n"
-    "    ui                  Serve or manage the local StigmeRig Kanban UI\n"
-    "    refocus             Print a compact post-compaction intent anchor\n"
-    "    doctor              Run read-only 4-chunk Cowan health triage\n"
-    "    mcp                 Run native stdio MCP server\n"
-    "    gate                Run unified secrets, traps, health, test-lock, and Red-First receipt gate\n"
-    "    policy              Validate, preview, explain, simulate, or safely apply rig.json policy profiles\n"
-    "    version             Check, compute, and deterministically bump versions\n"
-    "    escalation          Inspect, resolve, promote, simulate, and export escalation precedents\n"
-    "    pushback            Run deterministic preflight pushback tripwires\n"
-    "    press               Render Post, Journal, and Front Page progress digests\n"
-    "\n"
-    "options:\n"
-    "  -h, --help            show this help message and exit\n"
-    "  --rig-dir RIG_DIR     Path to .stigmerig state directory (defaults to $STIGMERIG_ROOT or .stigmerig)\n"
-    "\n"
-    "Command Tiers:\n"
-    "  Daily Loop:         task, plan, board, refocus, guide\n"
+    f"usage: stigmerig [-h] [--rig-dir RIG_DIR]\n                 {{{_HELP_CHOICES}}} ...\n\n"
+    "Sovereign local-first multi-agent stigmergy coordination engine\n\n"
+    f"positional arguments:\n  {{{_HELP_CHOICES}}}\n"
+    + "".join(f"    {n:<20}{d}\n" for n, d in _HELP_CMDS)
+    + "\noptions:\n  -h, --help            show this help message and exit\n"
+    "  --rig-dir RIG_DIR     Path to .stigmerig state directory (defaults to $STIGMERIG_ROOT or .stigmerig)\n\n"
+    "Command Tiers:\n  Daily Loop:         task, plan, board, refocus, guide\n"
     "  Quality & Security: gate, traps, secrets, health, pushback\n"
     "  Oversight & Release: audit, nist, telemetry, press, version\n"
     "  Governance & Admin: init, doctor, policy, escalation, checkpoint, worktree, install, mcp, ui\n"

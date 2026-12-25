@@ -18,10 +18,11 @@ SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from stigmerig.capabilities import CORE_CAPABILITIES  # noqa: E402
 from stigmerig.db import StigmeRigDB  # noqa: E402
 from stigmerig.mcp_guard import GuardConfig, load_guard_config  # noqa: E402
 from stigmerig.mcp_server import _INPROCESS_TOOLS, handle_jsonrpc_message  # noqa: E402
-from stigmerig.mcp_tools import FORBIDDEN_FLAGS, TOOL_SPECS, build_argv, list_tool_definitions  # noqa: E402
+from stigmerig.mcp_tools import FORBIDDEN_FLAGS, _build_tool_spec, build_argv, list_tool_definitions  # noqa: E402
 from stigmerig.policy import validate_rig_policy  # noqa: E402
 
 TOOL_NAME = "stigmerig_telemetry_otel"
@@ -97,14 +98,15 @@ def _span_attrs(spans: list[dict[str, Any]], name: str) -> dict[str, dict[str, A
 
 def test_catalog_and_schema_contract() -> None:
     """Catalog (36/36/28), subcommand, schema props, bool flags, and forbidden flags match contract."""
-    assert len(TOOL_SPECS) == 36
+    caps = {c.name: c for c in CORE_CAPABILITIES}
+    assert len(caps) == 36
     defs = list_tool_definitions()
     assert len(defs) == 36
     assert len(_INPROCESS_TOOLS) == 28
-    assert TOOL_NAME in TOOL_SPECS and TOOL_NAME in _INPROCESS_TOOLS
+    assert TOOL_NAME in caps and TOOL_NAME in _INPROCESS_TOOLS
     assert any(entry["name"] == TOOL_NAME for entry in defs)
 
-    spec = TOOL_SPECS[TOOL_NAME]
+    spec = _build_tool_spec(caps[TOOL_NAME])
     assert spec.subcommand == ("telemetry", "otel")
     assert spec.json_flag is False
     assert spec.bool_flags == frozenset({"include_governance"})

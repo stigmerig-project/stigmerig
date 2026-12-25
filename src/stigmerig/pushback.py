@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from stigmerig.result_types import log_suppressed_error
+
 import json
 from pathlib import Path
 import posixpath
@@ -94,8 +96,8 @@ def _load_or_build_topology(
                 cached = read_regular_nonlink_json(cache_path)
                 if _is_valid_topology_cache(cached, pkg_key, tree_digest):
                     return cached["adj"], cached["has_cycles"], False
-        except (OSError, ValueError):
-            pass
+        except (OSError, ValueError) as exc:
+            log_suppressed_error("pushback.topology_cache_read", exc)
 
     t0 = time.perf_counter()
     graph, _ = build_polyglot_topology(pkg_root)

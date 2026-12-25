@@ -14,7 +14,14 @@ import subprocess
 import tempfile
 from typing import Any, Callable, Mapping, Optional, Sequence
 
-from stigmerig.safe_io import has_ancestor_reparse_link, is_reparse_or_junction, read_regular_nonlink_text
+from stigmerig.result_types import log_suppressed_error
+from stigmerig.safe_io import (
+    GIT_ENV_STRIP as _BASE_GIT_ENV_STRIP,
+    has_ancestor_reparse_link,
+    is_reparse_or_junction,
+    read_regular_nonlink_text,
+    run_git_bounded,
+)
 
 SCHEMES: frozenset[str] = frozenset({"semver", "calver"})
 BUMP_SOURCES: frozenset[str] = frozenset({"conventional_commits", "explicit"})
@@ -54,10 +61,8 @@ _GIT_TIMEOUT_S = 10
 _PEP440_TO_SEMVER = {"a": "alpha", "b": "beta", "rc": "rc"}
 _SEMVER_TO_PEP440 = {"alpha": "a", "beta": "b", "rc": "rc"}
 _PRE_RANK = {"alpha": 0, "beta": 1, "rc": 2, None: 3}
-_GIT_ENV_STRIP: frozenset[str] = frozenset({
-    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_PREFIX",
-    "GIT_EXEC_PATH", "GIT_REPLACE_REF_BASE", "GIT_EXTERNAL_DIFF",
+_GIT_ENV_STRIP: frozenset[str] = _BASE_GIT_ENV_STRIP | frozenset({
+    "GIT_PREFIX", "GIT_EXEC_PATH", "GIT_REPLACE_REF_BASE",
     "GIT_PAGER", "GIT_TEMPLATE_DIR", "GIT_CEILING_DIRECTORIES",
 })
 
@@ -734,8 +739,8 @@ def _atomic_replace_text(path: Path, text: str) -> None:
     except Exception:
         try:
             os.unlink(tmp_name)
-        except OSError:
-            pass
+        except OSError as exc:
+            log_suppressed_error("versioning.unlink_tmp", exc)
         raise
 
 
@@ -790,18 +795,7 @@ def _clean_git_env() -> dict[str, str]:
 
 def _run_git(ws_root: Path, *args: str) -> str:
     try:
-        proc = subprocess.run(
-            ["git", *args],
-            cwd=str(ws_root),
-            env=_clean_git_env(),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=_GIT_TIMEOUT_S,
-            check=False,
-        )
+        proc = run_git_bounded(args, ws_root, timeout=_GIT_TIMEOUT_S)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ValueError(f"git command error: {type(exc).__name__}") from exc
     if proc.returncode != 0:

@@ -125,9 +125,7 @@ def _build_tool_spec(cap: CapabilitySpec) -> ToolSpec:
     )
 
 
-_SPECS: tuple[ToolSpec, ...] = tuple(_build_tool_spec(cap) for cap in CORE_CAPABILITIES)
-
-TOOL_SPECS: dict[str, ToolSpec] = {spec.name: spec for spec in _SPECS}  # @remove-when v0.18.0
+_CORE_CAP_MAP: dict[str, CapabilitySpec] = {cap.name: cap for cap in CORE_CAPABILITIES}
 
 COMPACT_TOOL_MAP: dict[str, tuple[str, ...]] = to_compact_router_map()
 
@@ -186,7 +184,7 @@ def list_tool_definitions() -> list[dict[str, Any]]:
     """Return MCP tools/list entries for all 36 typed StigmeRig tools."""
     return [
         {"name": spec.name, "description": spec.description, "inputSchema": spec.input_schema}
-        for spec in _SPECS
+        for spec in (_build_tool_spec(cap) for cap in CORE_CAPABILITIES)
     ]
 
 
@@ -260,7 +258,7 @@ def build_argv(
     python_executable: Optional[str] = None,
 ) -> list[str]:
     """Build a safe subprocess argv list from a typed tool name and arguments."""
-    spec = TOOL_SPECS[tool_name]
+    spec = _build_tool_spec(_CORE_CAP_MAP[tool_name])
     if not isinstance(arguments, Mapping):
         raise ValueError("Tool arguments must be an object mapping")
 

@@ -16,10 +16,11 @@ SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from stigmerig.capabilities import CORE_CAPABILITIES  # noqa: E402
 from stigmerig.db import StigmeRigDB  # noqa: E402
 from stigmerig.mcp_guard import GuardConfig, load_guard_config  # noqa: E402
 from stigmerig.mcp_server import _INPROCESS_TOOLS, handle_jsonrpc_message  # noqa: E402
-from stigmerig.mcp_tools import TOOL_SPECS, list_tool_definitions  # noqa: E402
+from stigmerig.mcp_tools import _build_tool_spec, list_tool_definitions  # noqa: E402
 from stigmerig.policy import validate_rig_policy  # noqa: E402
 
 COMPLIANCE_TOOLS: tuple[str, ...] = (
@@ -106,15 +107,16 @@ def _parse_inproc_json(resp: dict[str, Any], *, expect_error: bool) -> tuple[str
 
 def test_catalog_and_inprocess_parity() -> None:
     """Catalog (36), tools/list (36), _INPROCESS_TOOLS (28), and compliance schemas match contract."""
-    assert len(TOOL_SPECS) == 36
+    caps = {c.name: c for c in CORE_CAPABILITIES}
+    assert len(caps) == 36
     assert len(list_tool_definitions()) == 36
     assert len(_INPROCESS_TOOLS) == 28
 
     expected_json_flag = {"stigmerig_nist_report": False, "stigmerig_telemetry_budget": True}
     for name, want_json in expected_json_flag.items():
-        assert name in TOOL_SPECS
+        assert name in caps
         assert name in _INPROCESS_TOOLS
-        spec = TOOL_SPECS[name]
+        spec = _build_tool_spec(caps[name])
         assert spec.json_flag is want_json
         assert spec.path_fields == frozenset()
         assert spec.list_path_fields == frozenset()

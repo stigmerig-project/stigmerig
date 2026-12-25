@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from stigmerig.result_types import log_suppressed_error
+
 import argparse
 import hashlib
 import json
@@ -243,8 +245,8 @@ def _violation_rel_posix(file_path_str: str, repo_root: Optional[Path]) -> str:
             candidates.append(repo_root)
     try:
         candidates.append(Path.cwd().resolve())
-    except OSError:
-        pass
+    except OSError as exc:
+        log_suppressed_error("traps_cli.cwd_resolve", exc)
 
     for anchor in candidates:
         try:

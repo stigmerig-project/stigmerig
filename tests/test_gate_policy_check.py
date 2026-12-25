@@ -17,6 +17,7 @@ if str(SRC_DIR) not in sys.path:
 
 from stigmerig import cli  # noqa: E402
 from stigmerig import gate as gate_mod  # noqa: E402
+from stigmerig import gate_blob_cache  # noqa: E402
 from stigmerig import policy as policy_mod  # noqa: E402
 from stigmerig.cli import build_parser  # noqa: E402
 from stigmerig.cli_dispatch import (  # noqa: E402
@@ -307,15 +308,16 @@ def test_gate_policy_check_fast_path_parser_parity(tail: List[str]) -> None:
 def test_gate_policy_check_compact_json_single_line_and_scan_cache_unchanged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """--json --compact emits single-line JSON and toggling policy_check leaves gate_scan_cache.json unchanged."""
+    """--json --compact emits single-line JSON and toggling policy_check leaves gate_blob_cache unchanged."""
     _ws_root, rig_dir = _setup_workspace(tmp_path, monkeypatch, {"version": "0.3.4"})
     monkeypatch.setattr(gate_mod, "_collect_mode_paths", lambda _ws, _m: ["app.py"])
 
     res_no_policy = run_gate(rig_dir, mode="changed", policy_check=False)
     assert res_no_policy["ok"] is True
-    cache_path = rig_dir / "gate_scan_cache.json"
+    cache_path = gate_blob_cache.cache_file_path(rig_dir.resolve())
     assert cache_path.is_file()
     before_bytes = cache_path.read_bytes()
+    before_cache = json.loads(before_bytes.decode("utf-8"))
     assert "policy" not in cache_path.read_text(encoding="utf-8")
 
     rc_pass, out_pass, err_pass = _run_cli_in_cwd(
@@ -333,3 +335,5 @@ def test_gate_policy_check_compact_json_single_line_and_scan_cache_unchanged(
 
     after_bytes = cache_path.read_bytes()
     assert after_bytes == before_bytes
+    after_cache = json.loads(after_bytes.decode("utf-8"))
+    assert after_cache["config_digest"] == before_cache["config_digest"]

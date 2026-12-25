@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from stigmerig.result_types import log_suppressed_error
+
 import hashlib
 import json
 import os
@@ -752,5 +754,5 @@ def _persist_cache_safe(
     }
     try:
         save_scan_cache(cache_path, meta, entries)
-    except OSError:
-        pass
+    except OSError as exc:
+        log_suppressed_error("traps_cache.save_scan_cache", exc)

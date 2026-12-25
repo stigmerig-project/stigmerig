@@ -15,6 +15,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from stigmerig import cli  # noqa: E402
+from stigmerig.capabilities import CORE_CAPABILITIES  # noqa: E402
 from stigmerig.db import StigmeRigDB  # noqa: E402
 from stigmerig.mcp_guard import GuardConfig, load_guard_config  # noqa: E402
 from stigmerig.mcp_server import (  # noqa: E402
@@ -27,7 +28,7 @@ from stigmerig.mcp_server import (  # noqa: E402
     handle_jsonrpc_message,
     run_stdio_server,
 )
-from stigmerig.mcp_tools import TOOL_SPECS, build_argv  # noqa: E402
+from stigmerig.mcp_tools import build_argv  # noqa: E402
 
 
 def _init_temp_rig(root: Path) -> StigmeRigDB:
@@ -58,7 +59,7 @@ def _call_tool(
 
 def test_dispatch_table_invariants(tmp_path: Path) -> None:
     """Declarative handler maps partition _INPROCESS_TOOLS (28) cleanly and fail closed."""
-    assert len(TOOL_SPECS) == 36
+    assert len(CORE_CAPABILITIES) == 36
     assert len(_INPROCESS_TOOLS) == 28
     assert len(_STATELESS_INPROC_HANDLERS) == 8
     assert len(_RIG_INPROC_HANDLERS) == 20
@@ -67,7 +68,7 @@ def test_dispatch_table_invariants(tmp_path: Path) -> None:
     rig_keys = frozenset(_RIG_INPROC_HANDLERS)
     assert stateless_keys.isdisjoint(rig_keys)
     assert (stateless_keys | rig_keys) == _INPROCESS_TOOLS
-    assert _INPROCESS_TOOLS <= frozenset(TOOL_SPECS)
+    assert _INPROCESS_TOOLS <= frozenset(c.name for c in CORE_CAPABILITIES)
 
     rig = _init_temp_rig(tmp_path / "repo")
     with pytest.raises(ValueError, match="Unknown telemetry in-process tool"):

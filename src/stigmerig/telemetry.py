@@ -1375,10 +1375,8 @@ _MAX_RBAC_TABLE_KEYS = 64
 
 
 def _safe_rbac_key(raw: Any) -> str:
-    s = "".join(ch for ch in str(raw) if ch.isprintable() and ord(ch) >= 32 and ord(ch) != 127)
-    if not s or _RBAC_SECRET_RE.search(s):
-        return "<redacted>"
-    return s[:64]
+    val = _safe_telemetry_str(raw, max_len=64, default="<redacted>")
+    return val if val else "<redacted>"
 
 
 def _bucket_rbac_out_key(out: Mapping[str, Any], key: str, max_keys: int) -> str:

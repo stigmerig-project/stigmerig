@@ -20,10 +20,11 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from stigmerig import cli  # noqa: E402
+from stigmerig.capabilities import CORE_CAPABILITIES  # noqa: E402
 from stigmerig.db import StigmeRigDB  # noqa: E402
 from stigmerig.mcp_guard import GuardConfig, load_guard_config  # noqa: E402
 from stigmerig.mcp_server import _INPROCESS_TOOLS, handle_jsonrpc_message  # noqa: E402
-from stigmerig.mcp_tools import FORBIDDEN_FLAGS, TOOL_SPECS, build_argv, list_tool_definitions  # noqa: E402
+from stigmerig.mcp_tools import FORBIDDEN_FLAGS, _build_tool_spec, build_argv, list_tool_definitions  # noqa: E402
 from stigmerig.policy import validate_rig_policy  # noqa: E402
 
 TOOL_NAME = "stigmerig_telemetry_bundle"
@@ -110,13 +111,14 @@ def _write_json(path: Path, data: dict[str, Any]) -> Path:
 
 def test_contract_schema_parity_and_build_argv(tmp_path: Path) -> None:
     """Catalog, schema, forbidden flags, and build_argv leading-dash rejection match contract."""
-    assert len(TOOL_SPECS) == 36
+    caps = {c.name: c for c in CORE_CAPABILITIES}
+    assert len(caps) == 36
     defs = list_tool_definitions()
     assert len(defs) == 36
     assert len(_INPROCESS_TOOLS) == 28
-    assert TOOL_NAME in TOOL_SPECS and TOOL_NAME in _INPROCESS_TOOLS
+    assert TOOL_NAME in caps and TOOL_NAME in _INPROCESS_TOOLS
 
-    spec = TOOL_SPECS[TOOL_NAME]
+    spec = _build_tool_spec(caps[TOOL_NAME])
     assert spec.subcommand == ("telemetry", "bundle")
     assert spec.json_flag is True
     assert spec.bool_flags == frozenset({"manifest"})

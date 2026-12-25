@@ -4,14 +4,31 @@ from __future__ import annotations
 
 import json
 import os
-import stat
 from pathlib import Path
-from typing import Any
+import stat
+import subprocess
+import tempfile
+import time
+from typing import Any, IO, Optional, Sequence
 
 _MAX_SAFE_JSON_BYTES: int = 2 * 1024 * 1024
 _LINK_REPARSE_TAGS: frozenset[int] = frozenset({
     getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
     getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+})
+_SENTINEL_FILENAME_CF: str = "do_not_read_unless_requested.md"
+GIT_ENV_STRIP: frozenset[str] = frozenset({
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
 })
 
 
@@ -35,6 +52,110 @@ def has_ancestor_reparse_link(path: Path) -> bool:
     return False
 
 
+def _dir_has_sentinel(node: Path) -> bool:
+    if not node.is_dir():
+        return False
+    try:
+        return any(entry.name.casefold() == _SENTINEL_FILENAME_CF for entry in os.scandir(node))
+    except OSError:
+        return True
+
+
+def has_sentinel_ancestor(path: Path, stop_root: Optional[Path] = None) -> bool:
+    """Return True when path or an ancestor contains the airgap sentinel file."""
+    target = Path(os.path.abspath(str(path)))
+    stop = Path(os.path.abspath(str(stop_root))) if stop_root is not None else None
+    for node in (target, *target.parents):
+        if _dir_has_sentinel(node):
+            return True
+        if stop is not None and node == stop:
+            break
+    return False
+
+
+def open_regular_nonlink(path: Path, mode: str = "rb") -> IO[Any]:
+    """Open a regular non-symlink file read-only using O_NOFOLLOW and fstat checks."""
+    if mode not in ("rb", "r"):
+        raise ValueError(f"Unsupported read mode for open_regular_nonlink: {mode!r}")
+    if is_reparse_or_junction(path):
+        raise ValueError(f"Refusing symlink or reparse junction: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        raise ValueError(f"Refusing unsafe open for {path}: {exc}") from exc
+    try:
+        st_f = os.fstat(fd)
+        if not stat.S_ISREG(st_f.st_mode) or stat.S_ISLNK(st_f.st_mode):
+            raise ValueError(f"Path is not a regular file: {path}")
+        if mode == "rb":
+            return os.fdopen(fd, "rb")
+        return os.fdopen(fd, "r", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _replace_with_windows_retry(tmp_name: str, path: Path) -> None:
+    """Replace destination path, retrying transient Windows sharing locks."""
+    for attempt in range(8):
+        try:
+            os.replace(tmp_name, path)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == 7:
+                raise
+            time.sleep(0.01 * (attempt + 1))
+
+
+def atomic_write_text(
+    path: Path,
+    text: str,
+    *,
+    encoding: str = "utf-8",
+    newline: str = "\n",
+) -> None:
+    """Write text atomically via sibling temp file and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if is_reparse_or_junction(path.parent) or is_reparse_or_junction(path):
+        raise ValueError(f"Refusing symlink or junction for atomic write: {path}")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding=encoding, newline=newline) as fh:
+            fh.write(text)
+        if is_reparse_or_junction(path.parent) or is_reparse_or_junction(path):
+            raise ValueError(f"Refusing symlink or junction for atomic write: {path}")
+        _replace_with_windows_retry(tmp_name, path)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+
+
+def run_git_bounded(
+    args: Sequence[str],
+    cwd: Path,
+    timeout: int = 15,
+) -> subprocess.CompletedProcess[str]:
+    """Run git inside cwd with stripped repo env overrides and bounded timeout."""
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in GIT_ENV_STRIP and not k.startswith("GIT_CONFIG")
+    }
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        env=clean_env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=False,
+    )
+
+
 def read_regular_nonlink_text(path: Path, max_bytes: int = _MAX_SAFE_JSON_BYTES, *, errors: str = "strict") -> str:
     """Read a regular non-symlink UTF-8 text file within max_bytes or raise ValueError."""
     if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
@@ -47,26 +168,16 @@ def read_regular_nonlink_text(path: Path, max_bytes: int = _MAX_SAFE_JSON_BYTES,
         raise ValueError(f"Cannot lstat regular file {path}: {exc}") from exc
     if not stat.S_ISREG(st_l.st_mode) or stat.S_ISLNK(st_l.st_mode):
         raise ValueError(f"Path is not a regular file: {path}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(str(path), flags)
-    except OSError as exc:
-        raise ValueError(f"Refusing unsafe open for {path}: {exc}") from exc
-    try:
-        st_f = os.fstat(fd)
-        if not stat.S_ISREG(st_f.st_mode) or stat.S_ISLNK(st_f.st_mode) or st_f.st_size > max_bytes:
-            raise ValueError(f"Invalid or oversized regular file: {path}")
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
+        with open_regular_nonlink(path, "rb") as fh:
+            if os.fstat(fh.fileno()).st_size > max_bytes:
+                raise ValueError(f"Invalid or oversized regular file: {path}")
             raw_bytes = fh.read(max_bytes + 1)
         if len(raw_bytes) > max_bytes:
             raise ValueError(f"File exceeds max_bytes ({max_bytes}): {path}")
         return raw_bytes.decode("utf-8", errors=errors)
     except UnicodeDecodeError as exc:
         raise ValueError(f"Invalid UTF-8 in {path}: {exc}") from exc
-    finally:
-        if fd >= 0:
-            os.close(fd)
 
 
 def read_regular_nonlink_json_value(path: Path, max_bytes: int = _MAX_SAFE_JSON_BYTES) -> dict[str, Any] | list[Any]:

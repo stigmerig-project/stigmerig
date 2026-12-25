@@ -11,6 +11,9 @@ from pathlib import Path
 import sqlite3
 from typing import Any, Callable, Optional
 
+from stigmerig.db_audit import latest_task_audit_hash as _audit_latest_task_hash
+from stigmerig.result_types import log_suppressed_error
+from stigmerig.safe_io import has_sentinel_ancestor as _safe_has_sentinel
 from stigmerig.db import StigmeRigDB, _atomic_write_text, _is_link_or_junction, utc_now_iso
 from stigmerig.db_helpers import SHA256_HEX_PATTERN, _read_regular_nonlink_text, audit_read_cache, load_rig_config
 from stigmerig.handoff import (
@@ -72,8 +75,8 @@ def _parse_stage_row(row: dict[str, Any]) -> dict[str, str]:
             if isinstance(parsed, dict):
                 stage_name = str(parsed.get("stage") or stage_name)
                 detail = str(parsed.get("detail") or "")
-        except json.JSONDecodeError:
-            pass
+        except json.JSONDecodeError as exc:
+            log_suppressed_error("ui_actions.parse_event_detail", exc)
     return {"stage": stage_name, "topic": topic, "detail": detail, "created_at": str(row.get("created_at") or "")}
 
 
@@ -574,8 +577,7 @@ def _latest_task_audit_hash(rig_dir: Path, task_id: str) -> Optional[str]:
     if not (rig_dir / "audit.db").is_file():
         return None
     with StigmeRigDB(rig_dir=rig_dir).get_audit_conn() as aconn:
-        arow = aconn.execute("SELECT entry_hash FROM audit_log WHERE task_id = ? ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
-    return str(arow["entry_hash"]) if arow else None
+        return _audit_latest_task_hash(aconn, task_id)
 
 
 def _check_press_target(
@@ -903,12 +905,7 @@ def build_policy_payload(rig_dir: Path) -> tuple[int, dict[str, Any]]:
 
 
 def _dir_has_sentinel_ci_local(node: Path) -> bool:
-    if not node.is_dir():
-        return False
-    try:
-        return any(entry.name.casefold() == "do_not_read_unless_requested.md" for entry in os.scandir(node))
-    except OSError:
-        return True
+    return _safe_has_sentinel(node, stop_root=node)
 
 
 _BUNDLE_LEAF_FILES: tuple[str, ...] = (
