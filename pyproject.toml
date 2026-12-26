@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=61.0"]
-build-backend = "setuptools.build_meta"
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
 
 [project]
 name = "stigmerig"
-version = "0.18.0"
+version = "0.19.0"
 description = "Sovereign, local-first multi-agent stigmergy coordination engine"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -41,11 +41,16 @@ Issues = "https://github.com/stigmerig-project/stigmerig/issues"
 [project.scripts]
 stigmerig = "stigmerig.cli:main"
 
-[tool.setuptools.packages.find]
-where = ["src"]
-
-[tool.setuptools.package-data]
-stigmerig = ["skills/**/*.md", "skills/**/*.yaml", "ui/*.html", "ui/*.css", "ui/*.js", "ui/*.json", "ui/*.svg", "ui/*.ico", "ui/fonts/*", "ui/shared/*.js", "ui/views/*.js", "ui/widgets/*.js", "ui/companion/*.html"]
+[tool.maturin]
+manifest-path = "crates/stigmerig-cli/Cargo.toml"
+module-name = "stigmerig._stigmerig_rust"
+python-source = "src"
+features = ["python"]
+include = [
+    "src/stigmerig/skills/**",
+    "src/stigmerig/ui/**",
+    "src/stigmerig/_bin/**",
+]
 
 # Two-speed suite (cap workers to avoid barrier starvation):
 #   pytest -n 2 --dist=worksteal -m "not serial"

@@ -1985,9 +1985,8 @@ _TOP_LEVEL_HELP = (
 )
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    """CLI main execution routine."""
-    raw_argv = list(sys.argv[1:] if argv is None else argv)
+def _run_python_main_inner(raw_argv: Sequence[str], argv: Optional[Sequence[str]]) -> int:
+    """Execute the pure-Python CLI path after engine dispatch."""
     if raw_argv in (["--help"], ["-h"]):
         sys.stdout.write(_TOP_LEVEL_HELP)
         raise SystemExit(0)
@@ -2012,6 +2011,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return cli_dispatch.dispatch_stateful_command(args, rig, _build_main_helpers(repo_root))
     except Exception as exc:
         return _handle_cli_exception(exc, args, rig)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """CLI main execution routine with zero-overhead opt-in STIGMERIG_ENGINE dispatch."""
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    engine_env = os.environ.get("STIGMERIG_ENGINE", "").strip().lower()
+    if engine_env and engine_env != "python":
+        from stigmerig.engine_router import dispatch_rust_or_shadow
+
+        routed = dispatch_rust_or_shadow(raw_argv, lambda: _run_python_main_inner(raw_argv, argv))
+        if routed is not None:
+            return routed
+    return _run_python_main_inner(raw_argv, argv)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,3 @@
+[build]
+# Keep workspace builds deterministic and warning-clean.
+pipelining = true

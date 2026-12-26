@@ -3,6 +3,20 @@
 All notable public changes to StigmeRig are documented in this file.
 This project uses Semantic Versioning and keeps zero runtime dependencies (`dependencies = []`).
 
+## [0.19.0] - 2026-12-25
+
+### Added
+
+- **Acyclic Three-Crate Rust Core (`crates/stigmerig-domain`, `stigmerig-store`, `stigmerig-cli`):** Added pure zero-I/O domain rules, bundled `rusqlite >= 0.37` (SQLite `3.50.2`) WAL storage with all 4 WORM triggers and coupled `ATTACH DATABASE` rollback, standalone `stigmerig-cli` binary (`2,177,536 B`, `0` external DLLs), and optional `PyO3` `abi3-py310` module (`stigmerig._stigmerig_rust`).
+- **Opt-In Engine Routing & Rollback (`engine_router.py`, `engine_shadow.py`, `cli.py`):** Added `STIGMERIG_ENGINE=rust|python|shadow` defaulting to pure Python with instant zero-migration rollback. Live `shadow` mode keeps Python authoritative while comparing Rust output against an isolated `sqlite3` backup clone.
+- **Dual-SQLite Health, Benchmarks, and Maintenance Governance (`doctor.py`, `conformance.py`, `scripts/bench_rust_core.py`, `rust_maint.py`, `engine_telemetry.py`, `mcp_server.py`):** Added `python_sqlite_version` and `rust_sqlite_version` to `doctor --json`, `conformance --shadow` parity runner (`8/8` passing), cold-process benchmark harness (`--help p50 = 14.265 ms`, `task list p50 = 18.976 ms`, `p95 = 24.752 ms`), weekly `rust-maint` auto-DEFER evaluator, and opt-in `STIGMERIG_ENGINE_TELEMETRY=1` logging.
+- **Packaging, Tests, and Operator Guide (`pyproject.toml`, `packaging/pyproject-pure.toml`, `.github/workflows/wheels.yml`, `docs/RUST_CORE_GUIDE.md`):** Switched primary builds to `maturin` with zero runtime dependencies (`dependencies = []`), preserved pure-Python `setuptools` fallback wheel metadata, added 3-OS wheel/sdist/bench CI workflow, and added Windows concurrent Python+Rust WAL stress testing (`48/48` audit entries, identical Merkle root).
+
+### Changed
+
+- **Read-Only Live Store Safety (`stigmerig-store/src/tx.rs`):** Enforced `?mode=ro` URI opens with NTFS reparse-point and Unix `SQLITE_OPEN_NOFOLLOW` guards on live rigs. Restricted `immutable=1` to detached snapshot copies only.
+- **Release Notes & Guide:** Added [docs/RELEASE_NOTES_V019.md](docs/RELEASE_NOTES_V019.md) and [docs/RUST_CORE_GUIDE.md](docs/RUST_CORE_GUIDE.md). Linux and macOS CI runner verification awaits first repository push (Option A local release).
+
 ## [0.18.0] - 2026-12-25
 
 ### Added

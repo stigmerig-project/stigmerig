@@ -92,6 +92,16 @@ def _probe_queue_db_readonly(rig_dir: Path, now: str) -> Dict[str, Any]:
     return probe
 
 
+def _resolve_rust_sqlite_version() -> Optional[str]:
+    """Return bundled Rust SQLite version when _stigmerig_rust is installed, else None."""
+    try:
+        from stigmerig import _stigmerig_rust
+
+        return str(_stigmerig_rust.sqlite_version())
+    except (ImportError, AttributeError):
+        return None
+
+
 def _check_state_and_audit(rig_dir: Path, q_probe: Dict[str, Any]) -> Dict[str, Any]:
     """Chunk 1: queue.db / audit.db presence, WAL mode, and SHA-256 chain status."""
     from stigmerig.db_helpers import (
@@ -145,6 +155,8 @@ def _check_state_and_audit(rig_dir: Path, q_probe: Dict[str, Any]) -> Dict[str, 
         "audit_ok": audit_info["ok"],
         "audit_entries": audit_info["entries"],
         "merkle_root_prefix": audit_info["merkle_root"][:16],
+        "python_sqlite_version": sqlite3.sqlite_version,
+        "rust_sqlite_version": _resolve_rust_sqlite_version(),
         "issues": issues,
     }
 

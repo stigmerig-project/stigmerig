@@ -19,36 +19,15 @@ __all__ = [
     "GENESIS_HASH",
     "normalize_volatile_fields",
     "run_conformance",
+    "run_shadow_conformance",
     "main",
 ]
 
 GENESIS_HASH: str = "0" * 64
 
-_VOLATILE_KEYS: frozenset[str] = frozenset({
-    "created_at",
-    "updated_at",
-    "lease_until",
-    "elapsed_ms",
-})
+from stigmerig.engine_shadow import compare_command_outputs, normalize_volatile_fields
 
-_ULID_RE: re.Pattern[str] = re.compile(r"\b[0-9A-HJKMNP-TV-Z]{26}\b")
 _SHA256_RE: re.Pattern[str] = re.compile(r"^[0-9a-f]{64}$")
-
-
-def normalize_volatile_fields(obj: Any) -> Any:
-    """Recursively normalize volatile timestamps, durations, and ULID tokens."""
-    if isinstance(obj, Mapping):
-        return {
-            str(k): ("<VOLATILE>" if str(k) in _VOLATILE_KEYS else normalize_volatile_fields(v))
-            for k, v in obj.items()
-        }
-    if isinstance(obj, list):
-        return [normalize_volatile_fields(item) for item in obj]
-    if isinstance(obj, tuple):
-        return [normalize_volatile_fields(item) for item in obj]
-    if isinstance(obj, str):
-        return _ULID_RE.sub("<ULID>", obj)
-    return obj
 
 
 def _resolve_bin_cmd(bin_cmd: Sequence[str] | str | None = None) -> list[str]:
@@ -322,12 +301,129 @@ def run_conformance(bin_cmd: Sequence[str] | None = None) -> dict[str, Any]:
     return {"ok": len(failures) == 0, "cases_passed": passed, "failures": failures}
 
 
+def _compare_help_pair(py_cmd: Sequence[str], target_cmd: Sequence[str], cwd: Path, env: Mapping[str, str]) -> str | None:
+    py_proc = _run_cli(py_cmd, ["--help"], cwd, env)
+    tg_proc = _run_cli(target_cmd, ["--help"], cwd, env)
+    if py_proc.returncode != 0 or tg_proc.returncode != 0:
+        return f"--help rc mismatch py={py_proc.returncode} target={tg_proc.returncode}"
+    for label, text in (("python", py_proc.stdout or ""), ("target", tg_proc.stdout or "")):
+        low = text.lower()
+        if "task" not in low or "audit" not in low:
+            return f"{label} --help missing 'task' or 'audit'"
+    return None
+
+
+def _compare_audit_verify_step(
+    py_proc: subprocess.CompletedProcess[str],
+    tg_proc: subprocess.CompletedProcess[str],
+) -> str | None:
+    py_data, py_err = _parse_json_stdout(py_proc)
+    tg_data, tg_err = _parse_json_stdout(tg_proc)
+    if py_err or tg_err or not isinstance(py_data, dict) or not isinstance(tg_data, dict):
+        return py_err or tg_err or "audit verify JSON must be object"
+    if py_data.get("ok") != tg_data.get("ok") or py_data.get("entries") != tg_data.get("entries"):
+        return f"audit verify mismatch py={py_data} target={tg_data}"
+    if py_data.get("message") != tg_data.get("message"):
+        return f"audit verify message mismatch py={py_data.get('message')!r} target={tg_data.get('message')!r}"
+    return None
+
+
+def _compare_guide_step(
+    py_proc: subprocess.CompletedProcess[str],
+    tg_proc: subprocess.CompletedProcess[str],
+) -> str | None:
+    py_data, py_err = _parse_json_stdout(py_proc)
+    tg_data, tg_err = _parse_json_stdout(tg_proc)
+    if py_err or tg_err or not isinstance(py_data, dict) or not isinstance(tg_data, dict):
+        return py_err or tg_err or "guide JSON must be object"
+    if py_data.get("ok") != tg_data.get("ok") or py_data.get("tier") != tg_data.get("tier"):
+        return f"guide ok/tier mismatch py={py_data.get('tier')!r} target={tg_data.get('tier')!r}"
+    policy = tg_data.get("policy")
+    if not isinstance(policy, dict) or not isinstance(policy.get("high_friction_globs"), list):
+        return "target guide missing policy.high_friction_globs list"
+    if policy.get("capabilities") != py_data.get("policy", {}).get("capabilities"):
+        return "guide policy.capabilities mismatch"
+    return None
+
+
+def _compare_slice_step(
+    label: str,
+    args: Sequence[str],
+    pair: tuple[Sequence[str], Sequence[str]],
+    rigs: tuple[Path, Path],
+    env: Mapping[str, str],
+) -> str | None:
+    py_cmd, tg_cmd = pair
+    py_rig, tg_rig = rigs
+    py_proc = _run_cli(py_cmd, ["--rig-dir", str(py_rig), *args], py_rig.parent, env)
+    tg_proc = _run_cli(tg_cmd, ["--rig-dir", str(tg_rig), *args], tg_rig.parent, env)
+    if py_proc.returncode != tg_proc.returncode:
+        return f"{label} rc mismatch py={py_proc.returncode} target={tg_proc.returncode}"
+    if label == "audit_verify_json":
+        return _compare_audit_verify_step(py_proc, tg_proc)
+    if label == "guide_json":
+        return _compare_guide_step(py_proc, tg_proc)
+    diff = compare_command_outputs(py_proc, tg_proc, py_rig_path=str(py_rig), rust_rig_path=str(tg_rig))
+    return None if diff["match"] else f"{label} output mismatch: {diff['diffs'][:3]}"
+
+
+def run_shadow_conformance(bin_cmd: Sequence[str] | str | None = None) -> dict[str, Any]:
+    """Run v0.19.0 native slice parity checks against isolated Python-seeded snapshot clones."""
+    from stigmerig.engine_shadow import clone_rig_snapshot
+
+    py_cmd = [sys.executable, "-m", "stigmerig"]
+    tg_cmd = _resolve_bin_cmd(bin_cmd)
+    env = _build_clean_env()
+    env.pop("STIGMERIG_ENGINE", None)
+    failures: list[dict[str, str]] = []
+    passed = 0
+    with tempfile.TemporaryDirectory(prefix="stigmerig-shadow-conf-") as tmp:
+        root = Path(tmp)
+        seed_dir = root / "seed"
+        seed_dir.mkdir()
+        init_err = _run_ok_steps(
+            py_cmd,
+            seed_dir,
+            env,
+            [
+                ("seed_init", ["init"]),
+                ("seed_task", ["task", "create", "--id", "TSK-SHD-001", "--title", "Shadow parity task"]),
+            ],
+        )
+        if init_err is not None:
+            return {"ok": False, "cases_passed": 0, "failures": [{"case": "seed", "reason": init_err}]}
+        py_rig = clone_rig_snapshot(seed_dir / ".stigmerig", root / "py" / ".stigmerig")
+        tg_rig = clone_rig_snapshot(seed_dir / ".stigmerig", root / "tg" / ".stigmerig")
+        cases: list[tuple[str, Sequence[str] | None]] = [
+            ("help", None),
+            ("guide_json", ["guide", "--json"]),
+            ("refocus_no_git", ["refocus", "--no-git"]),
+            ("task_list_json", ["task", "list", "--json"]),
+            ("task_get", ["task", "get", "--id", "TSK-SHD-001"]),
+            ("task_claim_json", ["task", "claim", "--id", "TSK-SHD-001", "--agent", "builder/agent-a", "--json"]),
+            ("task_review", ["task", "review", "--id", "TSK-SHD-001", "--agent", "builder/agent-a", "--summary", "Ready"]),
+            ("audit_verify_json", ["audit", "verify", "--json"]),
+        ]
+        for name, argv in cases:
+            err = (
+                _compare_help_pair(py_cmd, tg_cmd, py_rig.parent, env)
+                if argv is None
+                else _compare_slice_step(name, argv, (py_cmd, tg_cmd), (py_rig, tg_rig), env)
+            )
+            if err is None:
+                passed += 1
+            else:
+                failures.append({"case": name, "reason": err})
+    return {"ok": len(failures) == 0, "cases_passed": passed, "failures": failures}
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint emitting conformance JSON and exit code 0 iff ok."""
     parser = argparse.ArgumentParser(description="StigmeRig black-box CLI conformance runner")
     parser.add_argument("--bin", dest="bin_cmd", default=None, help="Target stigmerig binary or command")
+    parser.add_argument("--shadow", action="store_true", help="Run isolated v0.19.0 native slice shadow parity")
     args = parser.parse_args(argv)
-    result = run_conformance(bin_cmd=args.bin_cmd)
+    result = run_shadow_conformance(bin_cmd=args.bin_cmd) if args.shadow else run_conformance(bin_cmd=args.bin_cmd)
     sys.stdout.write(json.dumps(result, indent=2) + "\n")
     return 0 if result["ok"] else 1
 

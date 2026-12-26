@@ -1,0 +1,62 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stigmerig"
+version = "0.19.0"
+description = "Sovereign, local-first multi-agent stigmergy coordination engine"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [
+    { name = "StigmeRig Contributors" }
+]
+keywords = ["stigmergy", "multi-agent", "coordination", "swarm", "worktree"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Build Tools",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-cov>=5.0.0",
+    "pytest-xdist>=3.5.0",
+    "pytest-timeout>=2.3.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/stigmerig-project/stigmerig"
+Repository = "https://github.com/stigmerig-project/stigmerig"
+Issues = "https://github.com/stigmerig-project/stigmerig/issues"
+
+[project.scripts]
+stigmerig = "stigmerig.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+stigmerig = ["skills/**/*.md", "skills/**/*.yaml", "ui/*.html", "ui/*.css", "ui/*.js", "ui/*.json", "ui/*.svg", "ui/*.ico", "ui/fonts/*", "ui/shared/*.js", "ui/views/*.js", "ui/widgets/*.js", "ui/companion/*.html"]
+
+# Two-speed suite (cap workers to avoid barrier starvation):
+#   pytest -n 2 --dist=worksteal -m "not serial"
+#   pytest -n 0 -m serial
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+timeout = 120
+markers = [
+    "serial: concurrency stress tests sensitive to high xdist worker contention (run with -n 2 or -n 0)",
+    "unit: fast pure-Python unit tests without SQLite or git subprocess I/O",
+    "sqlite: tests exercising local SQLite queue/audit databases",
+    "git_io: tests invoking git subprocesses or worktrees",
+]

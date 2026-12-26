@@ -585,6 +585,24 @@ def _execute_companion_tool_call(
     return _jsonrpc_result(req_id, _format_inproc_result(rc, text))
 
 
+def _start_warm_telemetry_timer() -> int | None:
+    """Return perf_counter_ns start timestamp when warm_mcp telemetry is enabled."""
+    return time.perf_counter_ns() if os.environ.get("STIGMERIG_ENGINE_TELEMETRY") == "1" else None
+
+
+def _maybe_record_warm_telemetry(resolved_rig: Path, tool_name: str, start_ns: int | None) -> None:
+    """Record warm_mcp invocation timing when STIGMERIG_ENGINE_TELEMETRY=1."""
+    if start_ns is None:
+        return
+    elapsed_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
+    try:
+        from stigmerig.engine_telemetry import record_invocation
+
+        record_invocation(resolved_rig, "warm_mcp", tool_name, elapsed_ms)
+    except (OSError, ValueError) as exc:
+        log_suppressed_error("mcp.warm_telemetry", exc)
+
+
 def _execute_tool_call(
     req_id: Any,
     params: Any,
@@ -614,9 +632,13 @@ def _execute_tool_call(
     )
     if err is not None or resolved_rig is None or argv is None:
         return err or _jsonrpc_error(req_id, -32602, "Authorization failed")
+    start_ns = _start_warm_telemetry_timer()
     if ctx.runner is None and tool_name in _ALL_INPROC_TOOLS:
-        return _jsonrpc_result(req_id, _dispatch_inprocess(tool_name, arguments, resolved_rig, ctx.session_id, ctx.session_cache))
-    return _run_subprocess_tool(req_id, argv, resolved_rig.parent, max(ctx.default_timeout, spec.timeout_sec), ctx.runner)
+        resp = _jsonrpc_result(req_id, _dispatch_inprocess(tool_name, arguments, resolved_rig, ctx.session_id, ctx.session_cache))
+    else:
+        resp = _run_subprocess_tool(req_id, argv, resolved_rig.parent, max(ctx.default_timeout, spec.timeout_sec), ctx.runner)
+    _maybe_record_warm_telemetry(resolved_rig, tool_name, start_ns)
+    return resp
 
 
 def _handle_tools_list(req_id: Any, config: GuardConfig, surface: str) -> dict[str, Any]:
