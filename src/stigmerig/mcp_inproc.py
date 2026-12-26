@@ -383,14 +383,74 @@ def _n_needs_you(arguments: Mapping[str, Any], rig: Any, _resolved_rig: Path, _s
     return _capture_cli_call(lambda: _run_task_list(ns, rig))
 
 
-def _n_press(arguments: Mapping[str, Any], rig: Any, _resolved_rig: Path, _session_id: str) -> tuple[int, str]:
+def _resolve_press_allow_personal(arguments: Mapping[str, Any], role: Optional[str]) -> bool:
+    raw = arguments.get("allow_personal")
+    if raw is not None and not isinstance(raw, bool):
+        raise ValueError("allow_personal must be boolean")
+    allow_personal = raw is True
+    effective_role = (role or "").strip()
+    if allow_personal and effective_role != "admin":
+        from stigmerig.mcp_guard import McpPermissionError
+
+        raise McpPermissionError(
+            "allow_personal requires admin role and explicit allow_personal=True",
+            code="personal_airgap_denied",
+        )
+    return allow_personal
+
+
+def _validate_press_federated_rigs(
+    rigs_arg: Optional[list[str]],
+    federated: bool,
+    resolved_rig: Path,
+) -> list[Path]:
+    from stigmerig.ui_federation import validate_federate_rig_dir
+
+    if not federated and not rigs_arg:
+        return []
+    targets = rigs_arg if rigs_arg else [str(resolved_rig)]
+    validated: list[Path] = []
+    for raw in targets:
+        cand = Path(raw)
+        if not cand.is_absolute():
+            rel_cand = resolved_rig.parent / cand
+            if rel_cand.exists() or not cand.exists():
+                cand = rel_cand
+        validated.append(validate_federate_rig_dir(cand, primary_rig=resolved_rig))
+    return validated
+
+
+def _n_press(
+    arguments: Mapping[str, Any],
+    rig: Any,
+    resolved_rig: Path,
+    _session_id: str,
+    *,
+    role: Optional[str] = None,
+    config: Optional[Any] = None,
+) -> tuple[int, str]:
     from stigmerig.cli_dispatch import _run_press_command
 
+    if config is not None:
+        _guard_inproc_arg_paths(arguments, resolved_rig, config)
+    allow_personal = _resolve_press_allow_personal(arguments, role)
+    raw_fed = arguments.get("federated")
+    if raw_fed is not None and not isinstance(raw_fed, bool):
+        raise ValueError("federated must be boolean")
+    rigs_arg = _as_str_list(arguments.get("rigs"))
+    is_federated = bool(raw_fed) or bool(rigs_arg)
+    validated_rigs = _validate_press_federated_rigs(rigs_arg, is_federated, resolved_rig)
     fmt = arguments.get("format") or "json"
     ns = SimpleNamespace(
-        scope=arguments.get("scope") or "rig", id=arguments.get("id"),
-        format=fmt, json=(fmt == "json"), output=None, federated=False,
-        rigs=None, allow_personal=False,
+        scope=arguments.get("scope") or "rig",
+        id=arguments.get("id"),
+        format=fmt,
+        json=(fmt == "json"),
+        output=None,
+        federated=is_federated,
+        rigs=rigs_arg,
+        federate_rigs=[str(p) for p in validated_rigs] if is_federated else None,
+        allow_personal=allow_personal,
     )
     return _capture_cli_call(lambda: _run_press_command(ns, rig))
 
@@ -465,7 +525,7 @@ _ACTOR_FIELDS_BY_TOOL: dict[str, tuple[str, ...]] = {
 _PATH_ARG_KEYS: frozenset[str] = frozenset({
     "plan", "witness", "verify_bundle", "verify_manifest", "registry", "baseline", "file",
 })
-_LIST_PATH_ARG_KEYS: frozenset[str] = frozenset({"evidence", "touched", "paths"})
+_LIST_PATH_ARG_KEYS: frozenset[str] = frozenset({"evidence", "touched", "paths", "rigs"})
 
 
 def _guard_inproc_arg_paths(arguments: Mapping[str, Any], resolved_rig: Path, config: Optional[Any]) -> None:
@@ -559,7 +619,7 @@ def _bind_inproc_actor(
 
 def _wrap_rig_handler(
     tool_name: str,
-    fn: Callable[[Mapping[str, Any], Any, Path, str], tuple[int, str]],
+    fn: Callable[..., tuple[int, str]],
 ) -> Callable[..., tuple[int, str]]:
     def _wrapped(
         arguments: Mapping[str, Any],
@@ -572,6 +632,8 @@ def _wrap_rig_handler(
     ) -> tuple[int, str]:
         _guard_inproc_arg_paths(arguments, resolved_rig, config)
         bound = _bind_inproc_actor(tool_name, arguments, rig, session_id, config=config, role=role)
+        if tool_name == "stigmerig_press":
+            return fn(bound, rig, resolved_rig, session_id, role=role, config=config)
         return fn(bound, rig, resolved_rig, session_id)
 
     return _wrapped

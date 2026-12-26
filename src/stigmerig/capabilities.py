@@ -448,6 +448,8 @@ CORE_CAPABILITIES: tuple[CapabilitySpec, ...] = (
             _param('scope', 'string', description='Digest tier (front_page, journal, post)', cli_flag='--scope'),
             _param('id', 'string', description='Optional epic or task ID', cli_flag='--id'),
             _param('format', 'string', description='Output format (json or markdown)', cli_flag='--format'),
+            _param('federated', 'boolean', description='Aggregate federated Press digest across secondary rigs.', cli_flag=None),
+            _param('rigs', 'string_or_list', description='Repeatable repo-relative secondary rig dirs for federated Press.', cli_flag='--federate'),
         ),
         rbac_roles=('admin',),
         cli_verb=('press',),

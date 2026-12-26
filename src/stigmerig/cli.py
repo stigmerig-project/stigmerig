@@ -287,10 +287,11 @@ def _validate_audit_report_flags(args: argparse.Namespace) -> None:
 
 
 def _validate_press_flags(args: argparse.Namespace) -> None:
-    """Reject --strict/--snapshot without --federate, invalid --min-repos, and --json with markdown."""
-    if getattr(args, "strict", False) and not getattr(args, "federate_rigs", None):
+    """Reject --strict/--snapshot without --federate/--rig, invalid --min-repos, and --json with markdown."""
+    is_federated = bool(getattr(args, "federate_rigs", None)) or bool(getattr(args, "extra_rigs", None))
+    if getattr(args, "strict", False) and not is_federated:
         raise ValueError("--strict requires --federate on press")
-    if getattr(args, "snapshot", False) and not getattr(args, "federate_rigs", None):
+    if getattr(args, "snapshot", False) and not is_federated:
         raise ValueError("--snapshot requires --federate on press")
     min_repos = getattr(args, "min_repos", None)
     if min_repos is not None:
@@ -618,8 +619,68 @@ def _execute_prune_plan(
     return removed_wts, deleted_brs
 
 
+def _apply_clean_orphan_prune(
+    repo_root: Path,
+    item: dict[str, Any],
+    removed_wts: list[str],
+    quarantined: list[dict[str, Any]],
+) -> bool:
+    """Attempt non-forced removal of one verified clean orphan worktree."""
+    from stigmerig.gitops import prune_clean_orphan_worktree
+
+    tid = str(item.get("task_id") or "")
+    res = prune_clean_orphan_worktree(repo_root, item["path"], dry_run=False)
+    status = res.get("status")
+    if status == "REMOVED":
+        if tid and tid not in removed_wts:
+            removed_wts.append(tid)
+        return True
+    if status == "DIRTY_ORPHAN_HOLD":
+        quarantined.append({**item, "reason": "DIRTY_ORPHAN_HOLD"})
+        return True
+    if status == "BLOCKED":
+        quarantined.append({**item, "reason": "LIVE_PID_HOLD"})
+        return True
+    return False
+
+
+def _reconcile_orphan_worktrees_in_prune(
+    mgr: Any,
+    tasks: Sequence[Mapping[str, Any]],
+    candidates: list[tuple[str, str, Path, bool]],
+    dry_run: bool,
+    removed_wts: list[str],
+) -> tuple[bool, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Classify and safely prune clean orphan worktrees without force flags or branch deletion."""
+    from stigmerig.gitops import classify_orphan_worktrees
+    from stigmerig.wave import TERMINAL_STATUSES
+
+    known_ids = {
+        tid.strip()
+        for t in tasks
+        if isinstance(tid := t.get("id"), str) and tid.strip() and t.get("status") not in TERMINAL_STATUSES
+    }
+    known_ids.update(clean_id for _, clean_id, _, _ in candidates)
+    orphans = classify_orphan_worktrees(mgr.repo_root, active_task_ids=known_ids, worktrees_dir=mgr.worktrees_dir)
+    quarantined: list[dict[str, Any]] = []
+    ok = True
+    for item in orphans:
+        cls = str(item.get("classification") or "")
+        tid = str(item.get("task_id") or "")
+        if cls == "dirty_orphan":
+            quarantined.append({**item, "reason": "DIRTY_ORPHAN_HOLD"})
+        elif cls == "live_pid":
+            quarantined.append({**item, "reason": "LIVE_PID_HOLD"})
+        elif dry_run:
+            if tid and tid not in removed_wts:
+                removed_wts.append(tid)
+        elif not _apply_clean_orphan_prune(mgr.repo_root, item, removed_wts, quarantined):
+            ok = False
+    return ok, orphans, quarantined
+
+
 def _prune_worktrees(
-    rig: Any, repo_root: Path, delete_branches: bool = False, dry_run: bool = False, wt_mgr: Optional[Any] = None
+    rig: Any, repo_root: Path, delete_branches: bool = False, dry_run: bool = True, wt_mgr: Optional[Any] = None
 ) -> dict[str, object]:
     from stigmerig.wave import WorktreeManager, _git_dir, _is_reparse_link, _run_checked
 
@@ -635,7 +696,16 @@ def _prune_worktrees(
         branches = set(_run_checked(["git", "for-each-ref", "--format=%(refname:short)", "refs/heads/task/"], cwd=str(mgr.repo_root)).stdout.splitlines()) if delete_branches else set()
         plan = [(tid, clean_id, wt_path, has_wt, [b for b in dict.fromkeys((f"task/{clean_id}", f"task/{tid}")) if b in branches and f"refs/heads/{b}" not in active_refs]) for tid, clean_id, wt_path, has_wt in candidates]
         removed_wts, deleted_brs = _execute_prune_plan(mgr, gd_wts, plan, dry_run)
-        return {"ok": True, "dry_run": bool(dry_run), "repo_root": str(mgr.repo_root), "removed_worktrees": removed_wts, "deleted_branches": deleted_brs}
+        ok, orphan_wts, quarantined = _reconcile_orphan_worktrees_in_prune(mgr, tasks, candidates, dry_run, removed_wts)
+        return {
+            "ok": ok,
+            "dry_run": bool(dry_run),
+            "repo_root": str(mgr.repo_root),
+            "removed_worktrees": removed_wts,
+            "deleted_branches": deleted_brs,
+            "orphan_worktrees": orphan_wts,
+            "quarantined": quarantined,
+        }
 
 
 def _add_flags(p: Any, specs: Sequence[tuple[Any, ...]]) -> Any:
@@ -720,7 +790,10 @@ def _add_extension_parsers(subparsers: Any) -> None:
     wt_sub = subparsers.add_parser("worktree", help="Manage isolated git worktrees").add_subparsers(dest="subcommand", required=True)
     p_wprune = wt_sub.add_parser("prune", help="Prune stale metadata and terminal task worktrees")
     p_wprune.add_argument("--delete-branches", action="store_true", help="Delete task/<ID> branches for terminal tasks")
-    p_wprune.add_argument("--dry-run", action="store_true", help="Preview prunable worktrees and branches without deleting")
+    wprune_mode = p_wprune.add_mutually_exclusive_group()
+    wprune_mode.add_argument("--dry-run", action="store_true", help="Preview prunable worktrees and branches without deleting (default)")
+    wprune_mode.add_argument("--apply", action="store_true", help="Remove prunable worktrees and optional branches instead of previewing")
+    p_wprune.add_argument("--json", action="store_true", help="Emit JSON output")
     p_wprune.add_argument("--output", default=None, help="Output file path for JSON prune report")
     add_traps_parser(subparsers)
     add_health_parser(subparsers)

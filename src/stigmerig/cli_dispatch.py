@@ -202,7 +202,9 @@ def register_extra_subcommands(subparsers: Any) -> None:
         ("--limit", {"type": int, "default": None, "help": "Cap front_page journals to top N active epics"}),
         ("--include-markdown", {"action": "store_true", "default": False, "help": "Include markdown fields in front_page JSON output"}),
         ("--include-posts", {"action": "store_true", "default": False, "help": "Include nested posts and unassigned_posts in front_page JSON output"}),
-        ("--federate", {"action": "append", "default": None, "dest": "federate_rigs", "help": "Repeatable rig_dir for airgap-safe federated front_page digest"}),
+        ("--federate", {"nargs": "?", "const": "__FLAG__", "action": "append", "default": None, "dest": "federate_rigs", "help": "Enable federated front_page digest (optionally pass repeatable rig_dir)"}),
+        ("--rig", {"action": "append", "default": None, "dest": "extra_rigs", "help": "Repeatable rig_dir for federated Press digest"}),
+        ("--allow-personal", {"action": "store_true", "default": False, "help": "Include personal-tagged tasks in Press digest"}),
         ("--strict", {"action": "store_true", "default": False, "help": "Fail closed (exit 1) when federated policy_status is FAIL, budget_status is halt/error, or audit chain is degraded"}),
         ("--snapshot", {"action": "store_true", "default": False, "help": "Emit versioned v1 federated snapshot envelope with canonical SHA-256 digest and Cowan <= 4 chunks (strict exit 0/1/2)"}),
         ("--min-repos", {"type": int, "default": None, "dest": "min_repos", "help": "Minimum valid repos required when --snapshot --strict is set"}),
@@ -1555,9 +1557,27 @@ def _run_pushback_command(args: argparse.Namespace, rig: Any) -> int:
     return 0
 
 
-def _validate_federated_rig_path(raw_rig: str) -> tuple[Optional[Path], Optional[str]]:
+def _map_federation_validation_error(exc: Exception) -> str:
+    """Map ui_federation validation exceptions to stable skipped_repos reason codes."""
+    if isinstance(exc, PermissionError):
+        msg = str(exc).lower()
+        if "sentinel" in msg:
+            return "sentinel_blocked"
+        if "symlink" in msg or "junction" in msg:
+            return "symlink_or_junction_blocked"
+        return "permission_blocked"
+    if isinstance(exc, FileNotFoundError):
+        return "uninitialized_rig"
+    return "invalid_path"
+
+
+def _validate_federated_rig_path(
+    raw_rig: str,
+    primary_rig: Optional[Path | str] = None,
+) -> tuple[Optional[Path], Optional[str]]:
     """Enforce airgap, no-traversal, no-symlink, sentinel, and DB-existence checks before SQLite open."""
-    from stigmerig.safe_io import _dir_has_sentinel, is_reparse_or_junction
+    from stigmerig.safe_io import has_sentinel_ancestor, is_reparse_or_junction
+    from stigmerig.ui_federation import validate_federate_rig_dir
 
     cleaned = str(raw_rig or "").strip()
     if not cleaned:
@@ -1571,8 +1591,8 @@ def _validate_federated_rig_path(raw_rig: str) -> tuple[Optional[Path], Optional
     for node in (cand, *cand.parents, abs_cand, *abs_cand.parents):
         if is_reparse_or_junction(node):
             return None, "symlink_or_junction_blocked"
-        if _dir_has_sentinel(node):
-            return None, "sentinel_blocked"
+    if has_sentinel_ancestor(cand):
+        return None, "sentinel_blocked"
     if not cand.is_dir():
         return None, "rig_dir_missing"
     qdb, adb = cand / "queue.db", cand / "audit.db"
@@ -1580,7 +1600,10 @@ def _validate_federated_rig_path(raw_rig: str) -> tuple[Optional[Path], Optional
         return None, "db_symlink_blocked"
     if not (qdb.is_file() and adb.is_file()):
         return None, "uninitialized_rig"
-    return cand.resolve(), None
+    try:
+        return validate_federate_rig_dir(cand, allow_sentinel=False, primary_rig=primary_rig), None
+    except (PermissionError, FileNotFoundError, ValueError) as exc:
+        return None, _map_federation_validation_error(exc)
 
 
 def _emit_press_output(
@@ -1612,6 +1635,8 @@ def _eval_federated_budget_status(sub_rig: Any) -> str:
 def _load_single_federated_digest(
     safe_path: Path,
     seen_repo_ids: set[str],
+    *,
+    allow_personal: bool = False,
 ) -> tuple[Optional[dict[str, Any]], Optional[tuple[str, dict[str, Any]]], Optional[str]]:
     from stigmerig.db import StigmeRigDB
     from stigmerig.policy import validate_rig_policy
@@ -1630,25 +1655,37 @@ def _load_single_federated_digest(
     rbac = _read_mcp_rbac_stats_dir(safe_path)
     wp = _safe_witness_posture(safe_path)
     telem_enriched = {**telem, "budget_status": budget_status, "escalation_posture": pol.get("escalation_posture"), "witness_posture": wp}
-    digest = build_front_page_digest(tasks, events_by_task, friction, telem_enriched, repo_id=repo_id)
+    digest = build_front_page_digest(
+        tasks, events_by_task, friction, telem_enriched, repo_id=repo_id, allow_personal=allow_personal
+    )
     digest["policy_status"] = str(pol.get("status") or "FAIL")
     digest["budget_status"] = budget_status
     digest["mcp_rbac_deny"] = int(rbac.get("deny") or 0)
     return digest, (repo_id, wp), None
 
 
-def _run_federated_press(args: argparse.Namespace, primary_rig_dir: Path, write_output: Any = None) -> int:
+def _normalize_federated_rigs(args: argparse.Namespace) -> list[str]:
+    fed = [r for r in (getattr(args, "federate_rigs", None) or ()) if r != "__FLAG__"]
+    extra = list(getattr(args, "extra_rigs", None) or ())
+    return fed + extra
+
+
+def _collect_federated_digests(
+    raw_rigs: Sequence[str],
+    primary_rig_dir: Path,
+    out_path: Any,
+    write_output: Any,
+    allow_personal: bool,
+) -> tuple[list[dict[str, Any]], list[dict[str, str]], dict[str, dict[str, Any]]]:
     import sqlite3
-    from stigmerig.press import build_federated_press_digest, evaluate_federated_press_strict
 
     digests: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
     witness_postures: dict[str, dict[str, Any]] = {}
     seen_rigs: set[Path] = set()
     seen_repo_ids: set[str] = set()
-    out_path = getattr(args, "output", None)
-    for raw_rig in args.federate_rigs:
-        safe_path, err = _validate_federated_rig_path(raw_rig)
+    for raw_rig in raw_rigs:
+        safe_path, err = _validate_federated_rig_path(raw_rig, primary_rig=primary_rig_dir)
         if err is not None or safe_path is None:
             skipped.append({"rig_dir": str(raw_rig), "reason": err or "invalid_path"})
             continue
@@ -1659,7 +1696,9 @@ def _run_federated_press(args: argparse.Namespace, primary_rig_dir: Path, write_
         if out_path is not None and write_output is not None:
             write_output(out_path, None, safe_path)
         try:
-            digest, wp_item, dup_err = _load_single_federated_digest(safe_path, seen_repo_ids)
+            digest, wp_item, dup_err = _load_single_federated_digest(
+                safe_path, seen_repo_ids, allow_personal=allow_personal
+            )
             if dup_err is not None or digest is None or wp_item is None:
                 skipped.append({"rig_dir": str(raw_rig), "reason": dup_err or "invalid_digest"})
                 continue
@@ -1667,8 +1706,27 @@ def _run_federated_press(args: argparse.Namespace, primary_rig_dir: Path, write_
             digests.append(digest)
         except (OSError, ValueError, FileNotFoundError, sqlite3.DatabaseError) as exc:
             skipped.append({"rig_dir": str(raw_rig), "reason": type(exc).__name__})
+    return digests, skipped, witness_postures
+
+
+def _run_federated_press(args: argparse.Namespace, primary_rig_dir: Path, write_output: Any = None) -> int:
+    from stigmerig.press import build_federated_press_digest, evaluate_federated_press_strict
+
+    allow_personal = bool(getattr(args, "allow_personal", False))
+    digests, skipped, witness_postures = _collect_federated_digests(
+        _normalize_federated_rigs(args),
+        primary_rig_dir,
+        getattr(args, "output", None),
+        write_output,
+        allow_personal,
+    )
     limit = getattr(args, "limit", None)
-    fed = build_federated_press_digest(digests, limit=4 if limit is None else limit, skipped_repos=skipped)
+    fed = build_federated_press_digest(
+        digests,
+        limit=4 if limit is None else limit,
+        skipped_repos=skipped,
+        allow_personal=allow_personal,
+    )
     if getattr(args, "snapshot", False):
         from stigmerig.press import build_federated_snapshot_v1, evaluate_federated_snapshot_exit_code
 
@@ -1688,14 +1746,18 @@ def _run_press_command(args: argparse.Namespace, rig: Any, write_output: Any = N
         compact_front_page_json,
     )
 
-    if getattr(args, "federate_rigs", None):
+    raw_rigs = _normalize_federated_rigs(args)
+    if bool(getattr(args, "federate_rigs", None)) or bool(raw_rigs):
         return _run_federated_press(args, rig.rig_dir, write_output=write_output)
 
     repo_id = _read_press_repo_id(rig.rig_dir)
     tasks, events_by_task, friction, telem = _load_press_inputs(rig, include_posture=(args.scope == "front_page"))
     by_id = {str(t.get("id") or ""): t for t in tasks}
     if args.scope == "front_page":
-        raw_digest = build_front_page_digest(tasks, events_by_task, friction, telem, repo_id=repo_id)
+        allow_personal = bool(getattr(args, "allow_personal", False))
+        raw_digest = build_front_page_digest(
+            tasks, events_by_task, friction, telem, repo_id=repo_id, allow_personal=allow_personal
+        )
         is_json = bool(getattr(args, "json", False)) or getattr(args, "format", "json") == "json"
         raw_limit = getattr(args, "limit", None)
         limit = 4 if raw_limit is None else raw_limit
@@ -1789,8 +1851,14 @@ def dispatch_stateful_command(
 
         return run_plan_command(args, rig)
     if args.command == "worktree" and args.subcommand == "prune":
+        dry_run = not bool(getattr(args, "apply", False))
         payload = json.dumps(
-            helpers["prune_worktrees"](rig, helpers["repo_root"], args.delete_branches, args.dry_run),
+            helpers["prune_worktrees"](
+                rig,
+                helpers["repo_root"],
+                bool(getattr(args, "delete_branches", False)),
+                dry_run,
+            ),
             indent=2,
         )
         if args.output is not None:

@@ -13,9 +13,23 @@ import time
 from typing import Any, Optional, Tuple
 
 from stigmerig.db_helpers import _GIT_ENV_STRIP
+from stigmerig.safe_io import is_reparse_or_junction
 
 
 KNOWN_GIT_LOCKS: tuple[str, ...] = ("index.lock", "HEAD.lock", "config.lock", "packed-refs.lock")
+_WORKTREE_OP_MARKERS: tuple[str, ...] = (
+    "MERGE_HEAD",
+    "REBASE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "rebase-merge",
+    "rebase-apply",
+    "locked",
+)
+
+
+class GitProbeError(RuntimeError):
+    """Raised when an OS process probe for active git processes fails."""
 
 
 def _run_git(args: list[str], repo_root: Path, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -44,60 +58,121 @@ def resolve_git_dir(repo_root: str | Path) -> Path:
     raise FileNotFoundError(f"Target directory is not a git repository: {root}")
 
 
+def resolve_git_common_dir(repo_root: str | Path) -> Path:
+    """Resolve the shared git common directory for a repository or linked worktree."""
+    root = Path(repo_root).resolve()
+    dot_git = root / ".git"
+    if not dot_git.is_dir() and not dot_git.is_file():
+        raise FileNotFoundError(f"Target directory is not a git repository: {root}")
+    res = _run_git(["rev-parse", "--git-common-dir"], root, check=False)
+    if res.returncode == 0 and res.stdout.strip():
+        cd = Path(res.stdout.strip())
+        return (cd if cd.is_absolute() else (root / cd)).resolve()
+    raise FileNotFoundError(f"Target directory is not a git repository: {root}")
+
+
 def find_active_git_processes(repo_root: Optional[str | Path] = None) -> list[str]:
-    """Return active OS git process descriptors across Windows and POSIX."""
+    """Return machine-wide active OS git process descriptors (not repo-scoped)."""
     _ = repo_root
-    processes: list[str] = []
     if sys.platform == "win32":
-        res = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq git.exe", "/FO", "CSV", "/NH"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        for line in res.stdout.splitlines():
-            clean = line.strip()
-            if clean.startswith('"git.exe"') or clean.startswith("git.exe"):
-                processes.append(clean)
-        return processes
+        try:
+            res = subprocess.run(
+                ["tasklist", "/FI", "IMAGENAME eq git.exe", "/FO", "CSV", "/NH"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError as exc:
+            raise GitProbeError(f"Windows git process probe failed: {exc}") from exc
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout).strip()
+            raise GitProbeError(f"Windows git process probe exited {res.returncode}: {detail}")
+        return [
+            clean
+            for line in res.stdout.splitlines()
+            if (clean := line.strip()).startswith('"git.exe"') or clean.startswith("git.exe")
+        ]
     try:
         res = subprocess.run(["pgrep", "-x", "git"], capture_output=True, text=True, check=False)
-        return [f"PID {line.strip()}" for line in res.stdout.splitlines() if line.strip()]
+    except OSError as exc:
+        raise GitProbeError(f"POSIX git process probe failed: {exc}") from exc
+    if res.returncode not in (0, 1):
+        detail = (res.stderr or res.stdout).strip()
+        raise GitProbeError(f"POSIX git process probe exited {res.returncode}: {detail}")
+    return [f"PID {line.strip()}" for line in res.stdout.splitlines() if line.strip()]
+
+
+def _norm_path_key(path: Path) -> str:
+    """Return normalized case-folded absolute path key."""
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _is_safe_lock_file(candidate: Path, base_dir: Path, resolved_base: Path) -> bool:
+    """Return True when candidate is a regular non-reparse lock file inside base_dir."""
+    if is_reparse_or_junction(candidate) or not candidate.is_file():
+        return False
+    base_key = _norm_path_key(base_dir)
+    for parent in candidate.parents:
+        if _norm_path_key(parent) == base_key or parent == parent.parent:
+            break
+        if is_reparse_or_junction(parent):
+            return False
+    try:
+        return candidate.resolve().is_relative_to(resolved_base)
     except OSError:
-        return []
+        return False
+
+
+def _scan_worktree_admin_locks(base_dir: Path, add_fn: Any) -> None:
+    """Scan nested worktrees/<name>/*.lock files inside a git common directory."""
+    wt_admin = base_dir / "worktrees"
+    if not wt_admin.is_dir() or is_reparse_or_junction(wt_admin):
+        return
+    for entry in sorted(wt_admin.iterdir()):
+        if entry.is_dir() and not is_reparse_or_junction(entry):
+            for wt_lock in sorted(entry.glob("*.lock")):
+                add_fn(wt_lock)
+
+
+def _collect_lock_files(
+    base_dir: Path,
+    include_all_locks: bool,
+    seen: set[Path],
+    scan_worktrees: bool = False,
+) -> list[Path]:
+    """Collect safe lock files from base_dir and optionally nested worktrees/*."""
+    found: list[Path] = []
+    if is_reparse_or_junction(base_dir):
+        return found
+    resolved_base = base_dir.resolve()
+
+    def _add(p: Path) -> None:
+        if not _is_safe_lock_file(p, base_dir, resolved_base):
+            return
+        resolved_p = p.resolve()
+        if resolved_p not in seen:
+            seen.add(resolved_p)
+            found.append(p)
+
+    if include_all_locks:
+        _add(base_dir / "index.lock")
+        for p in sorted(base_dir.glob("**/*.lock")):
+            _add(p)
+    else:
+        for name in KNOWN_GIT_LOCKS:
+            _add(base_dir / name)
+        refs_dir = base_dir / "refs"
+        if refs_dir.is_dir() and not is_reparse_or_junction(refs_dir):
+            for ref_lock in sorted(refs_dir.glob("**/*.lock")):
+                _add(ref_lock)
+    if scan_worktrees:
+        _scan_worktree_admin_locks(base_dir, _add)
+    return found
 
 
 def list_git_lock_files(git_dir: Path, include_all_locks: bool = False) -> list[Path]:
     """Discover stale git lock files inside git_dir."""
-    found: list[Path] = []
-    seen: set[Path] = set()
-    resolved_git = git_dir.resolve()
-
-    def _add(p: Path) -> None:
-        if p.is_symlink() or not p.is_file():
-            return
-        try:
-            if not p.resolve().is_relative_to(resolved_git):
-                return
-        except OSError:
-            return
-        if p not in seen:
-            seen.add(p)
-            found.append(p)
-
-    if include_all_locks:
-        _add(git_dir / "index.lock")
-        for p in sorted(git_dir.glob("**/*.lock")):
-            _add(p)
-        return found
-
-    for name in KNOWN_GIT_LOCKS:
-        _add(git_dir / name)
-    refs_dir = git_dir / "refs"
-    if refs_dir.is_dir():
-        for ref_lock in sorted(refs_dir.glob("**/*.lock")):
-            _add(ref_lock)
-    return found
+    return _collect_lock_files(git_dir, include_all_locks=include_all_locks, seen=set())
 
 
 def _describe_lock(lock_path: Path, repo_root: Path, now_ts: float) -> dict[str, Any]:
@@ -115,13 +190,16 @@ def _describe_lock(lock_path: Path, repo_root: Path, now_ts: float) -> dict[str,
     }
 
 
-def _recheck_processes(force: bool) -> list[str]:
-    """Query active git processes, retrying once after a brief transient pause."""
-    procs = find_active_git_processes()
-    if procs and not force:
-        time.sleep(0.5)
+def _recheck_processes(force: bool) -> tuple[list[str], Optional[str]]:
+    """Query active git processes, retrying once on hits and capturing probe errors."""
+    try:
         procs = find_active_git_processes()
-    return procs
+        if procs and not force:
+            time.sleep(0.5)
+            procs = find_active_git_processes()
+        return procs, None
+    except GitProbeError as exc:
+        return [], str(exc)
 
 
 def recover_git_locks(
@@ -133,12 +211,19 @@ def recover_git_locks(
     """Detect and safely unlink orphaned git lock files."""
     root = Path(repo_root).resolve()
     git_dir = resolve_git_dir(root)
-    lock_paths = list_git_lock_files(git_dir, include_all_locks=include_all_locks)
+    common_dir = resolve_git_common_dir(root)
+    seen: set[Path] = set()
+    lock_paths = _collect_lock_files(git_dir, include_all_locks=include_all_locks, seen=seen)
+    if common_dir != git_dir or include_all_locks:
+        lock_paths.extend(
+            _collect_lock_files(common_dir, include_all_locks=include_all_locks, seen=seen, scan_worktrees=True)
+        )
     base: dict[str, Any] = {
         "ok": True,
         "status": "CLEAN",
         "repo_root": str(root),
         "git_dir": str(git_dir),
+        "common_dir": str(common_dir),
         "lock_files": [],
         "active_processes": [],
         "removed": [],
@@ -149,14 +234,18 @@ def recover_git_locks(
 
     now_ts = time.time()
     base["lock_files"] = [_describe_lock(lp, root, now_ts) for lp in lock_paths]
-    procs = _recheck_processes(force or dry_run)
+    procs, probe_error = _recheck_processes(force or dry_run)
     base["active_processes"] = procs
+    if probe_error is not None:
+        base["probe_error"] = probe_error
     if dry_run:
         base["status"] = "DRY_RUN"
         return base
-    if procs and not force:
+    if (procs or probe_error is not None) and not force:
         base["ok"] = False
         base["status"] = "BLOCKED"
+        if probe_error is not None:
+            base["errors"].append(probe_error)
         return base
 
     for lp, meta in zip(lock_paths, base["lock_files"]):
@@ -168,6 +257,264 @@ def recover_git_locks(
     base["ok"] = len(base["errors"]) == 0
     base["status"] = "RECOVERED" if base["ok"] else "PARTIAL"
     return base
+
+
+def _parse_worktree_porcelain(repo_root: Path) -> list[tuple[Path, bool]]:
+    """Parse `git worktree list --porcelain` into (path, is_locked) tuples."""
+    res = _run_git(["worktree", "list", "--porcelain"], repo_root, check=False)
+    if res.returncode != 0:
+        return []
+    entries: list[tuple[Path, bool]] = []
+    cur_path: Optional[Path] = None
+    cur_locked = False
+    for raw in res.stdout.splitlines():
+        line = raw.strip()
+        if not line:
+            if cur_path is not None:
+                entries.append((cur_path, cur_locked))
+                cur_path, cur_locked = None, False
+        elif line.startswith("worktree "):
+            if cur_path is not None:
+                entries.append((cur_path, cur_locked))
+            cur_path, cur_locked = Path(line[9:].strip()), False
+        elif line == "locked" or line.startswith("locked "):
+            cur_locked = True
+    if cur_path is not None:
+        entries.append((cur_path, cur_locked))
+    return entries
+
+
+def _resolve_worktree_admin_dir(wt_path: Path) -> Optional[Path]:
+    """Resolve a worktree's admin gitdir from its .git directory or gitfile."""
+    dot_git = wt_path / ".git"
+    if is_reparse_or_junction(dot_git):
+        return None
+    if dot_git.is_dir():
+        return dot_git
+    if not dot_git.is_file():
+        return None
+    try:
+        first = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+    except (OSError, IndexError):
+        return None
+    if not first.lower().startswith("gitdir:"):
+        return None
+    raw_dir = Path(first.split(":", 1)[1].strip())
+    admin_dir = raw_dir if raw_dir.is_absolute() else (wt_path / raw_dir).resolve()
+    return None if is_reparse_or_junction(admin_dir) else admin_dir
+
+
+def _detect_worktree_op_marker(wt_path: Path, is_locked: bool) -> Optional[str]:
+    """Return active git operation marker name in a worktree, or None."""
+    if is_locked:
+        return "locked"
+    admin_dir = _resolve_worktree_admin_dir(wt_path)
+    if admin_dir is None:
+        return None
+    for marker in _WORKTREE_OP_MARKERS:
+        if (admin_dir / marker).exists():
+            return marker
+    return None
+
+
+def _is_entry_under_wt_root(entry: Path, wt_root_res: Path) -> bool:
+    """Return True when entry lies within wt_root_res without following reparse links."""
+    try:
+        candidate = (
+            Path(os.path.abspath(str(entry)))
+            if is_reparse_or_junction(entry)
+            else entry.resolve()
+        )
+        return candidate.is_relative_to(wt_root_res)
+    except OSError:
+        return False
+
+
+def _gather_worktree_candidates(
+    root: Path,
+    wt_root: Path,
+    active_upper: set[str],
+) -> list[tuple[Path, bool]]:
+    """Collect candidate orphan worktrees from wt_root and git worktree porcelain."""
+    porcelain = _parse_worktree_porcelain(root)
+    locked_by_key = {_norm_path_key(p): locked for p, locked in porcelain}
+    wt_root_key = _norm_path_key(wt_root)
+    wt_root_res = wt_root.resolve()
+    candidates: list[tuple[Path, bool]] = []
+    seen_keys: set[str] = set()
+
+    if wt_root.is_dir():
+        for entry in sorted(wt_root.iterdir()):
+            if (is_reparse_or_junction(entry) or entry.is_dir()) and entry.name.upper() not in active_upper:
+                key = _norm_path_key(entry)
+                seen_keys.add(key)
+                candidates.append((entry, locked_by_key.get(key, False)))
+
+    for p, locked in porcelain:
+        key = _norm_path_key(p)
+        if key in seen_keys or key == wt_root_key or p.name.upper() in active_upper:
+            continue
+        if _is_entry_under_wt_root(p, wt_root_res):
+            seen_keys.add(key)
+            candidates.append((p, locked))
+    return candidates
+
+
+def _classify_single_worktree(
+    wt_path: Path,
+    is_locked: bool,
+    active_procs: list[str],
+    probe_error: Optional[str],
+) -> dict[str, Any]:
+    """Classify one orphan worktree as live_pid, dirty_orphan, or clean_orphan."""
+    if is_reparse_or_junction(wt_path):
+        cls, reason = "live_pid", "symlink_or_reparse"
+    elif probe_error is not None:
+        cls, reason = "live_pid", f"probe_error: {probe_error}"
+    elif active_procs:
+        cls, reason = "live_pid", f"active_git_processes: {len(active_procs)}"
+    elif (marker := _detect_worktree_op_marker(wt_path, is_locked)) is not None:
+        cls, reason = "live_pid", f"worktree_op_marker: {marker}"
+    elif is_reparse_or_junction(wt_path / ".git"):
+        cls, reason = "live_pid", "git_entry_symlink_or_reparse"
+    elif not (wt_path / ".git").exists():
+        cls, reason = "dirty_orphan", "missing_git_metadata"
+    else:
+        res = _run_git(["status", "--porcelain", "--untracked-files=all"], wt_path, check=False)
+        if res.returncode != 0:
+            cls, reason = "dirty_orphan", f"git_status_failed: {res.stderr.strip() or res.returncode}"
+        elif res.stdout.strip():
+            cls, reason = "dirty_orphan", "uncommitted_or_untracked_changes"
+        else:
+            cls, reason = "clean_orphan", "clean_inactive_worktree"
+    return {"task_id": wt_path.name, "path": str(wt_path), "classification": cls, "reason": reason}
+
+
+def classify_orphan_worktrees(
+    repo_root: str | Path,
+    active_task_ids: Optional[set[str] | frozenset[str]] = None,
+    *,
+    worktrees_dir: Optional[Path] = None,
+) -> list[dict[str, Any]]:
+    """Classify inactive worktrees under .worktrees (or worktrees_dir)."""
+    root = Path(repo_root).resolve()
+    wt_root = Path(worktrees_dir) if worktrees_dir is not None else root / ".worktrees"
+    if is_reparse_or_junction(wt_root):
+        return [
+            {
+                "task_id": wt_root.name,
+                "path": str(wt_root),
+                "classification": "live_pid",
+                "reason": "symlink_or_reparse",
+            }
+        ]
+    active_upper = {t.upper() for t in (active_task_ids or ())}
+    candidates = _gather_worktree_candidates(root, wt_root, active_upper)
+    if not candidates:
+        return []
+    active_procs, probe_error = _recheck_processes(force=True)
+    return [_classify_single_worktree(p, locked, active_procs, probe_error) for p, locked in candidates]
+
+
+def _validate_prune_target(root: Path, wt: Path) -> Optional[str]:
+    """Validate that wt is a contained, non-reparse directory inside root/.worktrees."""
+    wt_root = root / ".worktrees"
+    if is_reparse_or_junction(wt_root):
+        return "worktrees_dir is symlink or reparse junction"
+    if is_reparse_or_junction(wt):
+        return "worktree path is symlink or reparse junction"
+    try:
+        wt_root_res = wt_root.resolve()
+        wt_res = wt.resolve()
+        if wt_res == wt_root_res or not wt_res.is_relative_to(wt_root_res):
+            return "worktree path escapes repo .worktrees directory"
+    except OSError as exc:
+        return f"worktree path validation failed: {exc}"
+    wt_root_key = _norm_path_key(wt_root)
+    for parent in Path(os.path.abspath(str(wt))).parents:
+        if _norm_path_key(parent) == wt_root_key or parent == parent.parent:
+            break
+        if is_reparse_or_junction(parent):
+            return "worktree ancestor is symlink or reparse junction"
+    if not wt.exists() or not wt.is_dir():
+        return "worktree path does not exist or is not a directory"
+    if is_reparse_or_junction(wt / ".git"):
+        return "worktree .git entry is symlink or reparse junction"
+    return None
+
+
+def prune_clean_orphan_worktree(
+    repo_root: str | Path,
+    worktree_path: str | Path,
+    *,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """Safely remove one verified clean orphan worktree without --force or rmtree."""
+    root = Path(repo_root).resolve()
+    wt = Path(worktree_path)
+    if (err := _validate_prune_target(root, wt)) is not None:
+        return {"ok": False, "status": "BLOCKED", "path": str(wt), "removed": False, "error": err}
+    if not (wt / ".git").exists():
+        return {"ok": True, "status": "DIRTY_ORPHAN_HOLD", "path": str(wt), "quarantined": True, "removed": False}
+    try:
+        procs = find_active_git_processes()
+    except GitProbeError as exc:
+        return {"ok": False, "status": "BLOCKED", "path": str(wt), "removed": False, "error": str(exc)}
+    if procs:
+        return {"ok": False, "status": "BLOCKED", "path": str(wt), "removed": False, "error": f"active_git_processes: {len(procs)}"}
+    locked_map = {_norm_path_key(p): locked for p, locked in _parse_worktree_porcelain(root)}
+    if (marker := _detect_worktree_op_marker(wt, locked_map.get(_norm_path_key(wt), False))) is not None:
+        return {"ok": False, "status": "BLOCKED", "path": str(wt), "removed": False, "error": f"worktree_op_marker: {marker}"}
+    status_res = _run_git(["status", "--porcelain", "--untracked-files=all"], wt, check=False)
+    if status_res.returncode != 0 or status_res.stdout.strip():
+        return {"ok": True, "status": "DIRTY_ORPHAN_HOLD", "path": str(wt), "quarantined": True, "removed": False}
+    if dry_run:
+        return {"ok": True, "status": "DRY_RUN", "path": str(wt), "removed": False}
+    res = _run_git(["worktree", "remove", str(wt)], root, check=False)
+    if res.returncode == 0:
+        _run_git(["worktree", "prune"], root, check=False)
+    return {
+        "ok": res.returncode == 0,
+        "status": "REMOVED" if res.returncode == 0 else "ERROR",
+        "path": str(wt),
+        "removed": res.returncode == 0,
+        "error": res.stderr.strip(),
+    }
+
+
+def reconcile_worktrees(
+    repo_root: str | Path,
+    active_task_ids: Optional[set[str] | frozenset[str]] = None,
+    *,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """Classify orphan worktrees and optionally prune only verified clean orphans."""
+    orphans = classify_orphan_worktrees(repo_root, active_task_ids=active_task_ids)
+    removed: list[dict[str, Any]] = []
+    quarantined: list[dict[str, Any]] = []
+    blocked: list[dict[str, Any]] = []
+    for item in orphans:
+        cls = item["classification"]
+        if cls == "dirty_orphan":
+            quarantined.append({**item, "reason": "DIRTY_ORPHAN_HOLD"})
+        elif cls == "live_pid":
+            blocked.append(item)
+        elif not dry_run:
+            res = prune_clean_orphan_worktree(repo_root, item["path"], dry_run=False)
+            if res["status"] == "REMOVED":
+                removed.append(res)
+            elif res["status"] == "DIRTY_ORPHAN_HOLD":
+                quarantined.append({**item, "reason": "DIRTY_ORPHAN_HOLD"})
+            else:
+                blocked.append({**item, "reason": res.get("error") or res["status"]})
+    return {
+        "ok": len(blocked) == 0,
+        "dry_run": dry_run,
+        "orphans": orphans,
+        "removed": removed,
+        "quarantined": quarantined,
+        "blocked": blocked,
+    }
 
 
 def find_latest_checkpoint(repo_root: str | Path) -> Optional[str]:
@@ -362,7 +709,9 @@ def add_gitops_parsers(subparsers: Any, worktree_sub: Any) -> None:
     p_rec = worktree_sub.add_parser("recover", help="Detect and remove orphaned git lock files")
     p_rec.add_argument("--root", default=".", help="Git repository root path")
     p_rec.add_argument("--all-locks", action="store_true", help="Scan all *.lock files inside .git")
-    p_rec.add_argument("--dry-run", action="store_true", help="Preview lock files without removing them")
+    rec_mode = p_rec.add_mutually_exclusive_group()
+    rec_mode.add_argument("--dry-run", action="store_true", help="Preview lock files without removing them (default)")
+    rec_mode.add_argument("--apply", action="store_true", help="Remove stale lock files instead of previewing")
     p_rec.add_argument("--force", action="store_true", help="Remove lock files even if git processes are active")
     p_rec.add_argument("--json", action="store_true", help="Emit JSON output")
 
@@ -385,18 +734,23 @@ def add_gitops_parsers(subparsers: Any, worktree_sub: Any) -> None:
 
 def run_worktree_recover_command(args: argparse.Namespace) -> int:
     """Execute `stigmerig worktree recover` CLI command."""
+    explicit_dry_run = bool(getattr(args, "dry_run", False))
+    explicit_apply = bool(getattr(args, "apply", False))
+    force = bool(getattr(args, "force", False))
+    dry_run = explicit_dry_run or not (explicit_apply or force)
     res = recover_git_locks(
         repo_root=args.root,
         include_all_locks=bool(getattr(args, "all_locks", False)),
-        dry_run=bool(getattr(args, "dry_run", False)),
-        force=bool(getattr(args, "force", False)),
+        dry_run=dry_run,
+        force=force,
     )
     if getattr(args, "json", False):
         print(json.dumps(res, indent=2))
     elif res["status"] == "CLEAN":
         print(f"[PASS] Clean repository state: zero lock files in {res['git_dir']}")
     elif res["status"] == "BLOCKED":
-        print(f"[ABORT] Active git processes ({len(res['active_processes'])}) blocking removal.", file=sys.stderr)
+        detail = res.get("probe_error") or f"Active git processes ({len(res['active_processes'])})"
+        print(f"[ABORT] {detail} blocking removal.", file=sys.stderr)
     else:
         print(f"[{res['status']}] Lock files processed={len(res['lock_files'])}, removed={len(res['removed'])}")
     if res["status"] == "BLOCKED":

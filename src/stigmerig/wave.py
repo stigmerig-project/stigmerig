@@ -208,19 +208,24 @@ def _git_dir(repo_path: Path) -> Path:
 
 
 def _git_common_dir(repo_path: Path) -> Path:
-    dot_git = repo_path / ".git"
-    if dot_git.is_dir() or dot_git.is_file():
-        gd = _git_dir(repo_path)
-        commondir = gd / "commondir"
-        return (gd / commondir.read_text(encoding="utf-8").strip()).resolve() if commondir.is_file() else gd
-    if repo_path.is_dir():
-        try:
-            res = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=str(repo_path), capture_output=True, text=True)
-            if res.returncode == 0 and res.stdout.strip():
-                return (repo_path / res.stdout.strip()).resolve()
-        except OSError:
-            return dot_git.resolve()
-    return dot_git.resolve()
+    from stigmerig.gitops import resolve_git_common_dir
+
+    try:
+        return resolve_git_common_dir(repo_path)
+    except FileNotFoundError:
+        dot_git = repo_path / ".git"
+        if dot_git.is_dir() or dot_git.is_file():
+            gd = _git_dir(repo_path)
+            commondir = gd / "commondir"
+            return (gd / commondir.read_text(encoding="utf-8").strip()).resolve() if commondir.is_file() else gd
+        if repo_path.is_dir():
+            try:
+                res = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=str(repo_path), capture_output=True, text=True)
+                if res.returncode == 0 and res.stdout.strip():
+                    return (repo_path / res.stdout.strip()).resolve()
+            except OSError:
+                return dot_git.resolve()
+        return dot_git.resolve()
 
 
 def get_git_repo_root(cwd: Optional[Path] = None) -> Optional[Path]:
@@ -306,6 +311,56 @@ def _git_locked(fn: Callable[..., Any]) -> Callable[..., Any]:
     return _wrapped
 
 
+def _remove_worktree_clean(repo_root: Path, worktree_path: Path) -> None:
+    """Verify worktree is clean and remove it without --force or rmtree."""
+    if not worktree_path.exists():
+        return
+    status_res = subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=all"],
+        cwd=str(worktree_path),
+        capture_output=True,
+        text=True,
+    )
+    if status_res.returncode != 0 or status_res.stdout.strip():
+        raise RuntimeError(f"DIRTY_ORPHAN_HOLD: refusing to remove dirty worktree {worktree_path}")
+    rm_res = subprocess.run(
+        ["git", "worktree", "remove", str(worktree_path)],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+    )
+    if rm_res.returncode != 0:
+        detail = (rm_res.stderr or rm_res.stdout).strip()
+        raise RuntimeError(f"Failed to remove worktree {worktree_path}: {detail}")
+
+
+def _remove_worktree_force(repo_root: Path, clean_id: str, worktree_path: Path, common_wt_dir: Path) -> None:
+    """Legacy opt-in forced removal of a worktree directory."""
+    if not (worktree_path.exists() or (common_wt_dir / clean_id).exists()):
+        return
+    subprocess.run(
+        ["git", "worktree", "remove", "--force", "--force", str(worktree_path)],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+    )
+    if not worktree_path.exists():
+        return
+    if not _is_reparse_link(worktree_path / ".git") and (worktree_path / ".git").is_file() and (wt_gd := _git_dir(worktree_path)).is_relative_to(common_wt_dir):
+        (wt_gd / "locked").unlink(missing_ok=True)
+
+    def _on_rm_err(fn: Callable[..., Any], target: str, _exc: Any) -> None:
+        tp = Path(target)
+        if tp.exists() or _is_reparse_link(tp):
+            if tp != worktree_path:
+                os.chmod(tp.parent, 0o700)
+            if not _is_reparse_link(tp):
+                os.chmod(tp, 0o700)
+            shutil.rmtree(tp, onerror=_on_rm_err) if fn in (os.scandir, os.listdir) else fn(target)
+
+    shutil.rmtree(worktree_path, onerror=_on_rm_err)
+
+
 class WorktreeManager:
     """Manages isolated git worktrees for tasks."""
 
@@ -387,26 +442,16 @@ class WorktreeManager:
         return worktree_path
 
     @_git_locked
-    def remove_worktree(self, task_id: str, delete_branch: bool = False) -> None:
+    def remove_worktree(self, task_id: str, delete_branch: bool = False, *, require_clean: bool = True) -> None:
         """Prune and remove worktree directory."""
         clean_id, worktree_path = self._resolve_worktree_target(task_id)
         branch_name = f"task/{clean_id}"
 
-        common_wt_dir = (_git_common_dir(self.repo_root) / "worktrees").resolve()
-        if worktree_path.exists() or (common_wt_dir / clean_id).exists():
-            subprocess.run(["git", "worktree", "remove", "--force", "--force", str(worktree_path)], cwd=str(self.repo_root), capture_output=True, text=True)
-            if worktree_path.exists():
-                if not _is_reparse_link(worktree_path / ".git") and (worktree_path / ".git").is_file() and (wt_gd := _git_dir(worktree_path)).is_relative_to(common_wt_dir):
-                    (wt_gd / "locked").unlink(missing_ok=True)
-                def _on_rm_err(fn: Callable[..., Any], target: str, _exc: Any) -> None:
-                    tp = Path(target)
-                    if tp.exists() or _is_reparse_link(tp):
-                        if tp != worktree_path:
-                            os.chmod(tp.parent, 0o700)
-                        if not _is_reparse_link(tp):
-                            os.chmod(tp, 0o700)
-                        shutil.rmtree(tp, onerror=_on_rm_err) if fn in (os.scandir, os.listdir) else fn(target)
-                shutil.rmtree(worktree_path, onerror=_on_rm_err)
+        if require_clean:
+            _remove_worktree_clean(self.repo_root, worktree_path)
+        else:
+            common_wt_dir = (_git_common_dir(self.repo_root) / "worktrees").resolve()
+            _remove_worktree_force(self.repo_root, clean_id, worktree_path, common_wt_dir)
 
         subprocess.run(
             ["git", "worktree", "prune"],
@@ -480,7 +525,7 @@ class WorktreeManager:
             if merge_err := _run_merge_subprocess(self.repo_root, self.swarm_name, clean_id, branch_name):
                 return False, merge_err
             merge_ok = True
-            self.remove_worktree(clean_id, delete_branch=True)
+            self.remove_worktree(clean_id, delete_branch=True, require_clean=False)
             return True, f"Successfully merged {branch_name} into {target}"
         finally:
             if not merge_ok and switched:
@@ -788,7 +833,7 @@ class WaveRunner:
         if diff_proc.returncode == 0:
             rev_proc = subprocess.run(["git", "rev-list", "--count", f"refs/heads/{target_branch}..{expected_ref}"], cwd=str(self.worktree_mgr.repo_root), capture_output=True, text=True, check=True)
             if int(rev_proc.stdout.strip()) <= 0:
-                self.worktree_mgr.remove_worktree(task_id, delete_branch=True)
+                self.worktree_mgr.remove_worktree(task_id, delete_branch=True, require_clean=False)
                 return None, None
         else:
             self._commit_staged_worktree(worktree_path, meta)
@@ -817,6 +862,46 @@ class WaveRunner:
             return touched, metrics, msg
         return touched, metrics, None
 
+    def _quarantine_worktree_on_exception(self, task_id: str, agent: str, err_msg: str) -> None:
+        if not self.worktree_mgr:
+            return
+        try:
+            clean_id, wt_path = self.worktree_mgr._resolve_worktree_target(task_id)
+        except ValueError:
+            return
+        if not wt_path.exists():
+            return
+        classification = "dirty_orphan"
+        reason = "DIRTY_ORPHAN_HOLD"
+        try:
+            from stigmerig.gitops import classify_orphan_worktrees
+
+            entries = classify_orphan_worktrees(
+                self.worktree_mgr.repo_root,
+                worktrees_dir=self.worktree_mgr.worktrees_dir,
+            )
+            match = next((e for e in entries if str(e.get("task_id", "")).upper() == clean_id), None)
+            if match:
+                classification = str(match.get("classification") or classification)
+                reason = str(match.get("reason") or reason)
+        except Exception as cls_exc:
+            log_suppressed_error("wave.quarantine_classify", cls_exc)
+        payload = json.dumps({
+            "task_id": clean_id,
+            "worktree_path": str(wt_path),
+            "classification": classification,
+            "reason": reason,
+            "error": err_msg,
+        })
+        with self._db_lock:
+            self.db.log_audit(
+                task_id=task_id,
+                action="worktree_quarantined",
+                agent=agent,
+                verification_status="warn",
+                payload=payload,
+            )
+
     def _handle_task_run_exception(self, task_id: str, agent: str, exc: Exception) -> Tuple[bool, str]:
         err_msg = f"{exc}: {d}" if isinstance(exc, subprocess.CalledProcessError) and (d := _proc_detail(exc)) and d not in str(exc) else str(exc)
         try:
@@ -824,6 +909,10 @@ class WaveRunner:
                 self.db.fail_task(task_id, agent=agent, reason=err_msg)
         except Exception as db_exc:
             return False, f"Task error: {err_msg} (fail_task error: {db_exc})"
+        try:
+            self._quarantine_worktree_on_exception(task_id, agent, err_msg)
+        except Exception as q_exc:
+            log_suppressed_error("wave.worktree_quarantine", q_exc)
         return False, f"Task error: {err_msg}"
 
     _RUN_OPT_KEYS = (

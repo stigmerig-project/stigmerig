@@ -78,6 +78,7 @@ _CLI_META: dict[str, dict[str, Any]] = {
     "stigmerig_traps_verify_receipt": {"path_fields": ("file",), "json_flag": True},
     "stigmerig_health_diff": {"json_flag": True, "timeout_sec": 60},
     "stigmerig_needs_you": {"json_flag": True},
+    "stigmerig_press": {"repeatable": ("rigs",), "list_path_fields": ("rigs",)},
     "stigmerig_pushback_check": {
         "multi_value": ("paths",),
         "list_path_fields": ("paths",),

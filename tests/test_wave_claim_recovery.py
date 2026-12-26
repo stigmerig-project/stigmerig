@@ -111,7 +111,7 @@ def test_locked_readonly_remove_and_prunable_worktree_recovery(rig_repo, monkeyp
     cmds, rmtree_calls, real_run, real_rm = [], [], subprocess.run, shutil.rmtree
     monkeypatch.setattr(wave_mod.subprocess, "run", lambda c, *a, **kw: (cmds.append(list(c)), real_run(c, *a, **kw))[1])
     monkeypatch.setattr(wave_mod.shutil, "rmtree", lambda p, *a, **kw: (rmtree_calls.append(callable(kw.get("onerror"))), real_rm(p, *a, **kw))[1])
-    wt_mgr.remove_worktree("TSK-LCK", delete_branch=True)
+    wt_mgr.remove_worktree("TSK-LCK", delete_branch=True, require_clean=False)
     porcelain = real_run(["git", "worktree", "list", "--porcelain"], cwd=repo, check=True, capture_output=True, text=True).stdout
     branches = real_run(["git", "branch", "--list", "task/TSK-LCK"], cwd=repo, check=True, capture_output=True, text=True).stdout
     assert ["git", "worktree", "remove", "--force", "--force", str(wt)] in cmds and rmtree_calls == [True]

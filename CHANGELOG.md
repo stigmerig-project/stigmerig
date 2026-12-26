@@ -3,6 +3,19 @@
 All notable public changes to StigmeRig are documented in this file.
 This project uses Semantic Versioning and keeps zero runtime dependencies (`dependencies = []`).
 
+## [0.23.0] - 2026-12-26
+
+### Added
+
+- **10k Chaos Proof & Live Hard-Kill Suite (`tests/test_chaos_*`, `-m chaos`):** Executed `10,050` randomized transitions (`1,395` audit entries, `86.76 s`) and `105` live `TerminateProcess` hard-kill cycles (`73` `IN_TX` kills / `69.5%`, `32` acked commits, `0` undetected torn states, `122.36 s`) with `STIGMERIG_CHAOS_SEED=20260230`. Enforced `audit.db`-authoritative `TORN_COUPLED_TX` reconciliation on coupled `queue.db` + `audit.db` WAL commits.
+- **Preview-First Worktree Reconciler & Quarantine (`gitops.py`, `wave.py`, `doctor.py`):** Extended `worktree prune` and `worktree recover` with `--dry-run` default and `clean_orphan` / `dirty_orphan` / `live_pid` classification. Added `require_clean=True` on `remove_worktree` (no `--force --force` in reconcile paths) and `DIRTY_ORPHAN_HOLD` quarantine inside waves (`exit_code=0`).
+
+### Changed
+
+- **Persistent Stdio MCP `< 1 ms` p95 (`mcp_server.py`, `mcp_inproc.py`):** Shipped stdio-only MCP (deferring HTTP MCP and native Rust MCP past `v1.0` GA). Cut warm p95 from `25.6936 ms` (`audit_rbac=True`) down to **`0.510 ms` p50 / `0.923 ms` p95** (`STIGMERIG_MCP_P95_MS=2.0`, `200` samples after `20` warmups) via single-stat `rig.json` caching and buffered best-effort `mcp_rbac_stats.json` flushing while keeping `_log_rbac_deny_worm` synchronous.
+- **Federated Press Airgap Hardening (`ui_federation.py`, `press.py`):** Unified sentinel ancestor checks onto `safe_io` across federated reads, excluded sentinel/personal items by default unless `admin` passes explicit `--allow-personal`, and excluded `allow_personal` from MCP Press schema.
+- **Verification & Release Notes:** `2,325` pytest passed (`11` skipped, `0` failed), `52/52` Rust release tests (`clippy` `0` warnings), `7/7` + `12/12` shadow conformance, `0` cycles / secrets / traps, `1,218` intact audit entries, `dependencies = []`. Updated [docs/RELEASE_NOTES_V023.md](docs/RELEASE_NOTES_V023.md) for local `v0.23.0` closure; see [docs/ROADMAP_V1.md](docs/ROADMAP_V1.md).
+
 ## [0.22.0] - 2026-12-26
 
 ### Added

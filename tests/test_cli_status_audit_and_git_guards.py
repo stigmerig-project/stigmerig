@@ -126,20 +126,23 @@ def test_control_escape_flags_and_worktree_prune_recovery(rig_dir: Path, _git_ri
     with db.get_queue_conn() as conn:
         conn.executemany("INSERT INTO tasks (id, title, status, created_at, updated_at) VALUES (?, ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')", [(tid, tid, st) for tid, st in st_map.items()])
         conn.commit()
-    for tid in ("TSK-DONE", "TSK-CANC1", "TSK-WORK", "TSK-BLK", "TSK-STALE"):
-        (wt_mgr.create_worktree(tid) / "diag.txt").write_text(tid, encoding="utf-8")
-    for tid in ("TSK-CANC2", "TSK-ARCH", "TSK-TODO"):
+    for tid in ("TSK-DONE", "TSK-CANC1", "TSK-CANC2", "TSK-ARCH", "TSK-WORK", "TSK-BLK", "TSK-STALE"):
+        wt = wt_mgr.create_worktree(tid)
+        (wt / "diag.txt").write_text(tid, encoding="utf-8")
+        subprocess.run(["git", "add", "diag.txt"], cwd=wt, check=True, capture_output=True)
+        subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@l", "-c", "commit.gpgsign=false", "commit", "-m", "diag"], cwd=wt, check=True, capture_output=True)
+    for tid in ("TSK-TODO",):
         (g_repo / ".worktrees" / tid).mkdir(parents=True, exist_ok=True)
         (g_repo / ".worktrees" / tid / "diag.txt").write_text(tid, encoding="utf-8")
         subprocess.run(["git", "branch", f"task/{tid}"], cwd=g_repo, check=True, capture_output=True)
     shutil.rmtree(g_repo / ".worktrees" / "TSK-STALE")
     term_ids, keep_ids = ("TSK-DONE", "TSK-CANC1", "TSK-CANC2", "TSK-ARCH"), ("TSK-WORK", "TSK-BLK", "TSK-TODO")
     refs = lambda: set(subprocess.run(["git", "for-each-ref", "--format=%(refname:short)", "refs/heads/task/"], cwd=g_repo, check=True, capture_output=True, text=True).stdout.splitlines())
-    assert (g_repo / ".git/worktrees/TSK-STALE").exists() and (capsys.readouterr(), cli.main(["--rig-dir", str(g_rig), "worktree", "prune"]))[1] == 0 and (out1 := json.loads(capsys.readouterr().out))["ok"]
+    assert (g_repo / ".git/worktrees/TSK-STALE").exists() and (capsys.readouterr(), cli.main(["--rig-dir", str(g_rig), "worktree", "prune", "--apply"]))[1] == 0 and (out1 := json.loads(capsys.readouterr().out))["ok"]
     assert set(out1["removed_worktrees"]) == set(term_ids) and out1["deleted_branches"] == [] and not (g_repo / ".git/worktrees/TSK-STALE").exists() and {f"task/{t}" for t in (*term_ids, *keep_ids)} <= refs()
     assert all(not (g_repo / ".worktrees" / t).exists() for t in term_ids) and all((g_repo / ".worktrees" / k / "diag.txt").read_text(encoding="utf-8") == k for k in keep_ids)
     wt_mgr.create_worktree("TSK-DONE")
-    assert (capsys.readouterr(), cli.main(["--rig-dir", str(g_rig), "worktree", "prune", "--delete-branches"]))[1] == 0 and (out2 := json.loads(capsys.readouterr().out))["removed_worktrees"] == ["TSK-DONE"]
+    assert (capsys.readouterr(), cli.main(["--rig-dir", str(g_rig), "worktree", "prune", "--apply", "--delete-branches"]))[1] == 0 and (out2 := json.loads(capsys.readouterr().out))["removed_worktrees"] == ["TSK-DONE"]
     assert out2["dry_run"] is False and set(out2["deleted_branches"]) == {f"task/{t}" for t in term_ids} and refs() == {f"task/{k}" for k in (*keep_ids, "TSK-STALE")} and all((g_repo / ".worktrees" / k / "diag.txt").read_text(encoding="utf-8") == k for k in keep_ids)
 
 
@@ -171,7 +174,10 @@ def test_worktree_prune_dry_run_output_stigmerig_root_and_legacy_ids(rig_dir: Pa
         conn.executemany("INSERT INTO tasks (id, title, status, created_at, updated_at) VALUES (?, 'T', ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')", rows)
         conn.commit()
     for tid in ("TSK-DONE1", "TSK-CANC", "TSK-KEEP", "TSK-ORPHAN"):
-        (wt_mgr.create_worktree(tid) / "f.txt").write_text(tid, encoding="utf-8")
+        wt = wt_mgr.create_worktree(tid)
+        (wt / "f.txt").write_text(tid, encoding="utf-8")
+        subprocess.run(["git", "add", "f.txt"], cwd=wt, check=True, capture_output=True)
+        subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@l", "-c", "commit.gpgsign=false", "commit", "-m", "f"], cwd=wt, check=True, capture_output=True)
     shutil.rmtree(g_repo / ".worktrees" / "TSK-ORPHAN")
 
     monkeypatch.setenv("STIGMERIG_ROOT", str(g_rig))
@@ -202,7 +208,7 @@ def test_worktree_prune_dry_run_output_stigmerig_root_and_legacy_ids(rig_dir: Pa
     assert json.loads(rep.read_text(encoding="utf-8")) == d2 and list(rep.parent.glob(".*.tmp")) == []
 
     final_rep = tmp_path / "reports" / "final.json"
-    assert (capsys.readouterr(), cli.main(["worktree", "prune", "--delete-branches", "--output", str(final_rep)]))[1] == 0
+    assert (capsys.readouterr(), cli.main(["worktree", "prune", "--apply", "--delete-branches", "--output", str(final_rep)]))[1] == 0
     d3 = json.loads(final_rep.read_text(encoding="utf-8"))
     assert d3 == json.loads(capsys.readouterr().out) and d3["ok"] is True and d3["dry_run"] is False
     assert set(d3["removed_worktrees"]) == {"TSK-DONE1", "TSK-CANC"} and set(d3["deleted_branches"]) == {"task/TSK-DONE1", "task/TSK-CANC"}
@@ -303,7 +309,10 @@ def test_prune_worktrees_lock_midop_and_external_linked_worktrees(_git_rig_templ
         conn.executemany("INSERT INTO tasks (id, title, status, created_at, updated_at) VALUES (?, 'T', 'done', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')", [(t,) for t in all_term])
         conn.commit()
     for tid in ("TSK-CLEAN", "TSK-LOCK", *mid_ids):
-        (wt_mgr.create_worktree(tid) / "f.txt").write_text(tid, encoding="utf-8")
+        wt = wt_mgr.create_worktree(tid)
+        (wt / "f.txt").write_text(tid, encoding="utf-8")
+        subprocess.run(["git", "add", "f.txt"], cwd=wt, check=True, capture_output=True)
+        subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@l", "-c", "commit.gpgsign=false", "commit", "-m", "f"], cwd=wt, check=True, capture_output=True)
     subprocess.run(["git", "worktree", "lock", str(g_repo / ".worktrees/TSK-LOCK")], cwd=g_repo, check=True, capture_output=True)
     for tid, marker in zip(mid_ids, GIT_IN_PROGRESS_MARKERS):
         mp = _git_dir(g_repo / ".worktrees" / tid) / marker
@@ -314,7 +323,7 @@ def test_prune_worktrees_lock_midop_and_external_linked_worktrees(_git_rig_templ
     ext_rbm = _git_dir(ext_dir / "linked-ext") / "rebase-merge"
     ext_rbm.mkdir()
     (ext_rbm / "head-name").write_text("refs/heads/task/TSK-EXTRB\n", encoding="utf-8")
-    (g_repo / ".worktrees/TSK-EXTBR").mkdir(parents=True)
+    subprocess.run(["git", "worktree", "add", "--detach", str(g_repo / ".worktrees/TSK-EXTBR")], cwd=g_repo, check=True, capture_output=True)
     (g_repo / ".git/worktrees/TSK-NOGD").mkdir(parents=True)
     (g_repo / ".git/worktrees/TSK-NOGD/locked").write_text("hold\n", encoding="utf-8")
     subprocess.run(["git", "worktree", "add", "-b", "task/TSK-BASE", str(ext_dir / "TSK-BASE")], cwd=g_repo, check=True, capture_output=True)
@@ -339,8 +348,8 @@ def test_prune_worktrees_lock_midop_and_external_linked_worktrees(_git_rig_templ
     dr2 = json.loads(capsys.readouterr().out)
     assert dr2["removed_worktrees"] == ["TSK-NOGD"] and dr2["deleted_branches"] == ["task/TSK-BASE"]
 
-    (g_repo / ".worktrees/TSK-BASE").mkdir(parents=True)
-    assert (capsys.readouterr(), cli.main(["--rig-dir", str(g_rig), "worktree", "prune", "--delete-branches"]))[1] == 0
+    subprocess.run(["git", "worktree", "add", "--detach", str(g_repo / ".worktrees/TSK-BASE")], cwd=g_repo, check=True, capture_output=True)
+    assert (capsys.readouterr(), cli.main(["--rig-dir", str(g_rig), "worktree", "prune", "--apply", "--delete-branches"]))[1] == 0
     lv2 = json.loads(capsys.readouterr().out)
     assert set(lv2["removed_worktrees"]) == {"TSK-BASE", "TSK-NOGD"} and lv2["deleted_branches"] == ["task/TSK-BASE"]
     assert not (g_repo / ".worktrees/TSK-BASE").exists() and not (g_repo / ".git/worktrees/TSK-NOGD").exists() and (ext_dir / "TSK-BASE").is_dir() and (g_repo / ".git/worktrees/TSK-BASE").is_dir() and "task/TSK-BASE" not in refs()

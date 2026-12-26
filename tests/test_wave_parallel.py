@@ -92,7 +92,7 @@ def _check_clean_git_state(repo: Path, wt_mgr: WorktreeManager) -> bool:
 
 
 def _cleanup_and_reset_tasks(db: StigmeRigDB, wt_mgr: WorktreeManager, *task_ids: str) -> None:
-    for tid in task_ids: wt_mgr.remove_worktree(tid, delete_branch=True)
+    for tid in task_ids: wt_mgr.remove_worktree(tid, delete_branch=True, require_clean=False)
     with db.get_queue_conn() as conn:
         conn.executemany("UPDATE tasks SET status = 'todo', claimed_by = NULL, lease_until = NULL WHERE id = ?", [(t,) for t in task_ids])
         conn.commit()
@@ -154,4 +154,4 @@ def test_post_wave_retry_cli_and_telemetry_verification(rig_repo, tmp_path: Path
     assert "Report blocked TSK-M1 (schema lock contention)" in seq_file.read_text(encoding="utf-8") and "B1->>V1: Submit TSK-M1 for review" in seq_file.read_text(encoding="utf-8")
     capsys.readouterr()
     assert main(["--rig-dir", str(db.rig_dir), "telemetry", "metrics", "--json"]) == 0 and json.loads(capsys.readouterr().out) == m_json
-    assert main(["--rig-dir", str(db.rig_dir), "audit", "verify"]) == 0 and "Verified 19 audit entries" in capsys.readouterr().out and db.verify_audit_chain()[0]
+    assert main(["--rig-dir", str(db.rig_dir), "audit", "verify"]) == 0 and "Verified 22 audit entries" in capsys.readouterr().out and db.verify_audit_chain()[0]

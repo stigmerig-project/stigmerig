@@ -100,7 +100,7 @@ def test_multibatch_mixed_outcomes_and_cross_batch_conflict(rig_repo: tuple[Path
     assert (wt_mgr.worktrees_dir / "TSK-W4" / "uncommitted_crash.txt").read_text(encoding="utf-8") == "partial work\n"
     traps = json.loads((db.rig_dir / "traps.json").read_text(encoding="utf-8"))["traps"]
     assert {tr["source_traces"][0] for tr in traps} == {"Task TSK-W3 (A3)", "Task TSK-W4 (A4)", "Task TSK-W5 (A5)"}
-    assert db.verify_audit_chain() == (True, "Verified 18 audit entries with intact hash chain")
+    assert db.verify_audit_chain() == (True, "Verified 19 audit entries with intact hash chain")
 
 
 def test_preclaimed_task_rejected_without_disturbing_lease_or_siblings(rig_repo: tuple[Path, StigmeRigDB, WorktreeManager, WaveRunner]) -> None:

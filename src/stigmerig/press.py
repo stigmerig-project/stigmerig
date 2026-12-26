@@ -11,6 +11,67 @@ from stigmerig.rules import SCHEMA_VERSION, classify_wait_state
 _TERMINAL_STATUSES = frozenset({"done", "cancelled", "canceled", "archived"})
 _STALE_WINDOW_SEC = 86400
 _AT_RISK_LIMIT = 4
+_PERSONAL_TAGS = frozenset({"personal", "private", "restricted"})
+_SENTINEL_TAGS = frozenset({"sentinel"})
+_SENTINEL_FILENAME_CF = "do_not_read_unless_requested.md"
+_AIRGAP_SEGMENTS = frozenset({"restricted", "personal"})
+
+
+def _parse_press_tags(raw_tags: Any) -> set[str]:
+    if isinstance(raw_tags, (list, tuple, set, frozenset)):
+        return {str(x).strip().casefold() for x in raw_tags if str(x).strip()}
+    return {x.strip().casefold() for x in str(raw_tags or "").split(",") if x.strip()}
+
+
+def _has_airgap_text(value: Any, *, check_segments: bool, allow_personal: bool, allow_sentinel: bool) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    norm = value.replace("\\", "/").casefold()
+    if not allow_sentinel and _SENTINEL_FILENAME_CF in norm:
+        return True
+    if allow_personal:
+        return False
+    if "restricted/" in norm or "personal/" in norm:
+        return True
+    if check_segments:
+        return any(seg in _AIRGAP_SEGMENTS for seg in norm.split("/") if seg)
+    return False
+
+
+def _is_visible_press_task(
+    task: Mapping[str, Any],
+    *,
+    allow_personal: bool = False,
+    allow_sentinel: bool = False,
+) -> bool:
+    """Return True when task is free of sentinel and (unless allowed) personal/restricted markers."""
+    tags = _parse_press_tags(task.get("tags"))
+    if not allow_sentinel and (tags & _SENTINEL_TAGS):
+        return False
+    if not allow_personal and (tags & _PERSONAL_TAGS):
+        return False
+    for field in ("context_path", "path", "title"):
+        if _has_airgap_text(
+            task.get(field),
+            check_segments=(field != "title"),
+            allow_personal=allow_personal,
+            allow_sentinel=allow_sentinel,
+        ):
+            return False
+    return True
+
+
+def _compose_press_filter(
+    task_filter: Optional[Callable[[Mapping[str, Any]], bool]],
+    *,
+    allow_personal: bool = False,
+) -> Callable[[Mapping[str, Any]], bool]:
+    def _effective(task: Mapping[str, Any]) -> bool:
+        if not _is_visible_press_task(task, allow_personal=allow_personal):
+            return False
+        return True if task_filter is None else bool(task_filter(task))
+
+    return _effective
 
 
 def _parse_iso_utc(raw: Any) -> Optional[datetime]:
@@ -381,9 +442,14 @@ def build_front_page_digest(
     task_filter: Optional[Callable[[Mapping[str, Any]], bool]] = None,
     *,
     repo_id: str = "",
+    **kwargs: Any,
 ) -> Dict[str, Any]:
-    """Build airgap-filtered Front Page digest across all visible epics and tasks."""
-    visible = [t for t in tasks if task_filter is None or task_filter(t)]
+    """Build airgap-filtered Front Page digest across all visible epics and tasks (supports allow_personal: bool = False)."""
+    allow_personal = bool(kwargs.pop("allow_personal", False))
+    if kwargs:
+        raise TypeError(f"build_front_page_digest() got an unexpected keyword argument {next(iter(kwargs))!r}")
+    effective_filter = _compose_press_filter(task_filter, allow_personal=allow_personal)
+    visible = [t for t in tasks if effective_filter(t)]
     visible_ids = {str(t.get("id") or "") for t in visible}
     visible_friction = [dict(f) for f in friction_entries if str(f.get("task_id") or "") in visible_ids]
     epics, by_epic, unassigned_raw = _split_epics_and_leaves(visible)
@@ -597,16 +663,64 @@ def _compute_federated_snapshot_digest(payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical).hexdigest()
 
 
+def _is_visible_press_repo(digest: Mapping[str, Any], *, allow_personal: bool = False) -> bool:
+    if not _is_visible_press_task(digest, allow_personal=allow_personal):
+        return False
+    for field in ("repo_id", "rig_dir"):
+        if _has_airgap_text(digest.get(field), check_segments=True, allow_personal=allow_personal, allow_sentinel=False):
+            return False
+    return True
+
+
+def _filter_journal_entry(
+    journal: Any,
+    effective_filter: Callable[[Mapping[str, Any]], bool],
+) -> Optional[dict[str, Any]]:
+    if not isinstance(journal, Mapping) or not effective_filter(journal):
+        return None
+    j_copy = dict(journal)
+    raw_posts = journal.get("posts")
+    if isinstance(raw_posts, Sequence) and not isinstance(raw_posts, (str, bytes)):
+        j_copy["posts"] = [dict(p) for p in raw_posts if isinstance(p, Mapping) and effective_filter(p)]
+    return j_copy
+
+
+def _filter_federated_digest(
+    digest: Mapping[str, Any],
+    effective_filter: Callable[[Mapping[str, Any]], bool],
+) -> dict[str, Any]:
+    filtered = dict(digest)
+    raw_journals = digest.get("journals")
+    if not isinstance(raw_journals, Sequence) or isinstance(raw_journals, (str, bytes)):
+        return filtered
+    kept_journals = [j for raw in raw_journals if (j := _filter_journal_entry(raw, effective_filter)) is not None]
+    filtered["journals"] = kept_journals
+    dropped_j = len(raw_journals) - len(kept_journals)
+    if dropped_j > 0 and isinstance(digest.get("headline_counts"), Mapping):
+        hc = dict(digest["headline_counts"])
+        hc["epics"] = max(0, int(hc.get("epics") or 0) - dropped_j)
+        filtered["headline_counts"] = hc
+    return filtered
+
+
 def build_federated_press_digest(
     repo_digests: Sequence[Mapping[str, Any]],
     *,
     limit: Optional[int] = 4,
     skipped_repos: Sequence[Mapping[str, str]] = (),
+    task_filter: Optional[Callable[[Mapping[str, Any]], bool]] = None,
+    allow_personal: bool = False,
 ) -> Dict[str, Any]:
     """Aggregate multiple repo Front Page digests into one Cowan-bounded federated digest."""
     if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 0):
         raise ValueError("limit must be a non-negative integer")
-    repos_summary, all_epics, rollup = _collect_federated_repos(repo_digests)
+    effective_filter = _compose_press_filter(task_filter, allow_personal=allow_personal)
+    visible_digests = [
+        _filter_federated_digest(d, effective_filter)
+        for d in repo_digests
+        if _is_visible_press_repo(d, allow_personal=allow_personal)
+    ]
+    repos_summary, all_epics, rollup = _collect_federated_repos(visible_digests)
     all_epics.sort(key=lambda e: (_rank_epic_entry(e), str(e.get("repo_id") or ""), str(e.get("epic_id") or "")))
     capped = limit is not None and limit > 0
     truncated = max(0, len(all_epics) - limit) if capped else 0

@@ -8,40 +8,66 @@ import sqlite3
 from typing import Any, Callable, Optional, Sequence
 import urllib.parse
 
-from stigmerig.db import _is_link_or_junction
-from stigmerig.ui_actions import _dir_has_sentinel_ci_local
+from stigmerig import safe_io
 
 _TERMINAL_STATUSES = frozenset({"done", "cancelled", "canceled", "archived"})
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
+_REQUIRED_RIG_FILES: tuple[str, ...] = ("queue.db", "audit.db")
+_OPTIONAL_RIG_FILES: tuple[str, ...] = ("friction.jsonl", "rig.json")
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    return safe_io.is_reparse_or_junction(path)
 
 
 def _has_ctrl_chars(raw: str) -> bool:
     return any(ord(ch) < 32 or ord(ch) == 127 for ch in raw)
 
 
-def _dir_has_sentinel_ancestor(path: Path) -> bool:
-    for node in (path, *path.parents):
-        if _dir_has_sentinel_ci_local(node):
-            return True
-    return False
-
-
-def validate_federate_rig_dir(raw_path: str | Path, *, allow_sentinel: bool = False) -> Path:
-    """Validate a secondary .stigmerig directory for read-only federation."""
+def _guard_rig_path_ancestors(raw_path: str | Path, *, allow_sentinel: bool, label: str) -> Path:
     raw = str(raw_path)
     if not raw.strip() or "\x00" in raw or _has_ctrl_chars(raw):
-        raise ValueError("Federated rig path must not be empty or contain control characters")
+        raise ValueError(f"{label} path must not be empty or contain control characters")
     cand = Path(raw)
-    if _is_link_or_junction(cand):
-        raise PermissionError(f"Federated rig path must not be a symlink or junction: {raw}")
+    if _is_link_or_junction(cand) or safe_io.has_ancestor_reparse_link(cand):
+        raise PermissionError(f"{label} path must not be a symlink or junction: {raw}")
     resolved = cand.resolve()
+    if _is_link_or_junction(resolved) or safe_io.has_ancestor_reparse_link(resolved):
+        raise PermissionError(f"{label} path must not be a symlink or junction: {raw}")
+    if not allow_sentinel and safe_io.has_sentinel_ancestor(resolved):
+        raise PermissionError(f"Sentinel-protected {label.lower()} is airgapped: {raw}")
+    return resolved
+
+
+def _validate_rig_artifacts(resolved: Path, raw: str) -> None:
+    for name in _REQUIRED_RIG_FILES:
+        art = resolved / name
+        if _is_link_or_junction(art):
+            raise PermissionError(f"Federated {name} must not be a symlink or junction: {raw}")
+        if not art.is_file():
+            raise FileNotFoundError(f"Federated {name} missing or unsafe: {raw}")
+    for name in _OPTIONAL_RIG_FILES:
+        art = resolved / name
+        if _is_link_or_junction(art):
+            raise PermissionError(f"Federated {name} must not be a symlink or junction: {raw}")
+        if art.exists() and not art.is_file():
+            raise ValueError(f"Federated {name} must be a regular file: {raw}")
+
+
+def validate_federate_rig_dir(
+    raw_path: str | Path,
+    *,
+    allow_sentinel: bool = False,
+    primary_rig: Optional[str | Path] = None,
+) -> Path:
+    """Validate a secondary .stigmerig directory for read-only federation."""
+    resolved = _guard_rig_path_ancestors(raw_path, allow_sentinel=allow_sentinel, label="Federated rig")
+    raw = str(raw_path)
     if not resolved.is_dir():
         raise FileNotFoundError(f"Federated rig directory does not exist: {raw}")
-    qdb = resolved / "queue.db"
-    if _is_link_or_junction(qdb) or not qdb.is_file():
-        raise FileNotFoundError(f"Federated queue.db missing or unsafe: {raw}")
-    if not allow_sentinel and _dir_has_sentinel_ancestor(resolved):
-        raise PermissionError(f"Sentinel-protected rig is airgapped: {raw}")
+    _validate_rig_artifacts(resolved, raw)
+    if primary_rig is not None:
+        _guard_rig_path_ancestors(primary_rig, allow_sentinel=allow_sentinel, label="Primary rig")
     return resolved
 
 

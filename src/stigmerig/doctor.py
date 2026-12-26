@@ -12,8 +12,249 @@ import time
 from typing import Any, Dict, List, Optional
 
 
+COUPLED_AUDIT_ACTIONS: frozenset[str] = frozenset({
+    "task_created",
+    "task_claimed",
+    "task_review_submitted",
+    "task_completed",
+    "task_blocked",
+    "status_todo",
+    "status_blocked",
+    "status_cancelled",
+    "status_archived",
+    "complete",
+})
+COUPLED_QUEUE_EVENTS: frozenset[str] = frozenset({
+    "created",
+    "claimed",
+    "review_submitted",
+    "completed",
+    "blocked",
+    "status_todo",
+    "status_blocked",
+    "status_cancelled",
+    "status_archived",
+})
+_PRE_DONE_AUDIT_ACTIONS: frozenset[str] = frozenset({
+    "task_created",
+    "task_claimed",
+    "task_review_submitted",
+})
+
+
 def _utc_now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _resolve_repo_root_if_git(rig_dir: Path) -> Optional[Path]:
+    """Return enclosing git repository root for rig_dir.parent, or None if not in a git repo."""
+    from stigmerig.db_helpers import _is_reparse_link
+
+    if _is_reparse_link(rig_dir):
+        return None
+    try:
+        start = rig_dir.parent.resolve()
+    except OSError:
+        return None
+    for cand in (start, *start.parents):
+        dot_git = cand / ".git"
+        if dot_git.exists() and not _is_reparse_link(dot_git):
+            return cand
+    return None
+
+
+def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (name,),
+    ).fetchone()
+    return row is not None
+
+
+def _scan_queue_tasks(conn: sqlite3.Connection) -> Dict[str, Any]:
+    task_ids: set[str] = set()
+    active_task_ids: List[str] = []
+    done_tasks: List[tuple[str, str]] = []
+    done_task_ids: set[str] = set()
+    pending_review = 0
+    for tid, status, updated_at in conn.execute("SELECT id, status, updated_at FROM tasks").fetchall():
+        tid_s = str(tid)
+        task_ids.add(tid_s)
+        if status is not None:
+            status_s = str(status)
+            if status_s not in ("done", "cancelled", "canceled", "archived"):
+                active_task_ids.append(tid_s)
+            if status_s == "review":
+                pending_review += 1
+        if str(status or "").strip().lower() == "done":
+            done_tasks.append((tid_s, str(updated_at or "")))
+            done_task_ids.add(tid_s)
+    return {
+        "task_ids": task_ids,
+        "active_task_ids": active_task_ids,
+        "pending_review": pending_review,
+        "done_tasks": done_tasks,
+        "done_task_ids": done_task_ids,
+    }
+
+
+def _read_task_events(conn: sqlite3.Connection) -> Optional[List[tuple[str, str, str]]]:
+    if not _table_exists(conn, "task_events"):
+        return None
+    return [
+        (str(tid), str(ev_type or ""), str(ts or ""))
+        for tid, ev_type, ts in conn.execute("SELECT task_id, event_type, timestamp FROM task_events").fetchall()
+    ]
+
+
+def _extract_queue_tx_rows(conn: sqlite3.Connection) -> Optional[Dict[str, Any]]:
+    if not (_table_exists(conn, "tasks") and _table_exists(conn, "task_events")):
+        return None
+    data = _scan_queue_tasks(conn)
+    data["tx_rows"] = _read_task_events(conn)
+    return data
+
+
+def _read_queue_tx_rows(rig_dir: Path) -> Optional[Dict[str, Any]]:
+    """Read tasks and task_events rows strictly read-only for coupled tx checks."""
+    from stigmerig.db_helpers import _is_reparse_link, open_sqlite_readonly
+
+    qpath = rig_dir / "queue.db"
+    if _is_reparse_link(rig_dir) or _is_reparse_link(qpath) or not qpath.is_file():
+        return None
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = open_sqlite_readonly(qpath, rig_dir, timeout=2.0)
+        return _extract_queue_tx_rows(conn)
+    except (PermissionError, sqlite3.DatabaseError, OSError, ValueError):
+        return None
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _read_audit_tx_rows(rig_dir: Path) -> Optional[List[tuple[str, str, str]]]:
+    """Read lightweight audit_log rows strictly read-only for coupled tx checks."""
+    from stigmerig.db_helpers import _is_reparse_link, open_sqlite_readonly
+
+    apath = rig_dir / "audit.db"
+    if _is_reparse_link(rig_dir) or _is_reparse_link(apath) or not apath.is_file():
+        return None
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = open_sqlite_readonly(apath, rig_dir, timeout=2.0)
+        if not _table_exists(conn, "audit_log"):
+            return None
+        return [
+            (str(tid), str(ts or ""), str(action or ""))
+            for tid, ts, action in conn.execute("SELECT task_id, timestamp, action FROM audit_log").fetchall()
+        ]
+    except (PermissionError, sqlite3.DatabaseError, OSError, ValueError):
+        return None
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _torn_finding(direction: str, task_id: str, timestamp: str, action: str) -> Dict[str, Any]:
+    return {
+        "code": "TORN_COUPLED_TX",
+        "kind": direction,
+        "direction": direction,
+        "authoritative": "audit.db",
+        "task_id": task_id,
+        "timestamp": timestamp,
+        "action": action,
+    }
+
+
+def _index_queue_tx_rows(
+    tx_rows: List[tuple[str, str, str]],
+) -> tuple[set[tuple[str, str]], List[tuple[str, str, str]]]:
+    event_pairs: set[tuple[str, str]] = set()
+    coupled_events: List[tuple[str, str, str]] = []
+    for tid, ev_type, ts in tx_rows:
+        tid_s, ev_s, ts_s = str(tid), str(ev_type or ""), str(ts or "")
+        event_pairs.add((tid_s, ts_s))
+        if ev_s in COUPLED_QUEUE_EVENTS:
+            coupled_events.append((tid_s, ts_s, ev_s))
+    return event_pairs, coupled_events
+
+
+def _audit_row_fields(row: Any) -> tuple[str, str, str]:
+    if isinstance(row, dict):
+        return str(row.get("task_id")), str(row.get("timestamp") or ""), str(row.get("action") or "")
+    return str(row[0]), str(row[1] or ""), str(row[2] or "")
+
+
+def _index_audit_tx_rows(
+    audit_rows: List[Any],
+) -> tuple[set[tuple[str, str]], dict[str, set[str]], List[tuple[str, str, str]]]:
+    audit_pairs: set[tuple[str, str]] = set()
+    actions_by_task: dict[str, set[str]] = {}
+    coupled_audits: List[tuple[str, str, str]] = []
+    for row in audit_rows:
+        tid_s, ts_s, act_s = _audit_row_fields(row)
+        audit_pairs.add((tid_s, ts_s))
+        actions_by_task.setdefault(tid_s, set()).add(act_s)
+        if act_s in COUPLED_AUDIT_ACTIONS:
+            coupled_audits.append((tid_s, ts_s, act_s))
+    return audit_pairs, actions_by_task, coupled_audits
+
+
+def _resolve_done_tasks(q_data: Dict[str, Any]) -> List[tuple[str, str]]:
+    done_tasks = q_data.get("done_tasks")
+    if done_tasks is not None:
+        return list(done_tasks)
+    return [(str(tid), "") for tid in sorted(q_data.get("done_task_ids") or ())]
+
+
+def _diff_coupled_tx_indexes(
+    q_index: tuple[set[str], List[tuple[str, str]], set[tuple[str, str]], List[tuple[str, str, str]]],
+    a_index: tuple[set[tuple[str, str]], dict[str, set[str]], List[tuple[str, str, str]]],
+) -> List[Dict[str, Any]]:
+    task_ids, done_tasks, event_pairs, coupled_events = q_index
+    audit_pairs, actions_by_task, coupled_audits = a_index
+    findings: List[Dict[str, Any]] = []
+    for tid, ts, act in coupled_audits:
+        if (tid, ts) not in event_pairs or tid not in task_ids:
+            findings.append(_torn_finding("audit_without_queue", tid, ts, act))
+    flagged_done_ids: set[str] = set()
+    for tid, ts, ev_type in coupled_events:
+        if (tid, ts) not in audit_pairs:
+            findings.append(_torn_finding("queue_without_audit", tid, ts, ev_type))
+            if ev_type == "completed":
+                flagged_done_ids.add(tid)
+    for tid, updated_at in done_tasks:
+        if tid in flagged_done_ids:
+            continue
+        if not (actions_by_task.get(tid, set()) - _PRE_DONE_AUDIT_ACTIONS):
+            findings.append(_torn_finding("queue_without_audit", tid, updated_at, "task_completed"))
+    return findings
+
+
+def _detect_torn_coupled_tx_from_data(
+    q_data: Optional[Dict[str, Any]],
+    audit_rows: Optional[List[Any]],
+) -> List[Dict[str, Any]]:
+    """Detect mismatches between coupled queue.db and audit.db rows without opening DBs."""
+    if not q_data or audit_rows is None:
+        return []
+    tx_rows = q_data.get("tx_rows")
+    task_ids = q_data.get("task_ids")
+    if tx_rows is None or task_ids is None:
+        return []
+    event_pairs, coupled_events = _index_queue_tx_rows(tx_rows)
+    a_index = _index_audit_tx_rows(audit_rows)
+    q_index = (task_ids, _resolve_done_tasks(q_data), event_pairs, coupled_events)
+    return _diff_coupled_tx_indexes(q_index, a_index)
+
+
+def detect_torn_coupled_tx(rig_dir: Path) -> List[Dict[str, Any]]:
+    """Detect mismatches between coupled queue.db and audit.db transactions (read-only)."""
+    q_data = _read_queue_tx_rows(rig_dir)
+    a_rows = _read_audit_tx_rows(rig_dir)
+    return _detect_torn_coupled_tx_from_data(q_data, a_rows)
 
 
 def _count_friction_lines_safe(rig_dir: Path) -> int:
@@ -57,8 +298,9 @@ def _probe_queue_db_readonly(rig_dir: Path, now: str) -> Dict[str, Any]:
 
     probe: Dict[str, Any] = {
         "exists": False, "symlink_blocked": False, "wal_mode": False,
-        "active_wip": 0, "pending_review": 0, "expired_leases": 0,
+        "active_wip": 0, "active_task_ids": [], "pending_review": 0, "expired_leases": 0,
         "total_tokens": 0, "cost_usd": 0.0, "db_error": None,
+        "task_ids": None, "done_task_ids": None, "done_tasks": None, "tx_rows": None,
     }
     qpath = rig_dir / "queue.db"
     if _is_reparse_link(rig_dir) or _is_reparse_link(qpath):
@@ -78,9 +320,15 @@ def _probe_queue_db_readonly(rig_dir: Path, now: str) -> Dict[str, Any]:
             else:
                 mode = conn.execute("PRAGMA journal_mode;").fetchone()
                 probe["wal_mode"] = bool(mode and str(mode[0]).lower() == "wal")
-            probe["active_wip"] = int(conn.execute("SELECT COUNT(*) FROM tasks WHERE status NOT IN ('done','cancelled','canceled','archived')").fetchone()[0])
-            probe["pending_review"] = int(conn.execute("SELECT COUNT(*) FROM tasks WHERE status = 'review'").fetchone()[0])
+            tasks_data = _scan_queue_tasks(conn)
+            probe["active_task_ids"] = tasks_data["active_task_ids"]
+            probe["active_wip"] = len(tasks_data["active_task_ids"])
+            probe["pending_review"] = tasks_data["pending_review"]
+            probe["task_ids"] = tasks_data["task_ids"]
+            probe["done_task_ids"] = tasks_data["done_task_ids"]
+            probe["done_tasks"] = tasks_data["done_tasks"]
             probe["expired_leases"] = int(conn.execute("SELECT COUNT(*) FROM tasks WHERE status = 'working' AND lease_until IS NOT NULL AND lease_until < ?", (now,)).fetchone()[0])
+            probe["tx_rows"] = _read_task_events(conn)
             probe["total_tokens"], probe["cost_usd"] = _read_queue_usage_totals(conn)
         finally:
             conn.close()
@@ -103,8 +351,35 @@ def _resolve_rust_sqlite_version() -> Optional[str]:
         return None
 
 
-def _check_state_and_audit(rig_dir: Path, q_probe: Dict[str, Any]) -> Dict[str, Any]:
-    """Chunk 1: queue.db / audit.db presence, WAL mode, and SHA-256 chain status."""
+_AUDIT_ROWS_UNLOADED: Any = object()
+
+
+def _append_torn_tx_findings(
+    rig_dir: Path,
+    q_probe: Dict[str, Any],
+    audit_rows: Any,
+    issues: List[Dict[str, str]],
+    quoted_rig: str,
+) -> List[Dict[str, Any]]:
+    if q_probe.get("tx_rows") is None:
+        return []
+    resolved_audit = _read_audit_tx_rows(rig_dir) if audit_rows is _AUDIT_ROWS_UNLOADED else audit_rows
+    torn = _detect_torn_coupled_tx_from_data(q_probe, resolved_audit)
+    if torn:
+        issues.append({
+            "level": "WARN",
+            "code": "TORN_COUPLED_TX",
+            "msg": f"{len(torn)} torn coupled transaction(s) detected (audit.db authoritative)",
+            "fix": f"stigmerig --rig-dir {quoted_rig} doctor --fix",
+        })
+    return torn
+
+
+def _verify_audit_chunk(
+    rig_dir: Path,
+    quoted_rig: str,
+    issues: List[Dict[str, str]],
+) -> tuple[bool, Dict[str, Any], Any]:
     from stigmerig.db_helpers import (
         _build_audit_detailed_from_snapshot,
         _is_reparse_link,
@@ -112,42 +387,49 @@ def _check_state_and_audit(rig_dir: Path, q_probe: Dict[str, Any]) -> Dict[str, 
         verify_audit_snapshot_readonly,
     )
 
-    issues: List[Dict[str, str]] = []
     apath = rig_dir / "audit.db"
-    audit_symlink_blocked = _is_reparse_link(rig_dir) or _is_reparse_link(apath)
-    q_exists, a_exists = bool(q_probe["exists"]), (False if audit_symlink_blocked else apath.is_file())
-    wal_ok = bool(q_probe["wal_mode"])
+    if _is_reparse_link(rig_dir) or _is_reparse_link(apath):
+        issues.append({"level": "FAIL", "code": "audit_symlink_blocked", "msg": "audit.db or rig dir is a symlink/junction", "fix": f"stigmerig --rig-dir {quoted_rig} doctor"})
+        return False, {"ok": False, "entries": 0, "merkle_root": ""}, None
+    if not apath.is_file():
+        issues.append({"level": "FAIL", "code": "missing_audit_db", "msg": "audit.db missing", "fix": f"stigmerig --rig-dir {quoted_rig} init"})
+        return False, {"ok": False, "entries": 0, "merkle_root": ""}, None
+    if is_audit_chain_monkeypatched():
+        from stigmerig.db import StigmeRigDB
+
+        res = StigmeRigDB(rig_dir=rig_dir).verify_audit_chain_detailed()
+        audit_rows: Any = _AUDIT_ROWS_UNLOADED
+    else:
+        snap, chain_ok, msg = verify_audit_snapshot_readonly(rig_dir)
+        res = _build_audit_detailed_from_snapshot(snap, None, chain_ok, msg)
+        audit_rows = snap["rows"] if snap is not None else None
+    audit_info = {"ok": bool(res["ok"]), "entries": int(res["entries"]), "merkle_root": str(res["merkle_root"])}
+    a_exists = True
+    if not res["ok"]:
+        msg_str = str(res["message"])
+        code = "audit_symlink_blocked" if msg_str == "audit.db or rig dir is a symlink/junction" else "audit_chain_broken"
+        a_exists = code != "audit_symlink_blocked"
+        fix = f"stigmerig --rig-dir {quoted_rig} doctor" if code == "audit_symlink_blocked" else f"stigmerig --rig-dir {quoted_rig} audit verify --json"
+        issues.append({"level": "FAIL", "code": code, "msg": msg_str, "fix": fix})
+    return a_exists, audit_info, audit_rows
+
+
+def _check_state_and_audit(rig_dir: Path, q_probe: Dict[str, Any]) -> Dict[str, Any]:
+    """Chunk 1: queue.db / audit.db presence, WAL mode, and SHA-256 chain status."""
     from stigmerig.term_sanitize import quote_rig_dir_flag
 
+    issues: List[Dict[str, str]] = []
+    q_exists = bool(q_probe["exists"])
+    wal_ok = bool(q_probe["wal_mode"])
     quoted_rig = quote_rig_dir_flag(rig_dir)
     if q_probe["symlink_blocked"]:
         issues.append({"level": "FAIL", "code": "queue_symlink_blocked", "msg": "queue.db or rig dir is a symlink/junction", "fix": f"stigmerig --rig-dir {quoted_rig} doctor"})
     elif not q_exists:
         issues.append({"level": "FAIL", "code": "missing_queue_db", "msg": "queue.db missing", "fix": f"stigmerig --rig-dir {quoted_rig} init"})
-
-    audit_info: Dict[str, Any] = {"ok": False, "entries": 0, "merkle_root": ""}
-    if audit_symlink_blocked:
-        issues.append({"level": "FAIL", "code": "audit_symlink_blocked", "msg": "audit.db or rig dir is a symlink/junction", "fix": f"stigmerig --rig-dir {quoted_rig} doctor"})
-    elif a_exists:
-        if is_audit_chain_monkeypatched():
-            from stigmerig.db import StigmeRigDB
-
-            res = StigmeRigDB(rig_dir=rig_dir).verify_audit_chain_detailed()
-        else:
-            snap, chain_ok, msg = verify_audit_snapshot_readonly(rig_dir)
-            res = _build_audit_detailed_from_snapshot(snap, None, chain_ok, msg)
-        audit_info = {"ok": bool(res["ok"]), "entries": int(res["entries"]), "merkle_root": str(res["merkle_root"])}
-        if not res["ok"]:
-            msg_str = str(res["message"])
-            code = "audit_symlink_blocked" if msg_str == "audit.db or rig dir is a symlink/junction" else "audit_chain_broken"
-            if code == "audit_symlink_blocked":
-                a_exists = False
-            fix = f"stigmerig --rig-dir {quoted_rig} doctor" if code == "audit_symlink_blocked" else f"stigmerig --rig-dir {quoted_rig} audit verify --json"
-            issues.append({"level": "FAIL", "code": code, "msg": msg_str, "fix": fix})
-    else:
-        issues.append({"level": "FAIL", "code": "missing_audit_db", "msg": "audit.db missing", "fix": f"stigmerig --rig-dir {quoted_rig} init"})
-
-    status = "FAIL" if any(i["level"] == "FAIL" for i in issues) else ("WARN" if not wal_ok else "PASS")
+    a_exists, audit_info, audit_rows = _verify_audit_chunk(rig_dir, quoted_rig, issues)
+    torn_coupled_tx = _append_torn_tx_findings(rig_dir, q_probe, audit_rows, issues, quoted_rig) if (q_exists and a_exists) else []
+    has_fail = any(i["level"] == "FAIL" for i in issues)
+    status = "FAIL" if has_fail else ("WARN" if (not wal_ok or issues) else "PASS")
     return {
         "status": status,
         "queue_db": q_exists,
@@ -158,6 +440,7 @@ def _check_state_and_audit(rig_dir: Path, q_probe: Dict[str, Any]) -> Dict[str, 
         "merkle_root_prefix": audit_info["merkle_root"][:16],
         "python_sqlite_version": sqlite3.sqlite_version,
         "rust_sqlite_version": _resolve_rust_sqlite_version(),
+        "torn_coupled_tx": torn_coupled_tx,
         "issues": issues,
     }
 
@@ -241,8 +524,52 @@ def _check_policy_and_hygiene(rig_dir: Path, q_probe: Optional[Dict[str, Any]] =
     }
 
 
+def _probe_orphan_worktrees_readonly(rig_dir: Path, q_probe: Dict[str, Any]) -> List[Dict[str, Any]]:
+    repo_root = _resolve_repo_root_if_git(rig_dir)
+    if repo_root is None:
+        return []
+    try:
+        from stigmerig.gitops import classify_orphan_worktrees
+
+        active_ids = frozenset(q_probe.get("active_task_ids") or ())
+        return classify_orphan_worktrees(repo_root, active_ids)
+    except (FileNotFoundError, OSError, ValueError, RuntimeError):
+        return []
+
+
+def _append_orphan_worktree_issues(
+    orphans: List[Dict[str, Any]],
+    issues: List[Dict[str, str]],
+    quoted_rig: str,
+) -> None:
+    for item in orphans:
+        cls = str(item.get("classification") or "")
+        tid = str(item.get("task_id") or "")
+        if cls == "clean_orphan":
+            issues.append({
+                "level": "WARN",
+                "code": "clean_orphan_worktree",
+                "msg": f"Clean orphan worktree: {tid}",
+                "fix": f"stigmerig --rig-dir {quoted_rig} doctor --fix",
+            })
+        elif cls == "dirty_orphan":
+            issues.append({
+                "level": "WARN",
+                "code": "DIRTY_ORPHAN_HOLD",
+                "msg": f"Dirty orphan worktree quarantined: {tid}",
+                "fix": f"Inspect worktree {tid} manually before removal",
+            })
+        elif cls == "live_pid":
+            issues.append({
+                "level": "WARN",
+                "code": "live_pid_worktree",
+                "msg": f"Worktree held by active process or marker: {tid}",
+                "fix": f"Wait for active process on {tid} before retrying",
+            })
+
+
 def _check_queue_and_leases(rig_dir: Path, q_probe: Dict[str, Any]) -> Dict[str, Any]:
-    """Chunk 3: active WIP, expired leases, pending review, and friction count."""
+    """Chunk 3: active WIP, expired leases, pending review, orphan worktrees, and friction count."""
     from stigmerig.term_sanitize import quote_rig_dir_flag
 
     quoted_rig = quote_rig_dir_flag(rig_dir)
@@ -255,6 +582,8 @@ def _check_queue_and_leases(rig_dir: Path, q_probe: Dict[str, Any]) -> Dict[str,
     friction_count = _count_friction_lines_safe(rig_dir)
     if expired_leases > 0:
         issues.append({"level": "WARN", "code": "expired_leases", "msg": f"{expired_leases} expired working lease(s)", "fix": f"stigmerig --rig-dir {quoted_rig} task list --status working"})
+    orphans = _probe_orphan_worktrees_readonly(rig_dir, q_probe)
+    _append_orphan_worktree_issues(orphans, issues, quoted_rig)
     status = "FAIL" if any(i["level"] == "FAIL" for i in issues) else ("WARN" if issues else "PASS")
     return {
         "status": status,
@@ -262,6 +591,7 @@ def _check_queue_and_leases(rig_dir: Path, q_probe: Dict[str, Any]) -> Dict[str,
         "pending_review": pending_review,
         "expired_leases": expired_leases,
         "friction_count": friction_count,
+        "orphan_worktrees": orphans,
         "issues": issues,
     }
 
@@ -559,53 +889,226 @@ def _write_rig_json_exclusive(cfg_path: Path, content: str) -> None:
             os.close(fd)
 
 
+def _reclaim_expired_leases_tx(rig_dir: Path) -> tuple[bool, Dict[str, Any]]:
+    from stigmerig.db import StigmeRigDB
+
+    db = StigmeRigDB(rig_dir=rig_dir)
+    reclaimed: List[str] = []
+
+    def _queue_fn(conn: sqlite3.Connection, tx_now: str) -> Optional[List[tuple[str, str, str, str, str]]]:
+        rows = conn.execute(
+            "SELECT id, claimed_by, lease_until FROM tasks "
+            "WHERE status = 'working' AND lease_until IS NOT NULL AND lease_until < ?",
+            (tx_now,),
+        ).fetchall()
+        specs: List[tuple[str, str, str, str, str]] = []
+        for tid_raw, owner, lease_until in rows:
+            tid = str(tid_raw)
+            cur = conn.execute(
+                "UPDATE tasks SET status = 'todo', claimed_by = NULL, lease_until = NULL, "
+                "version = version + 1, updated_at = ? "
+                "WHERE id = ? AND status = 'working' AND lease_until IS NOT NULL AND lease_until < ?",
+                (tx_now, tid, tx_now),
+            )
+            if cur.rowcount != 1:
+                continue
+            payload = json.dumps({"reason": "expired_lease_reclaimed", "previous_owner": owner, "expired_lease_until": lease_until})
+            conn.execute(
+                "INSERT INTO task_events (task_id, event_type, agent, payload, timestamp) VALUES (?, 'status_todo', ?, ?, ?)",
+                (tid, "doctor_fix", payload, tx_now),
+            )
+            specs.append((tid, "status_todo", "doctor_fix", "verified", payload))
+            reclaimed.append(tid)
+        return specs or None
+
+    ok, _ = db._run_coupled_queue_audit_tx(_queue_fn, now=_utc_now_iso())
+    if ok:
+        db.sync_board()
+    return True, {"action": "reclaim_expired_leases", "status": "applied", "reclaimed": reclaimed}
+
+
+def _recover_git_locks_fix(repo_root: Optional[Path]) -> tuple[bool, Dict[str, Any]]:
+    if repo_root is None:
+        return False, {"action": "recover_git_locks", "status": "skipped", "reason": "not_git_repo"}
+    from stigmerig.gitops import recover_git_locks
+
+    res = recover_git_locks(repo_root, include_all_locks=True, dry_run=False, force=False)
+    if res.get("ok"):
+        return True, {"action": "recover_git_locks", "status": "applied", "removed": res.get("removed", [])}
+    return False, {"action": "recover_git_locks", "status": "skipped", "reason": str(res.get("status") or "BLOCKED")}
+
+
+def _quarantine_entry(item: Dict[str, Any], code: str, reason: str) -> Dict[str, Any]:
+    return {
+        "task_id": str(item.get("task_id") or ""),
+        "path": str(item.get("path") or ""),
+        "code": code,
+        "reason": reason,
+        "status": "quarantined",
+    }
+
+
+def _reconcile_orphan_worktrees_fix(rig_dir: Path, repo_root: Optional[Path]) -> tuple[bool, Dict[str, Any]]:
+    if repo_root is None:
+        return False, {"action": "reconcile_orphan_worktrees", "status": "skipped", "reason": "not_git_repo"}
+    from stigmerig.gitops import classify_orphan_worktrees, prune_clean_orphan_worktree
+
+    q_probe = _probe_queue_db_readonly(rig_dir, _utc_now_iso())
+    orphans = classify_orphan_worktrees(repo_root, frozenset(q_probe.get("active_task_ids") or ()))
+    removed: List[str] = []
+    quarantined: List[Dict[str, Any]] = []
+    for item in orphans:
+        cls = str(item.get("classification") or "")
+        if cls == "dirty_orphan":
+            quarantined.append(_quarantine_entry(item, "DIRTY_ORPHAN_HOLD", "DIRTY_ORPHAN_HOLD"))
+        elif cls == "live_pid":
+            quarantined.append(_quarantine_entry(item, "LIVE_PID_HOLD", str(item.get("reason") or "LIVE_PID_HOLD")))
+        else:
+            res = prune_clean_orphan_worktree(repo_root, item["path"], dry_run=False)
+            if res.get("status") == "REMOVED":
+                removed.append(str(item.get("path") or ""))
+            elif res.get("status") == "DIRTY_ORPHAN_HOLD":
+                quarantined.append(_quarantine_entry(item, "DIRTY_ORPHAN_HOLD", "DIRTY_ORPHAN_HOLD"))
+            else:
+                quarantined.append(_quarantine_entry(item, "LIVE_PID_HOLD", str(res.get("error") or res.get("status") or "BLOCKED")))
+    status = "applied" if (removed or not quarantined) else "quarantined"
+    return True, {"action": "reconcile_orphan_worktrees", "status": status, "removed": removed, "quarantined": quarantined}
+
+
+def _load_existing_torn_hashes(rig_dir: Path) -> set[str]:
+    from stigmerig.db_helpers import _is_reparse_link, open_sqlite_readonly
+
+    apath = rig_dir / "audit.db"
+    if _is_reparse_link(rig_dir) or _is_reparse_link(apath) or not apath.is_file():
+        return set()
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = open_sqlite_readonly(apath, rig_dir, timeout=2.0)
+        if not _table_exists(conn, "audit_log"):
+            return set()
+        rows = conn.execute("SELECT payload_hash FROM audit_log WHERE action = 'TORN_COUPLED_TX'").fetchall()
+        return {str(r[0]) for r in rows}
+    except (PermissionError, sqlite3.DatabaseError, OSError, ValueError):
+        return set()
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _repair_torn_coupled_tx_fix(rig_dir: Path) -> tuple[bool, Dict[str, Any]]:
+    import hashlib
+    from stigmerig.db import StigmeRigDB
+
+    findings = detect_torn_coupled_tx(rig_dir)
+    if not findings:
+        return True, {"action": "repair_torn_coupled_tx", "status": "applied", "repaired": 0}
+    seen_hashes = _load_existing_torn_hashes(rig_dir)
+    db = StigmeRigDB(rig_dir=rig_dir)
+    repaired = 0
+    for f in findings:
+        payload = json.dumps({
+            "authoritative": "audit.db",
+            "direction": f["direction"],
+            "original_timestamp": f["timestamp"],
+            "original_action": f["action"],
+        }, sort_keys=True)
+        ph = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        if ph in seen_hashes:
+            continue
+        db.log_audit(f["task_id"], "TORN_COUPLED_TX", "doctor_fix", "repaired", payload=payload)
+        seen_hashes.add(ph)
+        repaired += 1
+    return True, {"action": "repair_torn_coupled_tx", "status": "applied", "repaired": repaired}
+
+
+def _apply_enable_wal_fix(rig_dir: Path, _repo_root: Optional[Path]) -> tuple[bool, Dict[str, Any]]:
+    from stigmerig.db import StigmeRigDB
+
+    if not (rig_dir / "queue.db").is_file() or not (rig_dir / "audit.db").is_file():
+        return False, {"action": "enable_wal", "status": "skipped", "reason": "missing_db"}
+    db = StigmeRigDB(rig_dir=rig_dir)
+    for getter in (db.get_queue_conn, db.get_audit_conn):
+        with getter() as conn:
+            conn.execute("PRAGMA journal_mode = WAL;")
+    return True, {"action": "enable_wal", "status": "applied"}
+
+
+def _apply_init_solo_rig_json_fix(rig_dir: Path, _repo_root: Optional[Path]) -> tuple[bool, Dict[str, Any]]:
+    from stigmerig.db_helpers import DEFAULT_RIG_JSON_TEMPLATE
+
+    _write_rig_json_exclusive(rig_dir / "rig.json", DEFAULT_RIG_JSON_TEMPLATE)
+    return True, {"action": "init_solo_rig_json", "status": "applied"}
+
+
+def _apply_seed_traps_fix(rig_dir: Path, _repo_root: Optional[Path]) -> tuple[bool, Dict[str, Any]]:
+    from stigmerig.traps_engine import seed_starter_traps
+
+    seed_starter_traps(rig_dir / "traps.json", pack="python", status="promoted")
+    return True, {"action": "seed_traps", "status": "applied"}
+
+
+def _apply_sync_skills_fix(rig_dir: Path, _repo_root: Optional[Path]) -> tuple[bool, Dict[str, Any]]:
+    from stigmerig.skills_installer import install_skills
+
+    res = install_skills(rig_dir.parent, pack="all", harness="auto", scope="project", mode="sync", force=False)
+    blocked_mod = (not res.get("ok", True)) or any(
+        r.get("action") == "blocked_modified" for r in (res.get("results") or ())
+    )
+    if blocked_mod:
+        return False, {"action": "sync_skills", "status": "skipped", "reason": "blocked_modified"}
+    return True, {"action": "sync_skills", "status": "applied"}
+
+
+_DOCTOR_FIX_HANDLERS: Dict[str, Any] = {
+    "enable_wal": _apply_enable_wal_fix,
+    "init_solo_rig_json": _apply_init_solo_rig_json_fix,
+    "seed_traps": _apply_seed_traps_fix,
+    "sync_skills": _apply_sync_skills_fix,
+    "reclaim_expired_leases": lambda rig_dir, _rr: _reclaim_expired_leases_tx(rig_dir),
+    "recover_git_locks": lambda _rig, rr: _recover_git_locks_fix(rr),
+    "reconcile_orphan_worktrees": _reconcile_orphan_worktrees_fix,
+    "repair_torn_coupled_tx": lambda rig_dir, _rr: _repair_torn_coupled_tx_fix(rig_dir),
+}
+
+
 def _apply_one_doctor_fix(
     rig_dir: Path,
     action: str,
     *,
     dry_run: bool,
+    repo_root: Optional[Path] = None,
 ) -> tuple[bool, Dict[str, Any]]:
     if dry_run:
         return True, {"action": action, "status": "planned"}
     if _has_unsafe_doctor_fix_path(rig_dir):
         return False, {"action": action, "status": "skipped", "reason": "symlink_blocked"}
+    handler = _DOCTOR_FIX_HANDLERS.get(action)
+    if handler is None:
+        return False, {"action": action, "status": "skipped", "reason": "unknown_action"}
     try:
-        if action == "enable_wal":
-            from stigmerig.db import StigmeRigDB
-
-            if not (rig_dir / "queue.db").is_file() or not (rig_dir / "audit.db").is_file():
-                return False, {"action": action, "status": "skipped", "reason": "missing_db"}
-            db = StigmeRigDB(rig_dir=rig_dir)
-            for getter in (db.get_queue_conn, db.get_audit_conn):
-                with getter() as conn:
-                    conn.execute("PRAGMA journal_mode = WAL;")
-            return True, {"action": action, "status": "applied"}
-        if action == "init_solo_rig_json":
-            from stigmerig.db_helpers import DEFAULT_RIG_JSON_TEMPLATE
-
-            _write_rig_json_exclusive(rig_dir / "rig.json", DEFAULT_RIG_JSON_TEMPLATE)
-            return True, {"action": action, "status": "applied"}
-        if action == "seed_traps":
-            from stigmerig.traps_engine import seed_starter_traps
-
-            seed_starter_traps(rig_dir / "traps.json", pack="python", status="promoted")
-            return True, {"action": action, "status": "applied"}
-        if action == "sync_skills":
-            from stigmerig.skills_installer import install_skills
-
-            res = install_skills(rig_dir.parent, pack="all", harness="auto", scope="project", mode="sync", force=False)
-            blocked_mod = (not res.get("ok", True)) or any(
-                r.get("action") == "blocked_modified" for r in (res.get("results") or ())
-            )
-            if blocked_mod:
-                return False, {"action": action, "status": "skipped", "reason": "blocked_modified"}
-            return True, {"action": action, "status": "applied"}
-    except (OSError, PermissionError, ValueError, RuntimeError) as exc:
+        return handler(rig_dir, repo_root)
+    except (OSError, PermissionError, ValueError, RuntimeError, sqlite3.DatabaseError) as exc:
         return False, {"action": action, "status": "skipped", "reason": type(exc).__name__}
-    return False, {"action": action, "status": "skipped", "reason": "unknown_action"}
 
 
-def _plan_doctor_fix_actions(report: Dict[str, Any], check_skills: bool) -> List[str]:
+def _has_git_lock_files(repo_root: Optional[Path]) -> bool:
+    if repo_root is None:
+        return False
+    try:
+        from stigmerig.gitops import recover_git_locks
+
+        res = recover_git_locks(repo_root, include_all_locks=True, dry_run=True)
+        return bool(res.get("lock_files"))
+    except (FileNotFoundError, OSError, ValueError, RuntimeError):
+        return False
+
+
+def _plan_doctor_fix_actions(
+    report: Dict[str, Any],
+    check_skills: bool,
+    *,
+    repo_root: Optional[Path] = None,
+) -> List[str]:
     codes = {
         str(iss.get("code") or "")
         for chunk in ("state_and_audit", "policy_and_hygiene", "queue_and_leases")
@@ -620,6 +1123,14 @@ def _plan_doctor_fix_actions(report: Dict[str, Any], check_skills: bool) -> List
         actions.append("seed_traps")
     if check_skills and (codes & {"skills_drift", "skills_version_drift"}):
         actions.append("sync_skills")
+    if int(report["queue_and_leases"].get("expired_leases") or 0) > 0:
+        actions.append("reclaim_expired_leases")
+    if _has_git_lock_files(repo_root):
+        actions.append("recover_git_locks")
+    if report.get("orphan_worktrees") or report["queue_and_leases"].get("orphan_worktrees"):
+        actions.append("reconcile_orphan_worktrees")
+    if report.get("torn_coupled_tx") or report["state_and_audit"].get("torn_coupled_tx"):
+        actions.append("repair_torn_coupled_tx")
     return actions
 
 
@@ -642,7 +1153,8 @@ def build_doctor_autofix_preview(
             "planned_count": 0,
             "before_status": status,
         }
-    planned = _plan_doctor_fix_actions(report, check_skills)
+    repo_root = _resolve_repo_root_if_git(rig_dir)
+    planned = _plan_doctor_fix_actions(report, check_skills, repo_root=repo_root)
     return {
         "ok": True,
         "exit_code": 0,
@@ -667,20 +1179,31 @@ def run_rig_doctor_fix(
     if blocked is not None:
         return {
             "ok": False, "exit_code": 2, "dry_run": dry_run, "blocked_reason": blocked,
-            "applied": [], "skipped": [],
+            "applied": [], "skipped": [], "quarantined": [],
             "before_status": before["status"], "after_status": before["status"],
         }
-    planned = _plan_doctor_fix_actions(before, check_skills)
+    repo_root = _resolve_repo_root_if_git(rig_dir)
+    planned = _plan_doctor_fix_actions(before, check_skills, repo_root=repo_root)
     applied: List[Dict[str, Any]] = []
     skipped: List[Dict[str, Any]] = []
+    quarantined: List[Dict[str, Any]] = []
     for action in planned:
-        did_apply, rec = _apply_one_doctor_fix(rig_dir, action, dry_run=dry_run)
-        (applied if did_apply else skipped).append(rec)
+        did_apply, rec = _apply_one_doctor_fix(rig_dir, action, dry_run=dry_run, repo_root=repo_root)
+        if rec.get("quarantined"):
+            quarantined.extend(rec["quarantined"])
+        clean_rec = {k: v for k, v in rec.items() if k != "quarantined"}
+        if rec.get("status") == "quarantined":
+            if rec.get("removed"):
+                applied.append(clean_rec)
+        elif did_apply:
+            applied.append(clean_rec)
+        else:
+            skipped.append(clean_rec)
     after_status = before["status"] if dry_run else run_rig_doctor(rig_dir, check_skills=check_skills, strict=strict)["status"]
     failed = bool(skipped) or (not dry_run and (after_status == "critical" or (strict and after_status != "healthy")))
     return {
         "ok": not failed, "exit_code": 1 if failed else 0, "dry_run": dry_run, "blocked_reason": None,
-        "applied": applied, "skipped": skipped,
+        "applied": applied, "skipped": skipped, "quarantined": quarantined,
         "before_status": before["status"], "after_status": after_status,
     }
 
@@ -688,9 +1211,11 @@ def run_rig_doctor_fix(
 def format_doctor_fix_text(result: Dict[str, Any]) -> str:
     """Render concise Cowan-bounded (<=4 line) doctor --fix summary."""
     mode = "BLOCKED" if result.get("blocked_reason") else ("DRY_RUN" if result.get("dry_run") else ("FAILED" if not result.get("ok") else "APPLIED"))
+    quarantined = result.get("quarantined") or ()
+    q_part = f", quarantined={len(quarantined)}" if quarantined else ""
     lines = [
         f"Doctor Fix: {mode} (before={result['before_status']}, after={result['after_status']}, "
-        f"applied={len(result['applied'])}, skipped={len(result['skipped'])})"
+        f"applied={len(result['applied'])}, skipped={len(result['skipped'])}{q_part})"
     ]
     if result.get("blocked_reason"):
         lines.append(f"  blocked_reason: {result['blocked_reason']}")
@@ -698,7 +1223,9 @@ def format_doctor_fix_text(result: Dict[str, Any]) -> str:
         lines.append("  applied: " + ", ".join(str(a["action"]) for a in result["applied"]))
     if result.get("skipped"):
         lines.append("  skipped: " + ", ".join(f"{s['action']}({s.get('reason', 'skipped')})" for s in result["skipped"]))
-    return "\n".join(lines)
+    if quarantined and len(lines) < 4:
+        lines.append("  quarantined: " + ", ".join(f"{q.get('task_id', '?')}({q.get('reason', 'quarantined')})" for q in quarantined))
+    return "\n".join(lines[:4])
 
 
 def format_doctor_markdown(report: Dict[str, Any]) -> str:

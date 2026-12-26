@@ -708,6 +708,24 @@
           "format": {
             "type": "string",
             "description": "Output format (json or markdown)"
+          },
+          "federated": {
+            "type": "boolean",
+            "description": "Aggregate federated Press digest across secondary rigs."
+          },
+          "rigs": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ],
+            "description": "Repeatable repo-relative secondary rig dirs for federated Press."
           }
         },
         "additionalProperties": false

@@ -79,7 +79,7 @@ def test_failed_worktree_detachment_idempotent_cleanup_and_precommitted_retry(ri
     mid = parse_worktree_porcelain(_git(repo, "worktree", "list", "--porcelain"))
     assert any("prunable" in b for b in mid) and any("detached" in b for b in mid)
     with ThreadPoolExecutor(max_workers=5) as pool:
-        list(pool.map(lambda t: wt_mgr.remove_worktree(t, delete_branch=True), ("TSK-R1", "TSK-R1", "TSK-R2", "TSK-R2", "TSK-NONE")))
+        list(pool.map(lambda t: wt_mgr.remove_worktree(t, delete_branch=True, require_clean=False), ("TSK-R1", "TSK-R1", "TSK-R2", "TSK-R2", "TSK-NONE")))
     wt_pre = wt_mgr.create_worktree("TSK-R1")
     (wt_pre / "r1.txt").write_text("pre1\n", encoding="utf-8")
     for cmd in (("add", "r1.txt"), ("commit", "-m", "precommit r1")): _git(wt_pre, *cmd)
