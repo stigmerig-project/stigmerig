@@ -11,7 +11,7 @@ from stigmerig.conformance import main as conf_main, run_shadow_conformance
 def test_shadow_conformance_passes_with_python_engine_fixture() -> None:
     res = run_shadow_conformance(bin_cmd=[sys.executable, "-m", "stigmerig"])
     assert res["ok"] is True, res
-    assert res["cases_passed"] == 8
+    assert res["cases_passed"] == 12
     assert res["failures"] == []
 
 

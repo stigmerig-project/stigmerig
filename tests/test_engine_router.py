@@ -43,7 +43,8 @@ def test_native_slice_allowlist() -> None:
     assert is_native_slice_argv(["init"]) is False
     assert is_native_slice_argv(["task", "create", "--id", "T", "--title", "X"]) is False
     assert is_native_slice_argv(["task", "approve", "--id", "T", "--verifier", "v"]) is False
-    assert is_native_slice_argv(["gate", "--changed"]) is False
+    assert is_native_slice_argv(["gate", "--changed"]) is True
+    assert is_native_slice_argv(["gate", "--full"]) is False
     assert is_native_slice_argv(["doctor", "--json"]) is False
 
 
@@ -65,7 +66,7 @@ def test_missing_binary_returns_typed_rust_bin_missing_exit_2(
 
 def test_unsupported_command_stays_on_python_even_in_rust_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("STIGMERIG_ENGINE", "rust")
-    assert dispatch_rust_or_shadow(["gate", "--changed"], lambda: 0) is None
+    assert dispatch_rust_or_shadow(["gate", "--full"], lambda: 0) is None
 
 
 def test_rust_mode_invokes_fake_binary(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

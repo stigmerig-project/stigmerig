@@ -51,8 +51,15 @@ def _validate_receipt_file_arg(args: argparse.Namespace, rig_dir: Optional[Path]
     ):
         raise ValueError(f"Receipt path '{raw_file}' is denied or traverses a symlink")
 
-def _validate_trap_scan_paths(raw_paths: Sequence[Any], rig_dir: Optional[Path]) -> None:
-    """Validate explicit trap scan/freshness target paths against symlinks and .git/.env."""
+def _validate_trap_scan_paths(
+    raw_paths: Sequence[Any],
+    rig_dir: Optional[Path],
+    *,
+    fail_on_airgap: bool = False,
+) -> None:
+    """Validate explicit trap scan/freshness target paths against symlinks, airgap, and .git/.env."""
+    from stigmerig.safe_io import has_sentinel_ancestor
+
     safe_ancs = _traps_mod()._safe_ancestor_roots(rig_dir)
     for raw_p in raw_paths:
         s_path = str(os.fspath(raw_p))
@@ -65,6 +72,12 @@ def _validate_trap_scan_paths(raw_paths: Sequence[Any], rig_dir: Optional[Path])
             raise ValueError(f"Scan path '{s_path}' must not traverse a symlink or junction")
         if any(_traps_mod()._bad_trap_path_part(part) for part in (*cand.parts, *abs_cand.parts)):
             raise ValueError(f"Scan path '{s_path}' must not target '.git' or '.env' paths")
+        if fail_on_airgap:
+            if any(part.casefold() in ("restricted", "personal", "do_not_read_unless_requested.md") for part in (*cand.parts, *abs_cand.parts)):
+                raise ValueError("Scan path blocked by airgap sentinel: [REDACTED_SENTINEL_PATH]")
+            stop_root = rig_dir.parent.resolve() if rig_dir is not None else None
+            if cand.exists() and has_sentinel_ancestor(cand, stop_root=stop_root):
+                raise ValueError("Scan path blocked by airgap sentinel: [REDACTED_SENTINEL_PATH]")
 
 def _validate_traps_text_and_glob_args(args: argparse.Namespace) -> None:
     for text_field in ("pattern", "positive_fixture", "negative_fixture", "remediation", "forbidden", "domain", "source_trace"):
@@ -100,9 +113,9 @@ def _validate_scan_subcommand_args(
 def _validate_scan_or_freshness_args(args: argparse.Namespace, subcommand: str, rig_dir: Optional[Path]) -> None:
     root_arg = getattr(args, "root", None)
     if root_arg is not None:
-        _validate_trap_scan_paths([root_arg], rig_dir)
+        _validate_trap_scan_paths([root_arg], rig_dir, fail_on_airgap=True)
     scan_paths_arg = getattr(args, "paths", None) or []
-    _validate_trap_scan_paths(scan_paths_arg, rig_dir)
+    _validate_trap_scan_paths(scan_paths_arg, rig_dir, fail_on_airgap=False)
     if subcommand == "scan":
         _validate_scan_subcommand_args(args, scan_paths_arg, root_arg, rig_dir)
         return

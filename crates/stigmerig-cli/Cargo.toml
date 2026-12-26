@@ -19,6 +19,7 @@ python = ["dep:pyo3"]
 
 [dependencies]
 stigmerig-domain = { path = "../stigmerig-domain" }
+stigmerig-scan = { path = "../stigmerig-scan" }
 stigmerig-store = { path = "../stigmerig-store" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

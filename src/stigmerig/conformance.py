@@ -367,8 +367,96 @@ def _compare_slice_step(
     return None if diff["match"] else f"{label} output mismatch: {diff['diffs'][:3]}"
 
 
+def _seed_shadow_scan_fixtures(seed_dir: Path, env: Mapping[str, str]) -> str | None:
+    """Seed linear-only traps, dummy secret file, clean Python, and Go-only edit subtree."""
+    traps_payload = {
+        "schema_version": 1,
+        "traps": [{
+            "id": "TRAP-LIN-001",
+            "title": "Forbid legacy bad call",
+            "domain": "go",
+            "forbidden": "LEGACY_BAD_CALL",
+            "remediation": "Replace LEGACY_BAD_CALL with safe_call helper",
+            "trigger_pattern": r"\bLEGACY_BAD_CALL\b",
+            "target_globs": ["*.go"],
+            "match_mode": "line",
+            "status": "promoted",
+        }],
+    }
+    (seed_dir / ".stigmerig" / "traps.json").write_text(json.dumps(traps_payload), encoding="utf-8")
+    (seed_dir / "clean.py").write_text("def ok_fn(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
+    go_dir = seed_dir / "go_pkg"
+    go_dir.mkdir(exist_ok=True)
+    go_file = go_dir / "sample.go"
+    go_file.write_text("package go_pkg\n\nfunc Ok(a int) int {\n\tif a > 0 {\n\t\treturn a\n\t}\n\treturn 0\n}\n", encoding="utf-8")
+    sec_dir = seed_dir / "secrets_fix"
+    sec_dir.mkdir(exist_ok=True)
+    (sec_dir / "note.txt").write_text("token = 'dummy_placeholder_not_a_real_secret'\n", encoding="utf-8")
+    for git_args in (
+        ["init", "-q"],
+        ["config", "user.email", "shadow@stigmerig.local"],
+        ["config", "user.name", "Shadow Runner"],
+        ["add", "clean.py", "go_pkg/sample.go", "secrets_fix/note.txt"],
+        ["commit", "-q", "-m", "seed"],
+    ):
+        proc = subprocess.run(["git", *git_args], cwd=str(seed_dir), env=env, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            return f"git {git_args[0]} failed: {proc.stderr.strip()[:160]}"
+    return None
+
+
+def _copy_scan_fixtures_to_clone(seed_dir: Path, clone_root: Path) -> None:
+    """Copy seeded git repo and linear traps.json into an isolated shadow clone."""
+    import shutil
+
+    for name in (".git", "clean.py", "go_pkg", "secrets_fix"):
+        src = seed_dir / name
+        dst = clone_root / name
+        if src.is_dir():
+            shutil.copytree(src, dst)
+        elif src.is_file():
+            shutil.copy2(src, dst)
+    traps_src = seed_dir / ".stigmerig" / "traps.json"
+    if traps_src.is_file():
+        shutil.copy2(traps_src, clone_root / ".stigmerig" / "traps.json")
+
+
+def _compare_scan_slice_step(
+    label: str,
+    args: Sequence[str],
+    pair: tuple[Sequence[str], Sequence[str]],
+    rigs: tuple[Path, Path],
+    env: Mapping[str, str],
+) -> str | None:
+    py_cmd, tg_cmd = pair
+    py_rig, tg_rig = rigs
+    py_proc = _run_cli(py_cmd, ["--rig-dir", str(py_rig), *args], py_rig.parent, env)
+    tg_proc = _run_cli(tg_cmd, ["--rig-dir", str(tg_rig), *args], tg_rig.parent, env)
+    if py_proc.returncode != tg_proc.returncode:
+        return f"{label} rc mismatch py={py_proc.returncode} target={tg_proc.returncode}"
+    diff = compare_command_outputs(py_proc, tg_proc, py_rig_path=str(py_rig.parent), rust_rig_path=str(tg_rig.parent))
+    if diff["match"]:
+        return None
+    if label == "traps_scan_json":
+        try:
+            py_j = json.loads(py_proc.stdout or "{}")
+            tg_j = json.loads(tg_proc.stdout or "{}")
+            keys = ("ok", "active_traps", "scanned_files", "violations")
+            if all(py_j.get(k) == tg_j.get(k) for k in keys):
+                return None
+        except json.JSONDecodeError as exc:
+            return f"{label} invalid JSON: {exc}"
+    return f"{label} output mismatch: {diff['diffs'][:3]}"
+
+
+def _dirty_go_files_for_gate(py_rig: Path, tg_rig: Path) -> None:
+    for clone_root in (py_rig.parent, tg_rig.parent):
+        go_f = clone_root / "go_pkg" / "sample.go"
+        go_f.write_text(go_f.read_text(encoding="utf-8") + "// modified for gate changed\n", encoding="utf-8")
+
+
 def run_shadow_conformance(bin_cmd: Sequence[str] | str | None = None) -> dict[str, Any]:
-    """Run v0.19.0 native slice parity checks against isolated Python-seeded snapshot clones."""
+    """Run v0.19.0 + v0.20.0 native slice parity checks against isolated snapshot clones."""
     from stigmerig.engine_shadow import clone_rig_snapshot
 
     py_cmd = [sys.executable, "-m", "stigmerig"]
@@ -392,24 +480,36 @@ def run_shadow_conformance(bin_cmd: Sequence[str] | str | None = None) -> dict[s
         )
         if init_err is not None:
             return {"ok": False, "cases_passed": 0, "failures": [{"case": "seed", "reason": init_err}]}
+        fixture_err = _seed_shadow_scan_fixtures(seed_dir, env)
+        if fixture_err is not None:
+            return {"ok": False, "cases_passed": 0, "failures": [{"case": "seed_scan", "reason": fixture_err}]}
         py_rig = clone_rig_snapshot(seed_dir / ".stigmerig", root / "py" / ".stigmerig")
         tg_rig = clone_rig_snapshot(seed_dir / ".stigmerig", root / "tg" / ".stigmerig")
-        cases: list[tuple[str, Sequence[str] | None]] = [
-            ("help", None),
-            ("guide_json", ["guide", "--json"]),
-            ("refocus_no_git", ["refocus", "--no-git"]),
-            ("task_list_json", ["task", "list", "--json"]),
-            ("task_get", ["task", "get", "--id", "TSK-SHD-001"]),
-            ("task_claim_json", ["task", "claim", "--id", "TSK-SHD-001", "--agent", "builder/agent-a", "--json"]),
-            ("task_review", ["task", "review", "--id", "TSK-SHD-001", "--agent", "builder/agent-a", "--summary", "Ready"]),
-            ("audit_verify_json", ["audit", "verify", "--json"]),
+        _copy_scan_fixtures_to_clone(seed_dir, py_rig.parent)
+        _copy_scan_fixtures_to_clone(seed_dir, tg_rig.parent)
+        cases: list[tuple[str, Sequence[str] | None, bool]] = [
+            ("help", None, False),
+            ("guide_json", ["guide", "--json"], False),
+            ("refocus_no_git", ["refocus", "--no-git"], False),
+            ("task_list_json", ["task", "list", "--json"], False),
+            ("task_get", ["task", "get", "--id", "TSK-SHD-001"], False),
+            ("task_claim_json", ["task", "claim", "--id", "TSK-SHD-001", "--agent", "builder/agent-a", "--json"], False),
+            ("task_review", ["task", "review", "--id", "TSK-SHD-001", "--agent", "builder/agent-a", "--summary", "Ready"], False),
+            ("audit_verify_json", ["audit", "verify", "--json"], False),
+            ("traps_scan_json", ["traps", "scan", "--root", "go_pkg", "--json"], True),
+            ("secrets_scan_entropy_json", ["secrets", "scan", "--paths", "secrets_fix/note.txt", "--entropy", "--json"], True),
+            ("health_scan_json", ["health", "scan", "--root", "go_pkg", "--json"], True),
+            ("gate_changed_json", ["gate", "--changed", "--json"], True),
         ]
-        for name, argv in cases:
-            err = (
-                _compare_help_pair(py_cmd, tg_cmd, py_rig.parent, env)
-                if argv is None
-                else _compare_slice_step(name, argv, (py_cmd, tg_cmd), (py_rig, tg_rig), env)
-            )
+        for name, argv, is_scan in cases:
+            if name == "gate_changed_json":
+                _dirty_go_files_for_gate(py_rig, tg_rig)
+            if argv is None:
+                err = _compare_help_pair(py_cmd, tg_cmd, py_rig.parent, env)
+            elif is_scan:
+                err = _compare_scan_slice_step(name, argv, (py_cmd, tg_cmd), (py_rig, tg_rig), env)
+            else:
+                err = _compare_slice_step(name, argv, (py_cmd, tg_cmd), (py_rig, tg_rig), env)
             if err is None:
                 passed += 1
             else:

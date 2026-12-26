@@ -1,14 +1,14 @@
-//! Minimal hand-written CLI argument parser keeping binary `< 2 MB` and `--help <= 20 ms`.
+//! Minimal hand-written CLI argument parser keeping binary compact and `--help <= 20 ms`.
 
 use std::path::PathBuf;
 
-/// Top-level parsed invocation for the `v0.19.0` native CLI slice.
+/// Top-level parsed invocation for the `v0.19.0`/`v0.20.0` native CLI slice.
 pub struct ParsedArgs {
     pub rig_dir: PathBuf,
     pub command: Command,
 }
 
-/// Supported `v0.19.0` native CLI subcommands.
+/// Supported native CLI subcommands.
 pub enum Command {
     Help,
     Guide { json: bool },
@@ -18,6 +18,11 @@ pub enum Command {
     TaskClaim(TaskClaimArgs),
     TaskReview(TaskReviewArgs),
     AuditVerify { json: bool },
+    TrapsScan(TrapsScanArgs),
+    SecretsScan(SecretsScanArgs),
+    HealthScan(HealthScanArgs),
+    HealthTopology(HealthTopologyArgs),
+    GateChanged(GateChangedArgs),
 }
 
 /// Flags for `task list`.
@@ -47,9 +52,66 @@ pub struct TaskReviewArgs {
     pub summary: String,
 }
 
+/// Flags for `traps scan`.
+#[derive(Default)]
+pub struct TrapsScanArgs {
+    pub root: Option<PathBuf>,
+    pub json: bool,
+    pub strict_dfa: bool,
+}
+
+/// Flags for `secrets scan`.
+#[derive(Default)]
+pub struct SecretsScanArgs {
+    pub root: Option<PathBuf>,
+    pub paths: Vec<PathBuf>,
+    pub entropy: bool,
+    pub max_files: Option<usize>,
+    pub allow_large_root: bool,
+    pub json: bool,
+}
+
+/// Flags for `health scan`.
+#[derive(Default)]
+pub struct HealthScanArgs {
+    pub root: Option<PathBuf>,
+    pub max_loc: Option<usize>,
+    pub max_cc: Option<usize>,
+    pub max_params: Option<usize>,
+    pub min_clone_stmts: Option<usize>,
+    pub json: bool,
+}
+
+/// Flags for `health topology`.
+#[derive(Default)]
+pub struct HealthTopologyArgs {
+    pub root: Option<PathBuf>,
+    pub include_lazy_imports: bool,
+    pub fail_on_cycles: bool,
+    pub max_fan_in: Option<usize>,
+    pub json: bool,
+}
+
+/// Flags for `gate --changed`.
+#[derive(Default)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct GateChangedArgs {
+    pub no_cache: bool,
+    pub entropy: bool,
+    pub strict_dfa: bool,
+    pub task_id: Option<String>,
+    pub json: bool,
+}
+
 fn next_val(iter: &mut std::vec::IntoIter<String>, flag: &str) -> Result<String, String> {
     iter.next()
         .ok_or_else(|| format!("{flag} requires a value"))
+}
+
+fn parse_usize_flag(iter: &mut std::vec::IntoIter<String>, flag: &str) -> Result<usize, String> {
+    let raw = next_val(iter, flag)?;
+    raw.parse::<usize>()
+        .map_err(|_| format!("invalid {flag}: {raw}"))
 }
 
 /// Parse command-line arguments from an iterator of strings (excluding argv[0]).
@@ -85,13 +147,18 @@ fn parse_command(rest: Vec<String>) -> Result<Command, String> {
     if first == "--help" || first == "-h" {
         return Ok(Command::Help);
     }
+    let sub = rest.get(1).map(String::as_str);
     match first {
         "guide" => Ok(Command::Guide { json: rest.iter().any(|a| a == "--json") }),
         "refocus" => Ok(Command::Refocus { json: rest.iter().any(|a| a == "--json") }),
-        "audit" if rest.get(1).map(String::as_str) == Some("verify") => {
+        "audit" if sub == Some("verify") => {
             Ok(Command::AuditVerify { json: rest.iter().any(|a| a == "--json") })
         }
         "task" => parse_task_subcommand(rest.into_iter().skip(1).collect()),
+        "traps" if sub == Some("scan") => parse_traps_scan(rest.into_iter().skip(2).collect()),
+        "secrets" if sub == Some("scan") => parse_secrets_scan(rest.into_iter().skip(2).collect()),
+        "health" => parse_health_subcommand(rest.into_iter().skip(1).collect()),
+        "gate" => parse_gate(rest.into_iter().skip(1).collect()),
         other => Err(format!("unsupported native command: {other}")),
     }
 }
@@ -101,13 +168,24 @@ fn parse_task_subcommand(args: Vec<String>) -> Result<Command, String> {
     let Some(sub) = it.next() else {
         return Err("missing task subcommand".to_string());
     };
-    let tail = it.collect::<Vec<_>>().into_iter();
     match sub.as_str() {
-        "list" => parse_task_list(tail),
-        "get" => parse_task_get(tail),
-        "claim" => parse_task_claim(tail),
-        "review" => parse_task_review(tail),
+        "list" => parse_task_list(it),
+        "get" => parse_task_get(it),
+        "claim" => parse_task_claim(it),
+        "review" => parse_task_review(it),
         other => Err(format!("unsupported task subcommand: {other}")),
+    }
+}
+
+fn parse_health_subcommand(args: Vec<String>) -> Result<Command, String> {
+    let mut it = args.into_iter();
+    let Some(sub) = it.next() else {
+        return Err("missing health subcommand".to_string());
+    };
+    match sub.as_str() {
+        "scan" => parse_health_scan(it),
+        "topology" => parse_health_topology(it),
+        other => Err(format!("unsupported health subcommand: {other}")),
     }
 }
 
@@ -184,4 +262,104 @@ fn parse_task_review(mut it: std::vec::IntoIter<String>) -> Result<Command, Stri
         agent: agent.ok_or("task review requires --agent")?,
         summary: summary.ok_or("task review requires --summary")?,
     }))
+}
+
+fn parse_traps_scan(args: Vec<String>) -> Result<Command, String> {
+    let mut opts = TrapsScanArgs::default();
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--root" => opts.root = Some(PathBuf::from(next_val(&mut it, "--root")?)),
+            "--json" => opts.json = true,
+            "--strict-dfa" => opts.strict_dfa = true,
+            _ => {}
+        }
+    }
+    Ok(Command::TrapsScan(opts))
+}
+
+fn consume_secrets_paths(it: &mut std::vec::IntoIter<String>, opts: &mut SecretsScanArgs) {
+    for next in it.by_ref() {
+        if next.starts_with('-') {
+            match next.as_str() {
+                "--entropy" => opts.entropy = true,
+                "--json" => opts.json = true,
+                "--allow-large-root" => opts.allow_large_root = true,
+                _ => {}
+            }
+            return;
+        }
+        opts.paths.push(PathBuf::from(next));
+    }
+}
+
+fn parse_secrets_scan(args: Vec<String>) -> Result<Command, String> {
+    let mut opts = SecretsScanArgs::default();
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--root" => opts.root = Some(PathBuf::from(next_val(&mut it, "--root")?)),
+            "--paths" => consume_secrets_paths(&mut it, &mut opts),
+            "--entropy" => opts.entropy = true,
+            "--max-files" => opts.max_files = Some(parse_usize_flag(&mut it, "--max-files")?),
+            "--allow-large-root" => opts.allow_large_root = true,
+            "--json" => opts.json = true,
+            _ => {}
+        }
+    }
+    Ok(Command::SecretsScan(opts))
+}
+
+fn parse_health_scan(mut it: std::vec::IntoIter<String>) -> Result<Command, String> {
+    let mut opts = HealthScanArgs::default();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--root" => opts.root = Some(PathBuf::from(next_val(&mut it, "--root")?)),
+            "--max-loc" => opts.max_loc = Some(parse_usize_flag(&mut it, "--max-loc")?),
+            "--max-cc" => opts.max_cc = Some(parse_usize_flag(&mut it, "--max-cc")?),
+            "--max-params" => opts.max_params = Some(parse_usize_flag(&mut it, "--max-params")?),
+            "--min-clone-stmts" => {
+                opts.min_clone_stmts = Some(parse_usize_flag(&mut it, "--min-clone-stmts")?);
+            }
+            "--json" => opts.json = true,
+            _ => {}
+        }
+    }
+    Ok(Command::HealthScan(opts))
+}
+
+fn parse_health_topology(mut it: std::vec::IntoIter<String>) -> Result<Command, String> {
+    let mut opts = HealthTopologyArgs::default();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--root" => opts.root = Some(PathBuf::from(next_val(&mut it, "--root")?)),
+            "--include-lazy-imports" => opts.include_lazy_imports = true,
+            "--fail-on-cycles" => opts.fail_on_cycles = true,
+            "--max-fan-in" => opts.max_fan_in = Some(parse_usize_flag(&mut it, "--max-fan-in")?),
+            "--json" => opts.json = true,
+            _ => {}
+        }
+    }
+    Ok(Command::HealthTopology(opts))
+}
+
+fn parse_gate(args: Vec<String>) -> Result<Command, String> {
+    let mut opts = GateChangedArgs::default();
+    let mut has_changed = false;
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--changed" => has_changed = true,
+            "--no-cache" => opts.no_cache = true,
+            "--entropy" => opts.entropy = true,
+            "--strict-dfa" => opts.strict_dfa = true,
+            "--task-id" => opts.task_id = Some(next_val(&mut it, "--task-id")?),
+            "--json" => opts.json = true,
+            _ => {}
+        }
+    }
+    if !has_changed {
+        return Err("native gate requires --changed".to_string());
+    }
+    Ok(Command::GateChanged(opts))
 }

@@ -94,10 +94,11 @@ def _probe_queue_db_readonly(rig_dir: Path, now: str) -> Dict[str, Any]:
 
 def _resolve_rust_sqlite_version() -> Optional[str]:
     """Return bundled Rust SQLite version when _stigmerig_rust is installed, else None."""
-    try:
-        from stigmerig import _stigmerig_rust
+    import importlib
 
-        return str(_stigmerig_rust.sqlite_version())
+    try:
+        mod = importlib.import_module("stigmerig._stigmerig_rust")
+        return str(mod.sqlite_version())
     except (ImportError, AttributeError):
         return None
 

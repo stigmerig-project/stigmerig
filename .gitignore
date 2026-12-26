@@ -33,3 +33,7 @@ htmlcov/
 *.db-journal
 *.sqlite
 *.sqlite3
+
+# Rust build artifacts
+target/
+*.pdb

@@ -120,11 +120,25 @@ def _rel_posix(filepath: Path, root: Path) -> str:
         return filepath.as_posix()
 
 
+_AIRGAP_DIRS_CF: frozenset[str] = frozenset({"restricted", "personal"})
+_AIRGAP_SENTINEL_CF: str = "do_not_read_unless_requested.md"
+
+
+def _is_airgap_part(name: str) -> bool:
+    low = name.casefold()
+    return low in _AIRGAP_DIRS_CF or low == _AIRGAP_SENTINEL_CF
+
+
 def _dir_has_sentinel(dirpath: Path, sentinel_files: set[str]) -> bool:
-    """Return True if any sentinel marker file exists directly inside dirpath."""
-    if not sentinel_files:
-        return False
-    return any((dirpath / marker).exists() for marker in sentinel_files)
+    """Return True if any sentinel marker file (including default airgap marker) exists directly inside dirpath."""
+    try:
+        for entry in os.scandir(dirpath):
+            low = entry.name.casefold()
+            if low == _AIRGAP_SENTINEL_CF or low in sentinel_files:
+                return True
+    except OSError:
+        return True
+    return False
 
 
 def _is_link_or_junction(path: Path) -> bool:
@@ -136,9 +150,7 @@ def _is_link_or_junction(path: Path) -> bool:
 
 
 def _has_ancestor_sentinel(target: Path, root: Path, sentinel_files: set[str]) -> bool:
-    """Check whether `target` or any ancestor directory up to `root` holds a sentinel file."""
-    if not sentinel_files:
-        return False
+    """Check whether `target` or any ancestor directory holds a sentinel file."""
     cur = target if target.is_dir() else target.parent
     root_res = root.resolve()
     while True:
@@ -213,11 +225,13 @@ def _walk_scannable_files(
         kept_dirs: list[str] = []
         for d in sorted(dirs):
             d_path = cur_path / d
-            if d in pruned_dirs or _is_link_or_junction(d_path) or _dir_has_sentinel(d_path, sentinel_files):
+            if d in pruned_dirs or _is_airgap_part(d) or _is_link_or_junction(d_path) or _dir_has_sentinel(d_path, sentinel_files):
                 continue
             kept_dirs.append(d)
         dirs[:] = kept_dirs
         for fname in sorted(filenames):
+            if _is_airgap_part(fname):
+                continue
             fpath = cur_path / fname
             if fname == ".env":
                 warnings.append({
@@ -233,6 +247,45 @@ def _walk_scannable_files(
     return files, warnings, False
 
 
+def _resolve_abs_explicit_path(raw: Path, root_res: Path) -> Path | None:
+    try:
+        resolved = raw.resolve()
+    except OSError:
+        return None
+    if not resolved.is_relative_to(root_res) or _is_link_or_junction(raw):
+        return None
+    if any(_is_airgap_part(seg) for seg in resolved.relative_to(root_res).parts):
+        return None
+    return resolved
+
+
+def _parse_safe_rel_parts(text: str) -> list[str] | None:
+    if text.startswith(("/", "\\")) or (len(text) >= 2 and text[0].isalpha() and text[1] == ":"):
+        return None
+    parts = [seg for seg in text.replace("\\", "/").split("/") if seg and seg != "."]
+    if not parts or ".." in parts or any(_is_airgap_part(seg) for seg in parts):
+        return None
+    return parts
+
+
+def _is_safe_explicit_rel(raw: str | Path, root_res: Path) -> Path | None:
+    text = str(raw)
+    if not text or "\x00" in text:
+        return None
+    if isinstance(raw, Path) and raw.is_absolute():
+        return _resolve_abs_explicit_path(raw, root_res)
+    parts = _parse_safe_rel_parts(text)
+    if parts is None:
+        return None
+    target = root_res.joinpath(*parts)
+    try:
+        if _is_link_or_junction(target) or not target.resolve().is_relative_to(root_res):
+            return None
+    except OSError:
+        return None
+    return target
+
+
 def _filter_explicit_paths(
     root: Path,
     raw_paths: Sequence[str | Path],
@@ -240,14 +293,19 @@ def _filter_explicit_paths(
     sentinel_files: set[str],
     ignore_files: set[str],
 ) -> tuple[list[Path], list[dict[str, str]]]:
-    """Expand explicit file or directory paths into scannable files respecting sentinel ancestors."""
+    """Expand explicit file or directory paths into scannable files respecting airgap containment."""
     files: list[Path] = []
     warnings: list[dict[str, str]] = []
     seen: set[Path] = set()
+    root_res = root.resolve()
     for raw in raw_paths:
-        p = Path(raw)
-        target = p if p.is_absolute() else (root / p)
-        if not target.exists() or _is_link_or_junction(target) or _has_ancestor_sentinel(target, root, sentinel_files):
+        target = _is_safe_explicit_rel(raw, root_res)
+        if target is None:
+            warnings.append({"type": "unsafe_path", "path": "[REDACTED_SENTINEL_PATH]", "message": "Rejected unsafe or sentinel path."})
+            continue
+        if not target.exists() or _has_ancestor_sentinel(target, root_res, sentinel_files):
+            if target.exists():
+                warnings.append({"type": "sentinel_path", "path": "[REDACTED_SENTINEL_PATH]", "message": "Rejected sentinel ancestor path."})
             continue
         if target.is_dir():
             sub_files, sub_warns, _ = _walk_scannable_files(target, pruned_dirs, sentinel_files, ignore_files)
@@ -256,12 +314,12 @@ def _filter_explicit_paths(
                     seen.add(item)
                     files.append(item)
             warnings.extend(sub_warns)
-        elif target not in seen and not _path_in_pruned_parts(target, root, pruned_dirs):
+        elif target not in seen and not _path_in_pruned_parts(target, root_res, pruned_dirs):
             seen.add(target)
             if target.name == ".env":
                 warnings.append({
                     "type": "env_file",
-                    "path": _rel_posix(target, root),
+                    "path": _rel_posix(target, root_res),
                     "message": "Plaintext .env file present; ensure it remains gitignored.",
                 })
             elif _is_scannable_file(target, ignore_files):
@@ -407,11 +465,62 @@ def _validate_max_files_limit(raw_limit: Any) -> Optional[int]:
     return raw_limit
 
 
+def _is_unsafe_root(raw_root: Path, sentinels: set[str]) -> bool:
+    if _is_link_or_junction(raw_root):
+        return True
+    if any(_is_airgap_part(part) for part in raw_root.parts):
+        return True
+    if raw_root.is_dir():
+        cur = raw_root.resolve()
+        while True:
+            if _dir_has_sentinel(cur, sentinels):
+                return True
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+    return False
+
+
+def _unsafe_root_report() -> dict[str, Any]:
+    return {
+        "ok": False,
+        "aborted_reason": "unsafe_root",
+        "scanned_files": 0,
+        "findings": [],
+        "warnings": [{"type": "unsafe_root", "path": "[REDACTED_SENTINEL_PATH]", "message": "Refused symlink, junction, or sentinel root."}],
+    }
+
+
+def _merge_sentinel_files(raw: Any) -> set[str]:
+    return {str(s).casefold() for s in raw if s} | {_AIRGAP_SENTINEL_CF}
+
+
+def _scan_single_file_with_entropy(
+    fpath: Path,
+    root_path: Path,
+    patterns: Sequence[tuple[re.Pattern[str], str]],
+    use_entropy: bool,
+) -> list[dict[str, Any]]:
+    hits = scan_file_for_secrets(fpath, patterns=patterns, root=root_path)
+    if not use_entropy:
+        return hits
+    try:
+        if fpath.stat().st_size <= _MAX_FILE_BYTES:
+            content = _decode_file_bytes(fpath.read_bytes())
+            hits.extend(find_entropy_findings(_rel_posix(fpath, root_path), content))
+    except OSError:
+        return hits
+    return hits
+
+
 def run_secret_scan(root: str | Path, **options: Any) -> dict[str, Any]:
     """Execute configurable secret scan across paths, staged files, or git history."""
-    root_path = Path(root).resolve()
+    raw_root = Path(root)
+    sentinels = _merge_sentinel_files(options.get("sentinel_files", ()))
+    if _is_unsafe_root(raw_root, sentinels):
+        return _unsafe_root_report()
+    root_path = raw_root.resolve()
     pruned = set(DEFAULT_PRUNED_DIRS) | set(options.get("extra_pruned_dirs", ()))
-    sentinels = set(options.get("sentinel_files", ()))
     ignores = set(options.get("ignore_files", ()))
     patterns = tuple(options.get("patterns") or (*DEFAULT_SECRET_PATTERNS, *options.get("extra_patterns", ())))
     paths = options.get("paths")
@@ -445,14 +554,7 @@ def run_secret_scan(root: str | Path, **options: Any) -> dict[str, Any]:
         staged_targets = [Path(p) for p in (raw_targets or ())]
         findings.extend(_scan_staged_env_blobs(root_path, staged_targets, patterns, use_entropy))
     for fpath in files:
-        findings.extend(scan_file_for_secrets(fpath, patterns=patterns, root=root_path))
-        if use_entropy:
-            try:
-                if fpath.stat().st_size <= _MAX_FILE_BYTES:
-                    content = _decode_file_bytes(fpath.read_bytes())
-                    findings.extend(find_entropy_findings(_rel_posix(fpath, root_path), content))
-            except OSError:
-                continue
+        findings.extend(_scan_single_file_with_entropy(fpath, root_path, patterns, use_entropy))
     if git_history > 0:
         findings.extend(
             scan_git_history_for_secrets(
@@ -543,10 +645,10 @@ def _load_leaks_rig_defaults(args: argparse.Namespace, root_path: Path) -> dict[
 
 
 def _resolve_secrets_root(args: argparse.Namespace) -> Path:
-    """Resolve secrets scan root; re-root only when --root is omitted and --rig-dir is explicit."""
+    """Resolve secrets scan root without following symlinks/junctions on explicit --root."""
     raw_root = getattr(args, "root", None)
     if raw_root is not None:
-        return Path(raw_root).resolve()
+        return Path(raw_root)
     explicit_rig = getattr(args, "rig_dir", None)
     if explicit_rig:
         from stigmerig.db import resolve_rig_dir

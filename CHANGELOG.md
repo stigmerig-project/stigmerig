@@ -3,6 +3,21 @@
 All notable public changes to StigmeRig are documented in this file.
 This project uses Semantic Versioning and keeps zero runtime dependencies (`dependencies = []`).
 
+## [0.20.0] - 2026-12-26
+
+### Added
+
+- **Acyclic Four-Crate Rust Scan Engine (`crates/stigmerig-scan`):** Added parallel native scanners (`safe_walk.rs`, `lexer.rs`, `blob_cache.rs`, `traps.rs` Thompson DFA, `leaks.rs` Shannon-entropy DLP with `EphemeralSecret`, `health.rs`, leaf `clones.rs`, `topology.rs`, and `gate.rs`) depending only on `stigmerig-domain` with zero `stigmerig-store` or `rusqlite` coupling.
+- **Domain Sanitizer (`crates/stigmerig-domain/src/sanitize.rs`):** Exported `sanitize_cowan_text` and `redact_sentinel_or_marker_path` for ANSI, BiDi, control-byte, and sentinel-marker redaction.
+- **Pure-Rust Warm Gate Fast-Path & Benchmarks:** Added `GitChangedSnapshot` caching inside `cache/gate_blobs_v1.json` avoiding Windows `git.exe` spawns on warm runs (`gate --changed --json` `p50 = 25.538 ms`, `p95 = 31.094 ms`; `--help` `p50 = 15.774 ms`; `task list --json` `p50 = 18.764 ms`, `p95 = 23.021 ms`; 100 KB ReDoS DFA `3.631..4.501 ms`).
+- **CLI Scan Wiring, Shadow Conformance & Adversarial Airgap Suite:** Wired five scan subcommands into `stigmerig-cli` (`traps scan`, `secrets scan`, `health scan`, `health topology`, `gate --changed`), extended `conformance.py --shadow` from 8 to 12 cases (`12/12` passing), and verified `33` adversarial airgap checks (`2` Windows symlink skips, `0` failures).
+
+### Changed
+
+- **Explicit Fail-Closed Python Fallback (`engine_router.py`):** Kept `STIGMERIG_ENGINE=python` default with zero runtime dependencies (`dependencies = []`). Non-linear traps emit `TRAP_NONLINEAR_PATTERN` (exit `2`, unless `--strict-dfa`) and `.py` health/gate scans emit `PY_AST_PARITY_UNVERIFIED` (exit `2`), both routing back to pure Python explicitly.
+- **Security Hardening:** Enforced `O_NOFOLLOW`/NTFS reparse-point immunity, traversal/leading-slash/drive-prefix/NUL blocking, ANSI/BiDi payload sanitization, and fail-closed Personal Airgap Sentinel enforcement across Rust and Python scanners.
+- **Release Notes & Guide:** Updated [docs/RELEASE_NOTES_V020.md](docs/RELEASE_NOTES_V020.md) for local `v0.20.0` closure; see [docs/RUST_SCAN_GUIDE.md](docs/RUST_SCAN_GUIDE.md) and [docs/ROADMAP_V1.md](docs/ROADMAP_V1.md).
+
 ## [0.19.0] - 2026-12-25
 
 ### Added

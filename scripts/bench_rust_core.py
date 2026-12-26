@@ -18,6 +18,9 @@ from typing import Any, Sequence
 TASK_LIST_P50_LIMIT_MS = 45.0
 TASK_LIST_P95_LIMIT_MS = 60.0
 HELP_P50_LIMIT_MS = 20.0
+GATE_P50_LIMIT_MS = 45.0
+GATE_P95_LIMIT_MS = 60.0
+REDOS_LIMIT_MS = 5.0
 
 
 def percentile_nearest(values: Sequence[float], pct: float) -> float:
@@ -53,20 +56,102 @@ def summarize_samples(values: Sequence[float]) -> dict[str, float]:
     }
 
 
-def evaluate_hard_gate(wall_summary: dict[str, float], help_summary: dict[str, float]) -> dict[str, bool]:
-    """Evaluate v0.19.0 release latency thresholds."""
+def evaluate_hard_gate(
+    wall_summary: dict[str, float],
+    help_summary: dict[str, float],
+    gate_summary: dict[str, float] | None = None,
+    redos_timings_ms: dict[str, float] | None = None,
+) -> dict[str, bool]:
+    """Evaluate v0.19.0 and v0.20.0 release latency thresholds."""
     p50_ok = wall_summary["p50_ms"] <= TASK_LIST_P50_LIMIT_MS
     p95_ok = (
         wall_summary["p95_nearest_ms"] <= TASK_LIST_P95_LIMIT_MS
         and wall_summary["p95_linear_ms"] <= TASK_LIST_P95_LIMIT_MS
     )
     help_ok = help_summary["p50_ms"] <= HELP_P50_LIMIT_MS
-    return {
+    out: dict[str, bool] = {
         "task_list_p50_le_45ms": p50_ok,
         "task_list_p95_le_60ms": p95_ok,
         "help_p50_le_20ms": help_ok,
-        "overall_pass": p50_ok and p95_ok and help_ok,
     }
+    overall = p50_ok and p95_ok and help_ok
+    if gate_summary is not None:
+        g_p50 = gate_summary["p50_ms"] <= GATE_P50_LIMIT_MS
+        g_p95 = (
+            gate_summary["p95_nearest_ms"] <= GATE_P95_LIMIT_MS
+            and gate_summary["p95_linear_ms"] <= GATE_P95_LIMIT_MS
+        )
+        out["gate_changed_p50_le_45ms"] = g_p50
+        out["gate_changed_p95_le_60ms"] = g_p95
+        overall = overall and g_p50 and g_p95
+    if redos_timings_ms is not None:
+        r_ok = all(ms < REDOS_LIMIT_MS for ms in redos_timings_ms.values())
+        out["redos_under_5ms"] = r_ok
+        overall = overall and r_ok
+    out["overall_pass"] = overall
+    return out
+
+
+def _seed_gate_fixture_repo(repo_dir: Path) -> Path:
+    """Seed a temp git repo with linear-only traps and a modified non-Python Go file."""
+    rig_dir = repo_dir / ".stigmerig"
+    rig_dir.mkdir(parents=True, exist_ok=True)
+    go_file = repo_dir / "sample.go"
+    go_file.write_text("package main\nfunc Ok() int { return 1 }\n", encoding="utf-8")
+    traps = {
+        "traps": [{
+            "id": "TRAP-BENCH-1",
+            "title": "Bench linear trap",
+            "domain": "go",
+            "forbidden": "BAD_BENCH",
+            "remediation": "Use GOOD_BENCH instead",
+            "trigger_pattern": r"\bBAD_BENCH\b",
+            "target_globs": ["*.go"],
+            "match_mode": "line",
+            "status": "promoted",
+        }]
+    }
+    (rig_dir / "traps.json").write_text(json.dumps(traps), encoding="utf-8")
+    for args in (
+        ["init", "-q"],
+        ["config", "user.email", "bench@stigmerig.local"],
+        ["config", "user.name", "Bench"],
+        ["add", "sample.go"],
+        ["commit", "-q", "-m", "seed"],
+    ):
+        proc = subprocess.run(["git", *args], cwd=str(repo_dir), capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(f"git {args[0]} failed: {proc.stderr[:160]}")
+    go_file.write_text("package main\n// warm bench edit\nfunc Ok() int { return 1 }\n", encoding="utf-8")
+    return rig_dir
+
+
+def _measure_redos_fixtures(bin_cmd: Sequence[str], base_env: dict[str, str]) -> dict[str, float]:
+    """Measure warmed linear-time DFA execution against 100 KB pathological fixtures."""
+    patterns = ("(a+)+$", "([a-zA-Z]+)*$", "(a|aa)+$")
+    timings: dict[str, float] = {}
+    timing_env = dict(base_env, STIGMERIG_TIMING="1")
+    with tempfile.TemporaryDirectory(prefix="stigmerig-redos-bench-") as tmp:
+        root = Path(tmp)
+        rig_dir = root / ".stigmerig"
+        rig_dir.mkdir(parents=True, exist_ok=True)
+        (root / "input.txt").write_text("a" * 100_000 + "!", encoding="utf-8")
+        for idx, pat in enumerate(patterns):
+            traps = {"traps": [{"id": f"TRAP-REDOS-{idx}", "trigger_pattern": pat, "status": "promoted"}]}
+            (rig_dir / "traps.json").write_text(json.dumps(traps), encoding="utf-8")
+            cmd = [*bin_cmd, "--rig-dir", str(rig_dir), "traps", "scan", "--root", str(root), "--json"]
+            subprocess.run(cmd, env=timing_env, capture_output=True, text=True, check=False)
+            t0 = time.perf_counter_ns()
+            proc = subprocess.run(cmd, env=timing_env, capture_output=True, text=True, check=False)
+            elapsed = (time.perf_counter_ns() - t0) / 1_000_000.0
+            if proc.returncode not in (0, 1):
+                raise RuntimeError(f"redos fixture failed rc={proc.returncode}")
+            stderr_lines = [ln for ln in (proc.stderr or "").splitlines() if ln.strip().startswith("{")]
+            if stderr_lines:
+                parsed = json.loads(stderr_lines[-1])
+                elapsed = float(parsed.get("traps_scan_internal_ms", elapsed))
+            timings[pat] = round(elapsed, 3)
+    return timings
 
 
 def _resolve_cmd(raw: str) -> list[str]:
@@ -131,9 +216,15 @@ def _run_benchmark(bin_cmd: Sequence[str], rig_dir: Path, runs: int, warmup: int
     help_cmd = [*bin_cmd, "--help"]
     wall_ms, timings = _measure_cmd(list_cmd, runs, warmup, list_env)
     help_ms, _ = _measure_cmd(help_cmd, runs, warmup, base_env)
+    with tempfile.TemporaryDirectory(prefix="stigmerig-gate-bench-") as gate_tmp:
+        gate_rig = _seed_gate_fixture_repo(Path(gate_tmp))
+        gate_cmd = [*bin_cmd, "--rig-dir", str(gate_rig), "gate", "--changed", "--json"]
+        gate_ms, _ = _measure_cmd(gate_cmd, runs, warmup, base_env)
+    redos_ms = _measure_redos_fixtures(bin_cmd, base_env)
     wall_summary = summarize_samples(wall_ms)
     help_summary = summarize_samples(help_ms)
-    gate = evaluate_hard_gate(wall_summary, help_summary)
+    gate_summary = summarize_samples(gate_ms)
+    gate = evaluate_hard_gate(wall_summary, help_summary, gate_summary, redos_ms)
     return {
         "evaluated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "runs": runs,
@@ -141,6 +232,8 @@ def _run_benchmark(bin_cmd: Sequence[str], rig_dir: Path, runs: int, warmup: int
         "hard_gate": gate,
         "task_list_wall": wall_summary,
         "help_wall": help_summary,
+        "gate_changed_warm_wall": gate_summary,
+        "redos_fixture_ms": redos_ms,
         "phases": _summarize_phases(wall_ms, timings),
     }
 
