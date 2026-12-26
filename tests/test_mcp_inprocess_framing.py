@@ -113,7 +113,7 @@ def test_inprocess_10_calls_latency_and_zero_stdout(
     other_cwd.mkdir()
     monkeypatch.chdir(other_cwd)
 
-    config = load_guard_config(repo)
+    config = (__import__('dataclasses').replace(load_guard_config(repo), allowed_tools=__import__('stigmerig.capabilities', fromlist=['build_canonical_role_presets']).build_canonical_role_presets()['admin'], audit_rbac=False))
 
     # Warm up lazy module imports and SQLite connections once outside the timed 10-call loop
     _warmup_inprocess_tools(config)
@@ -164,7 +164,7 @@ def test_run_stdio_server_clean_jsonrpc_framing_and_cwd_unchanged(
     monkeypatch.chdir(outside)
     cwd_before = os.getcwd()
 
-    config = load_guard_config(repo)
+    config = (__import__('dataclasses').replace(load_guard_config(repo), allowed_tools=__import__('stigmerig.capabilities', fromlist=['build_canonical_role_presets']).build_canonical_role_presets()['admin'], audit_rbac=False))
     requests = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
@@ -196,7 +196,7 @@ def test_restricted_airgap_rejection(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     _init_temp_rig(repo)
     (repo / "Restricted" / "secret.md").write_text("# Secret\n", encoding="utf-8")
-    config = load_guard_config(repo)
+    config = (__import__('dataclasses').replace(load_guard_config(repo), allowed_tools=__import__('stigmerig.capabilities', fromlist=['build_canonical_role_presets']).build_canonical_role_presets()['admin'], audit_rbac=False))
 
     resp_rig = _rpc(
         config,
@@ -226,7 +226,7 @@ def test_forbidden_flags_and_bypass_arguments_blocked_before_execution(
     """Forbidden flags and privilege-bypass arguments are rejected before tool execution."""
     repo = tmp_path / "repo"
     _init_temp_rig(repo)
-    config = load_guard_config(repo)
+    config = (__import__('dataclasses').replace(load_guard_config(repo), allowed_tools=__import__('stigmerig.capabilities', fromlist=['build_canonical_role_presets']).build_canonical_role_presets()['admin'], audit_rbac=False))
 
     runner_called = False
 
@@ -282,7 +282,7 @@ def test_uninitialized_rig_dir_returns_is_error_cleanly(tmp_path: Path) -> None:
     """In-process stateful tools return isError=True cleanly when queue.db/audit.db are absent."""
     repo = tmp_path / "uninit_repo"
     (repo / ".stigmerig").mkdir(parents=True)
-    config = load_guard_config(repo)
+    config = (__import__('dataclasses').replace(load_guard_config(repo), allowed_tools=__import__('stigmerig.capabilities', fromlist=['build_canonical_role_presets']).build_canonical_role_presets()['admin'], audit_rbac=False))
 
     for idx, (tool_name, args) in enumerate(
         [
@@ -304,7 +304,7 @@ def test_explicit_runner_callback_is_honored(tmp_path: Path) -> None:
     """Explicit runner= callback is invoked for both in-process and subprocess tools."""
     repo = tmp_path / "repo"
     _init_temp_rig(repo)
-    config = load_guard_config(repo)
+    config = (__import__('dataclasses').replace(load_guard_config(repo), allowed_tools=__import__('stigmerig.capabilities', fromlist=['build_canonical_role_presets']).build_canonical_role_presets()['admin'], audit_rbac=False))
 
     recorded: list[tuple[list[str], dict[str, Any]]] = []
 
@@ -341,7 +341,7 @@ def test_v030_s2_03_stdio_rejects_oversized_line_drains_and_continues(tmp_path: 
     """V030-S2-03: run_stdio_server rejects >MAX_INPUT_BYTES lines with -32600, drains remainder, and keeps serving."""
     repo = tmp_path / "repo"
     _init_temp_rig(repo)
-    config = load_guard_config(repo)
+    config = (__import__('dataclasses').replace(load_guard_config(repo), allowed_tools=__import__('stigmerig.capabilities', fromlist=['build_canonical_role_presets']).build_canonical_role_presets()['admin'], audit_rbac=False))
 
     assert MAX_INPUT_BYTES == 1048576
     oversized_nl = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping", "pad": "x" * (MAX_INPUT_BYTES + 2048)})
@@ -367,7 +367,7 @@ def test_v030_s2_03_deeply_nested_json_returns_clean_invalid_request(tmp_path: P
     """V030-S2-03: deeply nested JSON triggering RecursionError returns JSON-RPC -32600 cleanly."""
     repo = tmp_path / "repo"
     _init_temp_rig(repo)
-    config = load_guard_config(repo)
+    config = (__import__('dataclasses').replace(load_guard_config(repo), allowed_tools=__import__('stigmerig.capabilities', fromlist=['build_canonical_role_presets']).build_canonical_role_presets()['admin'], audit_rbac=False))
 
     deep_payload = ("[" * 50000) + ("]" * 50000)
     resp = handle_jsonrpc_message(deep_payload, config, session_id="mcp-deep-test")

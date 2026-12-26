@@ -50,7 +50,9 @@ from stigmerig.result_types import log_suppressed_error
 from stigmerig.safe_io import atomic_write_text as _safe_atomic_write_text, has_sentinel_ancestor as _safe_has_sentinel
 
 _CORE_SPECS: dict[str, ToolSpec] = {c.name: _build_tool_spec(c) for c in CORE_CAPABILITIES}
-_COMPANION_NAMES: frozenset[str] = frozenset(c.name for c in COMPANION_CAPABILITIES)
+_COMPANION_SPECS: dict[str, ToolSpec] = {c.name: _build_tool_spec(c) for c in COMPANION_CAPABILITIES}
+_COMPANION_NAMES: frozenset[str] = frozenset(_COMPANION_SPECS)
+_ABOVE_ROOT_SENTINEL_CACHE: dict[tuple[str, tuple[str, ...]], bool] = {}
 
 SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("2024-11-05", "2025-03-26", "2025-06-18")
 VALID_SURFACES: tuple[str, ...] = ("full", "compact")
@@ -83,10 +85,36 @@ def _bump_rbac_counters(stats: dict[str, Any], tool_key: str, role_key: str, dec
     by_reason[reason] = int(by_reason.get(reason, 0)) + 1
 
 
-def _has_sentinel(rig_dir: Path, sentinel_files: Sequence[str]) -> bool:
-    if _safe_has_sentinel(rig_dir, stop_root=rig_dir.parent):
+def _above_root_has_sentinel(repo_root: Path, sentinel_files: Sequence[str]) -> bool:
+    """Scan ancestors strictly above repo_root once per startup and cache the result."""
+    key = (str(repo_root), tuple(sentinel_files))
+    cached = _ABOVE_ROOT_SENTINEL_CACHE.get(key)
+    if cached is not None:
+        return cached
+    found = False
+    for anc in repo_root.parents:
+        if anc.is_dir() and any(os.path.lexists(anc / name) for name in sentinel_files):
+            found = True
+            break
+    _ABOVE_ROOT_SENTINEL_CACHE[key] = found
+    return found
+
+
+def _has_sentinel(rig_dir: Path, sentinel_files: Sequence[str], repo_root: Optional[Path] = None) -> bool:
+    """Check cached above-root sentinels plus components below repo_root only."""
+    stop = repo_root if repo_root is not None else rig_dir.parent
+    if _above_root_has_sentinel(stop, sentinel_files):
         return True
-    return any((d / name).exists() for d in (rig_dir, rig_dir.parent) for name in sentinel_files)
+    if _safe_has_sentinel(rig_dir, stop_root=stop):
+        return True
+    cur = rig_dir
+    while True:
+        if any(os.path.lexists(cur / name) for name in sentinel_files):
+            return True
+        if cur == stop or cur.parent == cur:
+            break
+        cur = cur.parent
+    return False
 
 
 def _load_existing_rbac_stats(stats_path: Path) -> dict[str, Any]:
@@ -127,7 +155,7 @@ def _log_rbac_deny_worm(
     """Append authoritative WORM audit_log row for RBAC denial when target_rig is initialized and safe."""
     if target_rig is None or not target_rig.is_dir():
         return
-    if _has_sentinel(target_rig, config.sentinel_files):
+    if _has_sentinel(target_rig, config.sentinel_files, repo_root=config.root):
         return
     audit_db = target_rig / "audit.db"
     if is_reparse_or_junction(target_rig) or is_reparse_or_junction(audit_db) or not audit_db.is_file():
@@ -171,7 +199,7 @@ def _record_mcp_rbac_decision(
     if decision == "deny":
         _log_rbac_deny_worm(config, target_rig, tool_key, role_key, reason)
     rig_dir = target_rig if target_rig is not None else (config.root / ".stigmerig")
-    if not rig_dir.is_dir() or _has_sentinel(rig_dir, config.sentinel_files):
+    if not rig_dir.is_dir() or _has_sentinel(rig_dir, config.sentinel_files, repo_root=config.root):
         return
     stats_path = rig_dir / "mcp_rbac_stats.json"
     if is_reparse_or_junction(stats_path) or is_reparse_or_junction(rig_dir):
@@ -373,20 +401,24 @@ def _dispatch_inprocess(
     tool_name: str,
     arguments: Mapping[str, Any],
     resolved_rig: Path,
-    session_id: str,
-    session_cache: Optional[_McpSessionCache] = None,
+    ctx: _CallContext,
+    *,
+    config: Optional[GuardConfig] = None,
+    role: Optional[str] = None,
 ) -> dict[str, Any]:
     try:
-        active_cache = session_cache if session_cache is not None else _ACTIVE_SESSION_CACHE.get()
+        active_cache = ctx.session_cache if ctx.session_cache is not None else _ACTIVE_SESSION_CACHE.get()
         if (stateless := _STATELESS_INPROC_HANDLERS.get(tool_name)) is not None:
-            return _format_inproc_result(*stateless(arguments, resolved_rig))
+            return _format_inproc_result(*stateless(arguments, resolved_rig, config=config, role=role))
         if (native := _NATIVE_INPROC_HANDLERS.get(tool_name)) is not None:
             rig = (active_cache.get_rig(resolved_rig) if active_cache is not None else _open_initialized_rig(resolved_rig)) if tool_name in _NATIVE_NEEDS_RIG else None
-            return _format_inproc_result(*native(arguments, rig, resolved_rig, session_id))
+            return _format_inproc_result(*native(arguments, rig, resolved_rig, ctx.session_id, config=config, role=role))
         rig = active_cache.get_rig(resolved_rig) if active_cache is not None else _open_initialized_rig(resolved_rig)
         if (handler := _RIG_INPROC_HANDLERS.get(tool_name)) is None:
             raise ValueError(f"Unknown in-process tool: {tool_name}")
-        return _format_inproc_result(*handler(arguments, rig, resolved_rig, session_id))
+        return _format_inproc_result(*handler(arguments, rig, resolved_rig, ctx.session_id, config=config, role=role))
+    except AirgapViolation:
+        raise
     except Exception as exc:
         return _format_inproc_result(1, f"[ERROR] {exc}")
 
@@ -490,6 +522,15 @@ def _authorize_and_build_argv(
         return None, None, _jsonrpc_error(req_id, -32001, f"Airgap violation: {exc}")
     except (KeyError, TypeError, ValueError) as exc:
         return None, None, _jsonrpc_error(req_id, -32602, str(exc))
+    comp_spec = _COMPANION_SPECS.get(tool_name)
+    if comp_spec is not None:
+        try:
+            _validate_tool_paths(config, comp_spec, arguments, resolved_rig.parent)
+        except AirgapViolation as exc:
+            _record_mcp_rbac_decision(config, resolved_rig, tool_name, role, "deny", "path_violation")
+            return _jsonrpc_error(req_id, -32001, f"Airgap violation: {exc}")
+        except (KeyError, TypeError, ValueError) as exc:
+            return _jsonrpc_error(req_id, -32602, str(exc))
     _record_mcp_rbac_decision(config, resolved_rig, tool_name, role, "allow", "allowed")
     return resolved_rig, argv, None
 
@@ -574,6 +615,15 @@ def _execute_companion_tool_call(
         return _jsonrpc_error(req_id, -32001, f"Airgap violation: {exc}")
     except (KeyError, TypeError, ValueError) as exc:
         return _jsonrpc_error(req_id, -32602, str(exc))
+    comp_spec = _COMPANION_SPECS.get(tool_name)
+    if comp_spec is not None:
+        try:
+            _validate_tool_paths(config, comp_spec, arguments, resolved_rig.parent)
+        except AirgapViolation as exc:
+            _record_mcp_rbac_decision(config, resolved_rig, tool_name, role, "deny", "path_violation")
+            return _jsonrpc_error(req_id, -32001, f"Airgap violation: {exc}")
+        except (KeyError, TypeError, ValueError) as exc:
+            return _jsonrpc_error(req_id, -32602, str(exc))
     _record_mcp_rbac_decision(config, resolved_rig, tool_name, role, "allow", "allowed")
     try:
         rc, text = dispatch_companion_tool(tool_name, arguments, resolved_rig)
@@ -601,6 +651,25 @@ def _maybe_record_warm_telemetry(resolved_rig: Path, tool_name: str, start_ns: i
         record_invocation(resolved_rig, "warm_mcp", tool_name, elapsed_ms)
     except (OSError, ValueError) as exc:
         log_suppressed_error("mcp.warm_telemetry", exc)
+
+
+def _run_inproc_tool_checked(
+    req_id: Any,
+    call_meta: tuple[str, Mapping[str, Any], Path],
+    config: GuardConfig,
+    role: Optional[str],
+    ctx: _CallContext,
+) -> dict[str, Any]:
+    tool_name, arguments, resolved_rig = call_meta
+    try:
+        inproc_res = _dispatch_inprocess(
+            tool_name, arguments, resolved_rig, ctx, config=config, role=role
+        )
+    except AirgapViolation as exc:
+        reason = str(getattr(exc, "code", "") or "permission_denied")
+        _record_mcp_rbac_decision(config, resolved_rig, tool_name, role, "deny", reason)
+        return _jsonrpc_error(req_id, -32001, f"Airgap violation: {exc}")
+    return _jsonrpc_result(req_id, inproc_res)
 
 
 def _execute_tool_call(
@@ -634,7 +703,7 @@ def _execute_tool_call(
         return err or _jsonrpc_error(req_id, -32602, "Authorization failed")
     start_ns = _start_warm_telemetry_timer()
     if ctx.runner is None and tool_name in _ALL_INPROC_TOOLS:
-        resp = _jsonrpc_result(req_id, _dispatch_inprocess(tool_name, arguments, resolved_rig, ctx.session_id, ctx.session_cache))
+        resp = _run_inproc_tool_checked(req_id, (tool_name, arguments, resolved_rig), config, role, ctx)
     else:
         resp = _run_subprocess_tool(req_id, argv, resolved_rig.parent, max(ctx.default_timeout, spec.timeout_sec), ctx.runner)
     _maybe_record_warm_telemetry(resolved_rig, tool_name, start_ns)
@@ -656,7 +725,13 @@ def _handle_tools_list(req_id: Any, config: GuardConfig, surface: str) -> dict[s
     return _jsonrpc_result(req_id, {"tools": tools})
 
 
-def _handle_resources_list(req_id: Any) -> dict[str, Any]:
+def _handle_resources_list(req_id: Any, config: GuardConfig) -> dict[str, Any]:
+    role = os.environ.get("STIGMERIG_MCP_ROLE") or None
+    allowed, reason = evaluate_tool_access(config, "stigmerig_resources_list", role=role)
+    if not allowed:
+        _record_mcp_rbac_decision(config, None, "stigmerig_resources_list", role, "deny", reason)
+        return _jsonrpc_error(req_id, -32001, f"Airgap violation: {reason}")
+    _record_mcp_rbac_decision(config, None, "stigmerig_resources_list", role, "allow", "allowed")
     return _jsonrpc_result(
         req_id,
         {
@@ -672,10 +747,16 @@ def _handle_resources_list(req_id: Any) -> dict[str, Any]:
     )
 
 
-def _handle_resources_read(req_id: Any, params: Any) -> dict[str, Any]:
+def _handle_resources_read(req_id: Any, params: Any, config: GuardConfig) -> dict[str, Any]:
+    role = os.environ.get("STIGMERIG_MCP_ROLE") or None
+    allowed, reason = evaluate_tool_access(config, "stigmerig_resources_read", role=role)
+    if not allowed:
+        _record_mcp_rbac_decision(config, None, "stigmerig_resources_read", role, "deny", reason)
+        return _jsonrpc_error(req_id, -32001, f"Airgap violation: {reason}")
     uri = params.get("uri") if isinstance(params, Mapping) else None
     if uri != COMPANION_APP_URI:
         return _jsonrpc_error(req_id, -32002, f"Resource not found: {uri}")
+    _record_mcp_rbac_decision(config, None, "stigmerig_resources_read", role, "allow", "allowed")
     try:
         html = load_companion_html()
     except FileNotFoundError as exc:
@@ -739,9 +820,9 @@ def handle_jsonrpc_message(
     if method == "ping":
         return _jsonrpc_result(req_id, {})
     if method == "resources/list":
-        return _handle_resources_list(req_id)
+        return _handle_resources_list(req_id, config)
     if method == "resources/read":
-        return _handle_resources_read(req_id, msg.get("params"))
+        return _handle_resources_read(req_id, msg.get("params"), config)
     if method == "tools/list":
         return _handle_tools_list(req_id, config, surface)
     if method == "tools/call":

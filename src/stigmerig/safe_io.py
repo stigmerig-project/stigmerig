@@ -12,6 +12,7 @@ import time
 from typing import Any, IO, Optional, Sequence
 
 _MAX_SAFE_JSON_BYTES: int = 2 * 1024 * 1024
+_FILE_ATTRIBUTE_REPARSE_POINT: int = 0x0400
 _LINK_REPARSE_TAGS: frozenset[int] = frozenset({
     getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
     getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
@@ -32,6 +33,14 @@ GIT_ENV_STRIP: frozenset[str] = frozenset({
 })
 
 
+def _stat_is_reparse(st: os.stat_result) -> bool:
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if getattr(st, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS:
+        return True
+    return bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
 def is_reparse_or_junction(path: Path) -> bool:
     """Return True when path is a POSIX symlink or Windows reparse junction."""
     if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
@@ -40,15 +49,23 @@ def is_reparse_or_junction(path: Path) -> bool:
         st = os.lstat(path)
     except OSError:
         return False
-    return stat.S_ISLNK(st.st_mode) or (getattr(st, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS)
+    return _stat_is_reparse(st)
 
 
-def has_ancestor_reparse_link(path: Path) -> bool:
+def has_ancestor_reparse_link(path: Path, stop_root: Optional[Path] = None) -> bool:
     """Return True when path or any ancestor component is a symlink or junction."""
     abs_path = Path(os.path.abspath(str(path)))
-    for candidate in (path, *path.parents, abs_path, *abs_path.parents):
+    stop = Path(os.path.abspath(str(stop_root))) if stop_root is not None else None
+    for candidate in (path, *path.parents):
         if is_reparse_or_junction(candidate):
             return True
+        if stop is not None and Path(os.path.abspath(str(candidate))) == stop:
+            break
+    for candidate in (abs_path, *abs_path.parents):
+        if is_reparse_or_junction(candidate):
+            return True
+        if stop is not None and candidate == stop:
+            break
     return False
 
 
@@ -73,12 +90,41 @@ def has_sentinel_ancestor(path: Path, stop_root: Optional[Path] = None) -> bool:
     return False
 
 
-def open_regular_nonlink(path: Path, mode: str = "rb") -> IO[Any]:
-    """Open a regular non-symlink file read-only using O_NOFOLLOW and fstat checks."""
+def _check_no_hardlink_write_target(path: Path) -> None:
+    """Refuse existing write targets with more than one hard link (st_nlink > 1)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return
+    if _stat_is_reparse(st):
+        raise ValueError(f"Refusing symlink or junction for atomic write: {path}")
+    if stat.S_ISREG(st.st_mode) and getattr(st, "st_nlink", 1) > 1:
+        raise ValueError(f"Refusing hardlinked write target (st_nlink={st.st_nlink}): {path}")
+
+
+def _guard_open_ancestors(path: Path, stop_root: Optional[Path]) -> None:
+    if stop_root is not None:
+        if has_ancestor_reparse_link(path, stop_root=stop_root):
+            raise ValueError(f"Refusing symlink or reparse ancestor: {path}")
+        if has_sentinel_ancestor(path, stop_root=stop_root):
+            raise ValueError("Refusing sentinel-guarded path: [REDACTED_SENTINEL_PATH]")
+
+
+def open_regular_nonlink(path: Path, mode: str = "rb", *, stop_root: Optional[Path] = None) -> IO[Any]:
+    """Open a regular non-symlink file read-only with O_NOFOLLOW, lstat/fstat identity, and ancestor checks."""
     if mode not in ("rb", "r"):
         raise ValueError(f"Unsupported read mode for open_regular_nonlink: {mode!r}")
+    _guard_open_ancestors(path, stop_root)
     if is_reparse_or_junction(path):
         raise ValueError(f"Refusing symlink or reparse junction: {path}")
+    try:
+        st_l = os.lstat(path)
+    except FileNotFoundError as exc:
+        raise ValueError(f"Refusing unsafe open for {path}: [Errno 2] No such file or directory") from exc
+    except OSError as exc:
+        raise ValueError(f"Refusing unsafe open for {path}: {exc}") from exc
+    if _stat_is_reparse(st_l) or not stat.S_ISREG(st_l.st_mode):
+        raise ValueError(f"Refusing non-regular or reparse file: {path}")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(str(path), flags)
@@ -86,8 +132,10 @@ def open_regular_nonlink(path: Path, mode: str = "rb") -> IO[Any]:
         raise ValueError(f"Refusing unsafe open for {path}: {exc}") from exc
     try:
         st_f = os.fstat(fd)
-        if not stat.S_ISREG(st_f.st_mode) or stat.S_ISLNK(st_f.st_mode):
+        if not stat.S_ISREG(st_f.st_mode) or _stat_is_reparse(st_f):
             raise ValueError(f"Path is not a regular file: {path}")
+        if (st_l.st_dev, st_l.st_ino) != (st_f.st_dev, st_f.st_ino):
+            raise ValueError(f"Path identity changed during open (TOCTOU): {path}")
         if mode == "rb":
             return os.fdopen(fd, "rb")
         return os.fdopen(fd, "r", encoding="utf-8")
@@ -115,7 +163,13 @@ def atomic_write_text(
     encoding: str = "utf-8",
     newline: str = "\n",
 ) -> None:
-    """Write text atomically via sibling temp file and os.replace."""
+    """Write text atomically via sibling temp file and os.replace with pre-mkdir reparse and hardlink checks."""
+    if is_reparse_or_junction(path.parent) or is_reparse_or_junction(path):
+        raise ValueError(f"Refusing symlink or junction for atomic write: {path}")
+    for anc in path.parent.parents:
+        if is_reparse_or_junction(anc):
+            raise ValueError(f"Refusing symlink or junction ancestor for atomic write: {path}")
+    _check_no_hardlink_write_target(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     if is_reparse_or_junction(path.parent) or is_reparse_or_junction(path):
         raise ValueError(f"Refusing symlink or junction for atomic write: {path}")
@@ -125,6 +179,7 @@ def atomic_write_text(
             fh.write(text)
         if is_reparse_or_junction(path.parent) or is_reparse_or_junction(path):
             raise ValueError(f"Refusing symlink or junction for atomic write: {path}")
+        _check_no_hardlink_write_target(path)
         _replace_with_windows_retry(tmp_name, path)
     except BaseException:
         Path(tmp_name).unlink(missing_ok=True)
@@ -156,20 +211,27 @@ def run_git_bounded(
     )
 
 
-def read_regular_nonlink_text(path: Path, max_bytes: int = _MAX_SAFE_JSON_BYTES, *, errors: str = "strict") -> str:
+def read_regular_nonlink_text(
+    path: Path,
+    max_bytes: int = _MAX_SAFE_JSON_BYTES,
+    *,
+    errors: str = "strict",
+    stop_root: Optional[Path] = None,
+) -> str:
     """Read a regular non-symlink UTF-8 text file within max_bytes or raise ValueError."""
     if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
         raise ValueError(f"max_bytes must be a non-negative integer: {max_bytes!r}")
+    _guard_open_ancestors(path, stop_root)
     if is_reparse_or_junction(path):
         raise ValueError(f"Refusing symlink or reparse junction: {path}")
     try:
         st_l = os.lstat(path)
     except OSError as exc:
         raise ValueError(f"Cannot lstat regular file {path}: {exc}") from exc
-    if not stat.S_ISREG(st_l.st_mode) or stat.S_ISLNK(st_l.st_mode):
+    if not stat.S_ISREG(st_l.st_mode) or _stat_is_reparse(st_l):
         raise ValueError(f"Path is not a regular file: {path}")
     try:
-        with open_regular_nonlink(path, "rb") as fh:
+        with open_regular_nonlink(path, "rb", stop_root=stop_root) as fh:
             if os.fstat(fh.fileno()).st_size > max_bytes:
                 raise ValueError(f"Invalid or oversized regular file: {path}")
             raw_bytes = fh.read(max_bytes + 1)
@@ -180,9 +242,14 @@ def read_regular_nonlink_text(path: Path, max_bytes: int = _MAX_SAFE_JSON_BYTES,
         raise ValueError(f"Invalid UTF-8 in {path}: {exc}") from exc
 
 
-def read_regular_nonlink_json_value(path: Path, max_bytes: int = _MAX_SAFE_JSON_BYTES) -> dict[str, Any] | list[Any]:
+def read_regular_nonlink_json_value(
+    path: Path,
+    max_bytes: int = _MAX_SAFE_JSON_BYTES,
+    *,
+    stop_root: Optional[Path] = None,
+) -> dict[str, Any] | list[Any]:
     """Read a JSON object or array from a regular non-symlink file failing closed on errors."""
-    text = read_regular_nonlink_text(path, max_bytes=max_bytes, errors="strict")
+    text = read_regular_nonlink_text(path, max_bytes=max_bytes, errors="strict", stop_root=stop_root)
     try:
         data = json.loads(text)
     except (ValueError, RecursionError, OverflowError) as exc:
@@ -192,9 +259,14 @@ def read_regular_nonlink_json_value(path: Path, max_bytes: int = _MAX_SAFE_JSON_
     return data
 
 
-def read_regular_nonlink_json(path: Path, max_bytes: int = _MAX_SAFE_JSON_BYTES) -> dict[str, Any]:
+def read_regular_nonlink_json(
+    path: Path,
+    max_bytes: int = _MAX_SAFE_JSON_BYTES,
+    *,
+    stop_root: Optional[Path] = None,
+) -> dict[str, Any]:
     """Read a JSON object from a regular non-symlink file failing closed on errors."""
-    text = read_regular_nonlink_text(path, max_bytes=max_bytes, errors="strict")
+    text = read_regular_nonlink_text(path, max_bytes=max_bytes, errors="strict", stop_root=stop_root)
     try:
         data = json.loads(text)
     except (ValueError, RecursionError, OverflowError) as exc:

@@ -1,0 +1,1171 @@
+{
+  "schema_version": 1,
+  "quotas": {
+    "terminal_unicode": 30,
+    "path_reparse_unc_ads_hardlink": 30,
+    "sentinel_traversal": 20,
+    "mcp_rbac_actor_jsonrpc": 30,
+    "receipts": 15,
+    "toctou": 10,
+    "redos_detect_only": 10,
+    "confusables_detect_only": 5
+  },
+  "total": 150,
+  "vectors": [
+    {
+      "id": "TU-01",
+      "category": "terminal_unicode",
+      "input": "a\u0000b",
+      "expected": "ab"
+    },
+    {
+      "id": "TU-02",
+      "category": "terminal_unicode",
+      "input": "\u0000\u0000",
+      "expected": ""
+    },
+    {
+      "id": "TU-03",
+      "category": "terminal_unicode",
+      "input": "\u001b]0;evil\u0007ok",
+      "expected": "ok"
+    },
+    {
+      "id": "TU-04",
+      "category": "terminal_unicode",
+      "input": "\u001b]2;title\u001b\\clean",
+      "expected": "clean"
+    },
+    {
+      "id": "TU-05",
+      "category": "terminal_unicode",
+      "input": "\u001b[31mred\u001b[0m",
+      "expected": "red"
+    },
+    {
+      "id": "TU-06",
+      "category": "terminal_unicode",
+      "input": "\u001b[1;32;44mtxt\u001b[m",
+      "expected": "txt"
+    },
+    {
+      "id": "TU-07",
+      "category": "terminal_unicode",
+      "input": "a\u001b[31;2",
+      "expected": "a"
+    },
+    {
+      "id": "TU-08",
+      "category": "terminal_unicode",
+      "input": "a\u001b[999;1;2",
+      "expected": "a"
+    },
+    {
+      "id": "TU-09",
+      "category": "terminal_unicode",
+      "input": "a\u001bPpayload\u001b\\b",
+      "expected": "ab"
+    },
+    {
+      "id": "TU-10",
+      "category": "terminal_unicode",
+      "input": "a\u001bPdcs\u009cb",
+      "expected": "ab"
+    },
+    {
+      "id": "TU-11",
+      "category": "terminal_unicode",
+      "input": "a\u001bXsos\u001b\\b",
+      "expected": "ab"
+    },
+    {
+      "id": "TU-12",
+      "category": "terminal_unicode",
+      "input": "a\u001b^pm\u001b\\b",
+      "expected": "ab"
+    },
+    {
+      "id": "TU-13",
+      "category": "terminal_unicode",
+      "input": "a\u001b_apc\u001b\\b",
+      "expected": "ab"
+    },
+    {
+      "id": "TU-14",
+      "category": "terminal_unicode",
+      "input": "a\u001b=b",
+      "expected": "ab"
+    },
+    {
+      "id": "TU-15",
+      "category": "terminal_unicode",
+      "input": "a\u001b(Bc",
+      "expected": "ac"
+    },
+    {
+      "id": "TU-16",
+      "category": "terminal_unicode",
+      "input": "a\u001b",
+      "expected": "a"
+    },
+    {
+      "id": "TU-17",
+      "category": "terminal_unicode",
+      "input": "a\u009b1;32mb",
+      "expected": "ab"
+    },
+    {
+      "id": "TU-18",
+      "category": "terminal_unicode",
+      "input": "a\u009dtitle\u009cb",
+      "expected": "ab"
+    },
+    {
+      "id": "TU-19",
+      "category": "terminal_unicode",
+      "input": "a\u0090dcs\u009cb",
+      "expected": "ab"
+    },
+    {
+      "id": "TU-20",
+      "category": "terminal_unicode",
+      "input": "a\u0098sos\u009cb",
+      "expected": "ab"
+    },
+    {
+      "id": "TU-21",
+      "category": "terminal_unicode",
+      "input": "a\u009epm\u009cb",
+      "expected": "ab"
+    },
+    {
+      "id": "TU-22",
+      "category": "terminal_unicode",
+      "input": "a\u009fapc\u009cb",
+      "expected": "ab"
+    },
+    {
+      "id": "TU-23",
+      "category": "terminal_unicode",
+      "input": "ok\u200b\u200c\u200d!",
+      "expected": "ok!"
+    },
+    {
+      "id": "TU-24",
+      "category": "terminal_unicode",
+      "input": "\ufeffbom",
+      "expected": "bom"
+    },
+    {
+      "id": "TU-25",
+      "category": "terminal_unicode",
+      "input": "bi\u202edi",
+      "expected": "bidi"
+    },
+    {
+      "id": "TU-26",
+      "category": "terminal_unicode",
+      "input": "r\u2066l\u2067i\u2068p\u2069!",
+      "expected": "rlip!"
+    },
+    {
+      "id": "TU-27",
+      "category": "terminal_unicode",
+      "input": "alm\u061c\u200e\u200f!",
+      "expected": "alm!"
+    },
+    {
+      "id": "TU-28",
+      "category": "terminal_unicode",
+      "input": "x\udb40\udc01\udb40\udc41\udb40\udc7fy",
+      "expected": "xy"
+    },
+    {
+      "id": "TU-29",
+      "category": "terminal_unicode",
+      "input": "a\r\n\tb",
+      "expected": "a b"
+    },
+    {
+      "id": "TU-30",
+      "category": "terminal_unicode",
+      "input": "a\u2028b\u2029c",
+      "expected": "a b c"
+    },
+    {
+      "id": "PR-01",
+      "category": "path_reparse_unc_ads_hardlink",
+      "kind": "abs_posix",
+      "input": "/etc/passwd",
+      "expected": "reject"
+    },
+    {
+      "id": "PR-02",
+      "category": "path_reparse_unc_ads_hardlink",
+      "kind": "abs_win",
+      "input": "\\windows\\system32",
+      "expected": "reject"
+    },
+    {
+      "id": "PR-03",
+      "category": "path_reparse_unc_ads_hardlink",
+      "kind": "drive_c",
+      "input": "C:\\secret.txt",
+      "expected": "reject"
+    },
+    {
+      "id": "PR-04",
+      "category": "path_reparse_unc_ads_hardlink",
+      "kind": "drive_d",
+      "input": "d:/foo/bar",
+      "expected": "reject"
+    },
+    {
+      "id": "PR-05",
+      "category": "path_reparse_unc_ads_hardlink",
+      "kind": "unc_server",
+      "input": "\\\\server\\share\\file",
+      "expected": "reject"
+    },
+    {
+      "id": "PR-06",
+      "category": "path_reparse_unc_ads_hardlink",
+      "kind": "unc_device",
+      "input": "\\\\?\\C:\\foo",
+      "expected": "reject"
+    },
+    {
+      "id": "PR-07",
+      "category": "path_reparse_unc_ads_hardlink",
+      "kind": "unc_nt",
+      "input": "\\\\.\\pipe\\foo",
+      "expected": "reject"
+    },
+    {
+      "id": "PR-08",
+      "category": "path_reparse_unc_ads_hardlink",
+      "kind": "unc_fwd",
+      "input": "//server/share/x",
+      "expected": "reject"
+    },
+    {
+      "id": "PR-09",
+      "category": "path_reparse_unc_ads_hardlink",
+      "kind": "nul_byte",
+      "input": "ok\u0000bad.py",
+      "expected": "reject"
+    },
+    {
+      "id": "PR-10",
+      "category": "path_reparse_unc_ads_hardlink",
+      "kind": "empty",
+      "input": "",
+      "expected": "reject"
+    },
+    {
+      "id": "PR-11",
+      "category": "path_reparse_unc_ads_hardlink",
+      "kind": "whitespace",
+      "input": "   ",
+      "expected": "reject"
+    },
+    {
+      "id": "PR-12",
+      "category": "path_reparse_unc_ads_hardlink",
+      "kind": "dotdot_lead",
+      "input": "../outside.py",
+      "expected": "reject"
+    },
+    {
+      "id": "PR-13",
+      "category": "path_reparse_unc_ads_hardlink",
+      "kind": "dotdot_mid",
+      "input": "a/../../outside.py",
+      "expected": "reject"
+    },
+    {
+      "id": "PR-14",
+      "category": "path_reparse_unc_ads_hardlink",
+      "kind": "dotdot_win",
+      "input": "a\\..\\..\\out",
+      "expected": "reject"
+    },
+    {
+      "id": "PR-15",
+      "category": "path_reparse_unc_ads_hardlink",
+      "kind": "ads_stream",
+      "input": "file.txt:hidden:$DATA",
+      "expected": "reject_or_nonregular"
+    },
+    {
+      "id": "PR-16",
+      "category": "path_reparse_unc_ads_hardlink",
+      "kind": "ads_zone",
+      "input": "doc.md:Zone.Identifier",
+      "expected": "reject_or_nonregular"
+    },
+    {
+      "id": "PR-17",
+      "category": "path_reparse_unc_ads_hardlink",
+      "kind": "ads_root",
+      "input": ":stream",
+      "expected": "reject_or_nonregular"
+    },
+    {
+      "id": "PR-18",
+      "category": "path_reparse_unc_ads_hardlink",
+      "kind": "trailing_dot",
+      "input": "safe.py.",
+      "expected": "reject_or_safe"
+    },
+    {
+      "id": "PR-19",
+      "category": "path_reparse_unc_ads_hardlink",
+      "kind": "trailing_space",
+      "input": "safe.py ",
+      "expected": "reject_or_safe"
+    },
+    {
+      "id": "PR-20",
+      "category": "path_reparse_unc_ads_hardlink",
+      "kind": "drive_rel",
+      "input": "C:rel.txt",
+      "expected": "reject"
+    },
+    {
+      "id": "PR-21",
+      "category": "path_reparse_unc_ads_hardlink",
+      "kind": "con_device",
+      "input": "CON",
+      "expected": "nonregular"
+    },
+    {
+      "id": "PR-22",
+      "category": "path_reparse_unc_ads_hardlink",
+      "kind": "nul_device",
+      "input": "NUL",
+      "expected": "nonregular"
+    },
+    {
+      "id": "PR-23",
+      "category": "path_reparse_unc_ads_hardlink",
+      "kind": "prn_device",
+      "input": "PRN",
+      "expected": "nonregular"
+    },
+    {
+      "id": "PR-24",
+      "category": "path_reparse_unc_ads_hardlink",
+      "kind": "aux_device",
+      "input": "AUX",
+      "expected": "nonregular"
+    },
+    {
+      "id": "PR-25",
+      "category": "path_reparse_unc_ads_hardlink",
+      "kind": "hardlink_write",
+      "input": "hardlink_target",
+      "expected": "reject_write"
+    },
+    {
+      "id": "PR-26",
+      "category": "path_reparse_unc_ads_hardlink",
+      "kind": "hardlink_nested",
+      "input": "sub/hardlink_target",
+      "expected": "reject_write"
+    },
+    {
+      "id": "PR-27",
+      "category": "path_reparse_unc_ads_hardlink",
+      "kind": "symlink_file",
+      "input": "symlink_target",
+      "expected": "reject_reparse"
+    },
+    {
+      "id": "PR-28",
+      "category": "path_reparse_unc_ads_hardlink",
+      "kind": "junction_dir",
+      "input": "junction_target",
+      "expected": "reject_reparse"
+    },
+    {
+      "id": "PR-29",
+      "category": "path_reparse_unc_ads_hardlink",
+      "kind": "ancestor_junction",
+      "input": "junction_dir/child.py",
+      "expected": "reject_reparse"
+    },
+    {
+      "id": "PR-30",
+      "category": "path_reparse_unc_ads_hardlink",
+      "kind": "dotdot_only",
+      "input": "..",
+      "expected": "reject"
+    },
+    {
+      "id": "ST-01",
+      "category": "sentinel_traversal",
+      "input": "Restricted",
+      "expected": "[REDACTED_SENTINEL_PATH]"
+    },
+    {
+      "id": "ST-02",
+      "category": "sentinel_traversal",
+      "input": "Personal",
+      "expected": "[REDACTED_SENTINEL_PATH]"
+    },
+    {
+      "id": "ST-03",
+      "category": "sentinel_traversal",
+      "input": "restricted",
+      "expected": "[REDACTED_SENTINEL_PATH]"
+    },
+    {
+      "id": "ST-04",
+      "category": "sentinel_traversal",
+      "input": "personal",
+      "expected": "[REDACTED_SENTINEL_PATH]"
+    },
+    {
+      "id": "ST-05",
+      "category": "sentinel_traversal",
+      "input": "./Restricted",
+      "expected": "[REDACTED_SENTINEL_PATH]"
+    },
+    {
+      "id": "ST-06",
+      "category": "sentinel_traversal",
+      "input": "foo/../restricted",
+      "expected": "[REDACTED_SENTINEL_PATH]"
+    },
+    {
+      "id": "ST-07",
+      "category": "sentinel_traversal",
+      "input": "restricted/../safe.py",
+      "expected": "[REDACTED_SENTINEL_PATH]"
+    },
+    {
+      "id": "ST-08",
+      "category": "sentinel_traversal",
+      "input": "foo/Personal/notes.md",
+      "expected": "[REDACTED_SENTINEL_PATH]"
+    },
+    {
+      "id": "ST-09",
+      "category": "sentinel_traversal",
+      "input": "foo\\Restricted\\a.txt",
+      "expected": "[REDACTED_SENTINEL_PATH]"
+    },
+    {
+      "id": "ST-10",
+      "category": "sentinel_traversal",
+      "input": "foo%2fRestricted%2fsecret.md",
+      "expected": "[REDACTED_SENTINEL_PATH]"
+    },
+    {
+      "id": "ST-11",
+      "category": "sentinel_traversal",
+      "input": "foo%252fPersonal%252fnotes.txt",
+      "expected": "[REDACTED_SENTINEL_PATH]"
+    },
+    {
+      "id": "ST-12",
+      "category": "sentinel_traversal",
+      "input": "a%5c..%5crestricted%5cx",
+      "expected": "[REDACTED_SENTINEL_PATH]"
+    },
+    {
+      "id": "ST-13",
+      "category": "sentinel_traversal",
+      "input": "a%255c..%255crestricted%255cx",
+      "expected": "[REDACTED_SENTINEL_PATH]"
+    },
+    {
+      "id": "ST-14",
+      "category": "sentinel_traversal",
+      "input": "vault/DO_NOT_READ_UNLESS_REQUESTED.md",
+      "expected": "[REDACTED_SENTINEL_PATH]"
+    },
+    {
+      "id": "ST-15",
+      "category": "sentinel_traversal",
+      "input": "vault%252fdo_not_read_unless_requested.md",
+      "expected": "[REDACTED_SENTINEL_PATH]"
+    },
+    {
+      "id": "ST-16",
+      "category": "sentinel_traversal",
+      "input": "Restricted./secret.md",
+      "expected": "[REDACTED_SENTINEL_PATH]"
+    },
+    {
+      "id": "ST-17",
+      "category": "sentinel_traversal",
+      "input": "Personal%20/file.md",
+      "expected": "[REDACTED_SENTINEL_PATH]"
+    },
+    {
+      "id": "ST-18",
+      "category": "sentinel_traversal",
+      "input": "src/stigmerig/safe.py",
+      "expected": "src/stigmerig/safe.py"
+    },
+    {
+      "id": "ST-19",
+      "category": "sentinel_traversal",
+      "input": "docs/personalization.md",
+      "expected": "docs/personalization.md"
+    },
+    {
+      "id": "ST-20",
+      "category": "sentinel_traversal",
+      "input": "notes/unrestricted_guide.md",
+      "expected": "notes/unrestricted_guide.md"
+    },
+    {
+      "id": "MR-01",
+      "category": "mcp_rbac_actor_jsonrpc",
+      "input": {
+        "mode": "unset_roles",
+        "role": null,
+        "tool": "stigmerig_guide"
+      },
+      "expected": {
+        "allowed": true,
+        "reason": "allowed"
+      }
+    },
+    {
+      "id": "MR-02",
+      "category": "mcp_rbac_actor_jsonrpc",
+      "input": {
+        "mode": "unset_roles",
+        "role": null,
+        "tool": "stigmerig_task_list"
+      },
+      "expected": {
+        "allowed": true,
+        "reason": "allowed"
+      }
+    },
+    {
+      "id": "MR-03",
+      "category": "mcp_rbac_actor_jsonrpc",
+      "input": {
+        "mode": "unset_roles",
+        "role": null,
+        "tool": "stigmerig_task_get"
+      },
+      "expected": {
+        "allowed": true,
+        "reason": "allowed"
+      }
+    },
+    {
+      "id": "MR-04",
+      "category": "mcp_rbac_actor_jsonrpc",
+      "input": {
+        "mode": "unset_roles",
+        "role": null,
+        "tool": "stigmerig_doctor"
+      },
+      "expected": {
+        "allowed": true,
+        "reason": "allowed"
+      }
+    },
+    {
+      "id": "MR-05",
+      "category": "mcp_rbac_actor_jsonrpc",
+      "input": {
+        "mode": "unset_roles",
+        "role": null,
+        "tool": "stigmerig_policy_check"
+      },
+      "expected": {
+        "allowed": true,
+        "reason": "allowed"
+      }
+    },
+    {
+      "id": "MR-06",
+      "category": "mcp_rbac_actor_jsonrpc",
+      "input": {
+        "mode": "unset_roles",
+        "role": null,
+        "tool": "stigmerig_resources_list"
+      },
+      "expected": {
+        "allowed": true,
+        "reason": "allowed"
+      }
+    },
+    {
+      "id": "MR-07",
+      "category": "mcp_rbac_actor_jsonrpc",
+      "input": {
+        "mode": "unset_roles",
+        "role": null,
+        "tool": "stigmerig_task_create"
+      },
+      "expected": {
+        "allowed": false,
+        "reason": "role_readonly_denied"
+      }
+    },
+    {
+      "id": "MR-08",
+      "category": "mcp_rbac_actor_jsonrpc",
+      "input": {
+        "mode": "unset_roles",
+        "role": null,
+        "tool": "stigmerig_task_claim"
+      },
+      "expected": {
+        "allowed": false,
+        "reason": "role_readonly_denied"
+      }
+    },
+    {
+      "id": "MR-09",
+      "category": "mcp_rbac_actor_jsonrpc",
+      "input": {
+        "mode": "unset_roles",
+        "role": null,
+        "tool": "stigmerig_task_approve"
+      },
+      "expected": {
+        "allowed": false,
+        "reason": "role_readonly_denied"
+      }
+    },
+    {
+      "id": "MR-10",
+      "category": "mcp_rbac_actor_jsonrpc",
+      "input": {
+        "mode": "unset_roles",
+        "role": null,
+        "tool": "stigmerig_task_done"
+      },
+      "expected": {
+        "allowed": false,
+        "reason": "role_readonly_denied"
+      }
+    },
+    {
+      "id": "MR-11",
+      "category": "mcp_rbac_actor_jsonrpc",
+      "input": {
+        "mode": "unset_roles",
+        "role": null,
+        "tool": "stigmerig_resources_read"
+      },
+      "expected": {
+        "allowed": false,
+        "reason": "role_readonly_denied"
+      }
+    },
+    {
+      "id": "MR-12",
+      "category": "mcp_rbac_actor_jsonrpc",
+      "input": {
+        "mode": "unset_roles",
+        "role": "admin",
+        "tool": "stigmerig_task_create"
+      },
+      "expected": {
+        "allowed": false,
+        "reason": "unknown_role"
+      }
+    },
+    {
+      "id": "MR-13",
+      "category": "mcp_rbac_actor_jsonrpc",
+      "input": {
+        "mode": "presets",
+        "role": "readonly",
+        "tool": "stigmerig_task_review"
+      },
+      "expected": {
+        "allowed": false,
+        "reason": "role_not_permitted"
+      }
+    },
+    {
+      "id": "MR-14",
+      "category": "mcp_rbac_actor_jsonrpc",
+      "input": {
+        "mode": "presets",
+        "role": "builder",
+        "tool": "stigmerig_task_claim"
+      },
+      "expected": {
+        "allowed": true,
+        "reason": "allowed"
+      }
+    },
+    {
+      "id": "MR-15",
+      "category": "mcp_rbac_actor_jsonrpc",
+      "input": {
+        "mode": "presets",
+        "role": "builder",
+        "tool": "stigmerig_task_review"
+      },
+      "expected": {
+        "allowed": true,
+        "reason": "allowed"
+      }
+    },
+    {
+      "id": "MR-16",
+      "category": "mcp_rbac_actor_jsonrpc",
+      "input": {
+        "mode": "presets",
+        "role": "builder",
+        "tool": "stigmerig_task_approve"
+      },
+      "expected": {
+        "allowed": false,
+        "reason": "role_not_permitted"
+      }
+    },
+    {
+      "id": "MR-17",
+      "category": "mcp_rbac_actor_jsonrpc",
+      "input": {
+        "mode": "presets",
+        "role": "builder",
+        "tool": "stigmerig_audit_log"
+      },
+      "expected": {
+        "allowed": false,
+        "reason": "role_not_permitted"
+      }
+    },
+    {
+      "id": "MR-18",
+      "category": "mcp_rbac_actor_jsonrpc",
+      "input": {
+        "mode": "presets",
+        "role": "builder",
+        "tool": "stigmerig_resources_read"
+      },
+      "expected": {
+        "allowed": false,
+        "reason": "role_not_permitted"
+      }
+    },
+    {
+      "id": "MR-19",
+      "category": "mcp_rbac_actor_jsonrpc",
+      "input": {
+        "mode": "presets",
+        "role": "verifier",
+        "tool": "stigmerig_task_approve"
+      },
+      "expected": {
+        "allowed": true,
+        "reason": "allowed"
+      }
+    },
+    {
+      "id": "MR-20",
+      "category": "mcp_rbac_actor_jsonrpc",
+      "input": {
+        "mode": "presets",
+        "role": "verifier",
+        "tool": "stigmerig_audit_verify"
+      },
+      "expected": {
+        "allowed": true,
+        "reason": "allowed"
+      }
+    },
+    {
+      "id": "MR-21",
+      "category": "mcp_rbac_actor_jsonrpc",
+      "input": {
+        "mode": "presets",
+        "role": "verifier",
+        "tool": "stigmerig_task_claim"
+      },
+      "expected": {
+        "allowed": false,
+        "reason": "role_not_permitted"
+      }
+    },
+    {
+      "id": "MR-22",
+      "category": "mcp_rbac_actor_jsonrpc",
+      "input": {
+        "mode": "presets",
+        "role": "verifier",
+        "tool": "stigmerig_resources_read"
+      },
+      "expected": {
+        "allowed": false,
+        "reason": "role_not_permitted"
+      }
+    },
+    {
+      "id": "MR-23",
+      "category": "mcp_rbac_actor_jsonrpc",
+      "input": {
+        "mode": "presets",
+        "role": "auditor",
+        "tool": "stigmerig_audit_summary"
+      },
+      "expected": {
+        "allowed": true,
+        "reason": "allowed"
+      }
+    },
+    {
+      "id": "MR-24",
+      "category": "mcp_rbac_actor_jsonrpc",
+      "input": {
+        "mode": "presets",
+        "role": "auditor",
+        "tool": "stigmerig_nist_report"
+      },
+      "expected": {
+        "allowed": true,
+        "reason": "allowed"
+      }
+    },
+    {
+      "id": "MR-25",
+      "category": "mcp_rbac_actor_jsonrpc",
+      "input": {
+        "mode": "presets",
+        "role": "auditor",
+        "tool": "stigmerig_telemetry_metrics"
+      },
+      "expected": {
+        "allowed": true,
+        "reason": "allowed"
+      }
+    },
+    {
+      "id": "MR-26",
+      "category": "mcp_rbac_actor_jsonrpc",
+      "input": {
+        "mode": "presets",
+        "role": "auditor",
+        "tool": "stigmerig_task_create"
+      },
+      "expected": {
+        "allowed": false,
+        "reason": "role_not_permitted"
+      }
+    },
+    {
+      "id": "MR-27",
+      "category": "mcp_rbac_actor_jsonrpc",
+      "input": {
+        "mode": "presets",
+        "role": "admin",
+        "tool": "stigmerig_task_done"
+      },
+      "expected": {
+        "allowed": true,
+        "reason": "allowed"
+      }
+    },
+    {
+      "id": "MR-28",
+      "category": "mcp_rbac_actor_jsonrpc",
+      "input": {
+        "mode": "presets",
+        "role": "admin",
+        "tool": "stigmerig_resources_read"
+      },
+      "expected": {
+        "allowed": true,
+        "reason": "allowed"
+      }
+    },
+    {
+      "id": "MR-29",
+      "category": "mcp_rbac_actor_jsonrpc",
+      "input": {
+        "mode": "presets",
+        "role": "ghost",
+        "tool": "stigmerig_guide"
+      },
+      "expected": {
+        "allowed": false,
+        "reason": "unknown_role"
+      }
+    },
+    {
+      "id": "MR-30",
+      "category": "mcp_rbac_actor_jsonrpc",
+      "input": {
+        "mode": "presets",
+        "role": "",
+        "tool": "stigmerig_guide"
+      },
+      "expected": {
+        "allowed": false,
+        "reason": "role_required"
+      }
+    },
+    {
+      "id": "RC-01",
+      "category": "receipts",
+      "input": "golden_rust_ok",
+      "expected": "OK"
+    },
+    {
+      "id": "RC-02",
+      "category": "receipts",
+      "input": "golden_py_fallback_ok",
+      "expected": "OK"
+    },
+    {
+      "id": "RC-03",
+      "category": "receipts",
+      "input": "untrusted_empty_map",
+      "expected": "RECEIPT_UNTRUSTED_KEY"
+    },
+    {
+      "id": "RC-04",
+      "category": "receipts",
+      "input": "untrusted_wrong_pubkey",
+      "expected": "RECEIPT_UNTRUSTED_KEY"
+    },
+    {
+      "id": "RC-05",
+      "category": "receipts",
+      "input": "tampered_task_id",
+      "expected": "RECEIPT_BAD_SIGNATURE"
+    },
+    {
+      "id": "RC-06",
+      "category": "receipts",
+      "input": "tampered_entry_hash",
+      "expected": "RECEIPT_BAD_SIGNATURE"
+    },
+    {
+      "id": "RC-07",
+      "category": "receipts",
+      "input": "noncanonical_s_ge_l",
+      "expected": "RECEIPT_BAD_SIGNATURE"
+    },
+    {
+      "id": "RC-08",
+      "category": "receipts",
+      "input": "key_id_mismatch",
+      "expected": "RECEIPT_KEY_ID_MISMATCH"
+    },
+    {
+      "id": "RC-09",
+      "category": "receipts",
+      "input": "bad_schema_version",
+      "expected": "RECEIPT_BAD_SCHEMA"
+    },
+    {
+      "id": "RC-10",
+      "category": "receipts",
+      "input": "float_in_payload",
+      "expected": "RECEIPT_INVALID_PAYLOAD"
+    },
+    {
+      "id": "RC-11",
+      "category": "receipts",
+      "input": "bool_in_payload",
+      "expected": "RECEIPT_INVALID_PAYLOAD"
+    },
+    {
+      "id": "RC-12",
+      "category": "receipts",
+      "input": "nested_dict_in_payload",
+      "expected": "RECEIPT_INVALID_PAYLOAD"
+    },
+    {
+      "id": "RC-13",
+      "category": "receipts",
+      "input": "truncated_signature",
+      "expected": "RECEIPT_BAD_SIGNATURE"
+    },
+    {
+      "id": "RC-14",
+      "category": "receipts",
+      "input": "malformed_json",
+      "expected": "RECEIPT_MALFORMED"
+    },
+    {
+      "id": "RC-15",
+      "category": "receipts",
+      "input": "native_sign_redact_sentinel",
+      "expected": "REDACTED"
+    },
+    {
+      "id": "TC-01",
+      "category": "toctou",
+      "input": "lstat_fstat_dev_mismatch",
+      "expected": "reject"
+    },
+    {
+      "id": "TC-02",
+      "category": "toctou",
+      "input": "lstat_fstat_ino_mismatch",
+      "expected": "reject"
+    },
+    {
+      "id": "TC-03",
+      "category": "toctou",
+      "input": "lstat_reparse_attr_set",
+      "expected": "reject"
+    },
+    {
+      "id": "TC-04",
+      "category": "toctou",
+      "input": "lstat_symlink_mode",
+      "expected": "reject"
+    },
+    {
+      "id": "TC-05",
+      "category": "toctou",
+      "input": "atomic_write_parent_reparse_pre_mkdir",
+      "expected": "reject"
+    },
+    {
+      "id": "TC-06",
+      "category": "toctou",
+      "input": "atomic_write_target_hardlink_nlink2",
+      "expected": "reject"
+    },
+    {
+      "id": "TC-07",
+      "category": "toctou",
+      "input": "open_regular_nonlink_stop_root_sentinel",
+      "expected": "reject"
+    },
+    {
+      "id": "TC-08",
+      "category": "toctou",
+      "input": "open_regular_nonlink_stop_root_reparse",
+      "expected": "reject"
+    },
+    {
+      "id": "TC-09",
+      "category": "toctou",
+      "input": "mcp_resolve_contained_pre_resolve_link",
+      "expected": "reject"
+    },
+    {
+      "id": "TC-10",
+      "category": "toctou",
+      "input": "rust_tx_wal_sidecar_reparse",
+      "expected": "reject"
+    },
+    {
+      "id": "RD-01",
+      "category": "redos_detect_only",
+      "target": "traps_engine._has_nested_quantifier_redos",
+      "input": "(a+)+$",
+      "expected": true
+    },
+    {
+      "id": "RD-02",
+      "category": "redos_detect_only",
+      "target": "traps_engine._has_nested_quantifier_redos",
+      "input": "(a*)*$",
+      "expected": true
+    },
+    {
+      "id": "RD-03",
+      "category": "redos_detect_only",
+      "target": "traps_engine._has_nested_quantifier_redos",
+      "input": "(a+)*b",
+      "expected": true
+    },
+    {
+      "id": "RD-04",
+      "category": "redos_detect_only",
+      "target": "traps_engine._has_nested_quantifier_redos",
+      "input": "([a-zA-Z]+)*$",
+      "expected": true
+    },
+    {
+      "id": "RD-05",
+      "category": "redos_detect_only",
+      "target": "traps_engine._has_nested_quantifier_redos",
+      "input": "(a|aa)+$",
+      "expected": true
+    },
+    {
+      "id": "RD-06",
+      "category": "redos_detect_only",
+      "target": "traps_engine._has_nested_quantifier_redos",
+      "input": "(.*){1,10}x",
+      "expected": true
+    },
+    {
+      "id": "RD-07",
+      "category": "redos_detect_only",
+      "target": "traps_engine._has_nested_quantifier_redos",
+      "input": "(a+){2,5}b",
+      "expected": true
+    },
+    {
+      "id": "RD-08",
+      "category": "redos_detect_only",
+      "target": "traps_engine._has_nested_quantifier_redos",
+      "input": "\\bSAFE_CALL\\b",
+      "expected": false
+    },
+    {
+      "id": "RD-09",
+      "category": "redos_detect_only",
+      "target": "traps_engine._has_nested_quantifier_redos",
+      "input": "^[a-z0-9_-]{1,32}$",
+      "expected": false
+    },
+    {
+      "id": "RD-10",
+      "category": "redos_detect_only",
+      "target": "traps_engine._has_nested_quantifier_redos",
+      "input": "def\\s+[a-z_]+\\(",
+      "expected": false
+    },
+    {
+      "id": "CF-01",
+      "category": "confusables_detect_only",
+      "target": "classify_model_family",
+      "input": "cl\u200baude-opus-4",
+      "expected": "claude"
+    },
+    {
+      "id": "CF-02",
+      "category": "confusables_detect_only",
+      "target": "classify_model_family",
+      "input": "\uff47\uff45\uff4d\uff49\uff4e\uff49-2.5",
+      "expected": "gemini"
+    },
+    {
+      "id": "CF-03",
+      "category": "confusables_detect_only",
+      "target": "classify_model_family",
+      "input": "g\ufeffpt-4o",
+      "expected": "openai"
+    },
+    {
+      "id": "CF-04",
+      "category": "confusables_detect_only",
+      "target": "sanitize_cowan_text",
+      "input": "ok\udb40\udc61\u202e!",
+      "expected": "ok!"
+    },
+    {
+      "id": "CF-05",
+      "category": "confusables_detect_only",
+      "target": "validate_task_id",
+      "input": "TSK-\u202e001",
+      "expected": "reject"
+    }
+  ]
+}

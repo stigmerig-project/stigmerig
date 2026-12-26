@@ -107,7 +107,13 @@ pub fn list_tasks(rig_dir: &Path, filter: &ListTasksFilter<'_>) -> Result<Vec<Ta
 }
 
 fn read_max_pending_review(rig_dir: &Path) -> Option<i64> {
-    let text = std::fs::read_to_string(rig_dir.join("rig.json")).ok()?;
+    let rig_json = rig_dir.join("rig.json");
+    crate::tx::guard_db_paths_and_ancestors(rig_dir, &rig_json, false).ok()?;
+    let meta = std::fs::symlink_metadata(&rig_json).ok()?;
+    if !meta.file_type().is_file() || meta.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    let text = std::fs::read_to_string(&rig_json).ok()?;
     let val: serde_json::Value = serde_json::from_str(&text).ok()?;
     val.get("max_pending_review").and_then(serde_json::Value::as_i64)
 }

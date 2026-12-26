@@ -3,6 +3,20 @@
 All notable public changes to StigmeRig are documented in this file.
 This project uses Semantic Versioning and keeps zero runtime dependencies (`dependencies = []`).
 
+## [0.22.0] - 2026-12-26
+
+### Added
+
+- **Option `1b` Detached Ed25519 Receipts (`crates/stigmerig-domain/src/receipts.rs`, `src/stigmerig/ed25519_verify.py`):** Added pure-Rust `ed25519-dalek` signing (seed read directly into `Zeroizing<[u8; 32]>`, hand-rolled RFC 4648 base64 codec, single `BTreeMap` canonicalizer with `STIGMERIG-RECEIPT-V1` prefix) plus a pure-stdlib RFC 8032 Python verifier fallback (`dependencies = []`). Added `receipts.trusted_public_keys` allowlist in `rig.json` with `--public-key` override (`RECEIPT_UNTRUSTED_KEY` exit `1`), `audit receipt --entry-id --out`, `audit verify --receipt --public-key`, and `ed25519_receipt` witness anchor verification in `nist_report.py`.
+- **Canonical 36-Tool x 5-Role MCP RBAC & Actor Binding (`capabilities.py`, `mcp_guard.py`, `mcp_server.py`):** Generated `readonly`, `builder`, `verifier`, `auditor`, and `admin` presets across all 36 in-process tools; added `McpPermissionError(AirgapViolation)` mapped to `-32001`; wired `_COMPANION_SPECS` path checks and `resources/list` + `resources/read` RBAC; enforced exact `STIGMERIG_MCP_ACTOR` match when set and synthetic `mcp:<role>:<session_id>` anti-self-approval when unset; cached ancestor sentinel scans above `config.repo_root` once at startup.
+- **150-Vector Adversarial Manifest (`tests/data/adversarial_vectors_v022.json`):** Verified `150` distinct exploit pairs (`184` adversarial tests passed, `2` Windows symlink skips, `0` failures) alongside `41` RBAC tests, `2,300` total pytest passed (`0` failed, serial MCP `p50=2.486 ms` / `p95=4.358 ms`), `52/52` Rust release tests, `7/7` standard and `12/12` shadow conformance, `0` cycles, `0` clones, and `0` secrets findings.
+
+### Changed
+
+- **Six-Class I/O, Terminal, and Path Hardening (`safe_walk.rs`, `safe_io.py`, `crates/stigmerig-store`):** Enforced Unix `O_CLOEXEC`, Windows std-only `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`, reparse attribute (`0x400`) and hardlink (`st_nlink > 1`) write-target refusal, ancestor/`-wal`/`-shm` sidecar guards before `ATTACH`/`BEGIN IMMEDIATE`, Python `lstat`-before/`fstat`-after `(st_dev, st_ino)` checks, unified escape/Unicode sanitizers, and bounded two-pass percent-decode sentinel path redaction.
+- **Breaking Upgrade Note (`MCP_ROLES_UNSET_READONLY`):** Unset `mcp.roles` in `.stigmerig/rig.json` now fails closed to `readonly`, `mcp.audit_rbac` defaults to `True`, and `stigmerig doctor` emits `MCP_ROLES_UNSET_READONLY`. Sigstore, RFC 6962 proofs, and NIST/CAISI bundles remain deferred post-`v1.0`; `STIGMERIG_ENGINE=python` fallback stays supported through `v0.23.0`.
+- **Release Notes:** Updated [docs/RELEASE_NOTES_V022.md](docs/RELEASE_NOTES_V022.md) for local `v0.22.0` closure; see [docs/ROADMAP_V1.md](docs/ROADMAP_V1.md).
+
 ## [0.21.0] - 2026-12-26
 
 ### Added

@@ -110,6 +110,9 @@ def test_doctor_fix_live_applies_and_is_idempotent(
     assert _journal_mode(rig.audit_db_path) == "wal"
     rig_cfg = json.loads((rig.rig_dir / "rig.json").read_text(encoding="utf-8"))
     assert "version" in rig_cfg
+    # v0.22 Decision 2 Option 1: solo rig without mcp.roles emits WARN MCP_ROLES_UNSET_READONLY.
+    rig_cfg.setdefault("mcp", {})["roles"] = {"readonly": ["stigmerig_guide", "stigmerig_task_list", "stigmerig_task_get", "stigmerig_doctor", "stigmerig_policy_check"]}
+    (rig.rig_dir / "rig.json").write_text(json.dumps(rig_cfg, indent=2), encoding="utf-8")
 
     res2 = run_rig_doctor_fix(rig.rig_dir)
     assert res2["ok"] is True

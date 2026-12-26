@@ -14,19 +14,37 @@ from typing import Any
 import pytest
 
 from stigmerig import mcp_server as mcp_server_mod
-from stigmerig.capabilities import CORE_CAPABILITIES
+from stigmerig.capabilities import CORE_CAPABILITIES, build_canonical_role_presets
 from stigmerig.db import StigmeRigDB
 from stigmerig.mcp_guard import GuardConfig, load_guard_config
 from stigmerig.mcp_server import _McpSessionCache, run_stdio_server
 
 
-def _seed_rig(root: Path) -> tuple[Path, Path, GuardConfig]:
+def _seed_rig(
+    root: Path,
+    *,
+    audit_rbac: bool = True,
+    admin_role: bool = False,
+) -> tuple[Path, Path, GuardConfig]:
     """Create a temporary initialized rig in root with sample task TSK-LAT-1."""
     root.mkdir(parents=True, exist_ok=True)
     rig_dir = root / ".stigmerig"
     db = StigmeRigDB(rig_dir=rig_dir)
     db.init_rig()
     db.create_task("TSK-LAT-1", "Persistent latency sample task")
+    db.create_task("TSK-LAT-REVIEW", "Seeded review task", author="seed-builder")
+    db.claim_task("TSK-LAT-REVIEW", "seed-builder")
+    db.submit_for_review("TSK-LAT-REVIEW", "seed-builder", "Ready")
+
+    if admin_role or not audit_rbac:
+        rig_json = rig_dir / "rig.json"
+        data = json.loads(rig_json.read_text(encoding="utf-8")) if rig_json.is_file() else {}
+        mcp_cfg = dict(data.get("mcp") or {})
+        mcp_cfg["audit_rbac"] = audit_rbac
+        if admin_role:
+            mcp_cfg["roles"] = {"admin": sorted(build_canonical_role_presets()["admin"])}
+        data["mcp"] = mcp_cfg
+        rig_json.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
     docs_dir = root / "docs"
     docs_dir.mkdir(parents=True, exist_ok=True)
@@ -100,8 +118,8 @@ def _core_tool_minimal_args() -> dict[str, dict[str, Any]]:
         "stigmerig_task_get": {"id": "TSK-LAT-1"},
         "stigmerig_task_claim": {"id": "TSK-LAT-2", "agent": "tester"},
         "stigmerig_task_review": {"id": "TSK-LAT-2", "agent": "tester", "summary": "Ready"},
-        "stigmerig_task_approve": {"id": "TSK-LAT-2", "verifier": "verifier-1"},
-        "stigmerig_task_done": {"id": "TSK-LAT-2", "agent": "tester"},
+        "stigmerig_task_approve": {"id": "TSK-LAT-REVIEW", "verifier": "verifier-1"},
+        "stigmerig_task_done": {"id": "TSK-LAT-REVIEW", "agent": "tester"},
         "stigmerig_task_fail": {"id": "TSK-LAT-1", "agent": "tester", "reason": "fail check"},
         "stigmerig_task_cancel": {"id": "TSK-LAT-1", "agent": "tester", "reason": "cancel check"},
         "stigmerig_task_defer": {"id": "TSK-LAT-1", "agent": "tester", "reason": "defer check"},
@@ -136,7 +154,8 @@ def test_zero_child_stigmerig_spawns_across_all_36_core_tools(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Calling all 36 CORE_CAPABILITIES tools via run_stdio_server spawns 0 child stigmerig processes."""
-    repo, _rig_dir, config = _seed_rig(tmp_path / "repo_all_tools")
+    repo, _rig_dir, config = _seed_rig(tmp_path / "repo_all_tools", admin_role=True, audit_rbac=False)
+    monkeypatch.setenv("STIGMERIG_MCP_ROLE", "admin")
     tool_args = _core_tool_minimal_args()
     core_names = [cap.name for cap in CORE_CAPABILITIES]
     assert len(core_names) == 36
@@ -189,7 +208,8 @@ def test_zero_child_stigmerig_spawns_across_all_36_core_tools(
 @pytest.mark.serial
 def test_persistent_warm_readonly_latency_p95(tmp_path: Path) -> None:
     """Measure persistent stdio session warm-up + 25 sequential read-only tools/call latencies."""
-    _repo, _rig_dir, config = _seed_rig(tmp_path / "repo_latency")
+    # v0.22.0 defaults audit_rbac=True; buffered mcp_rbac_stats.json flushing is scoped to v0.23.0 Phase 3.
+    _repo, _rig_dir, config = _seed_rig(tmp_path / "repo_latency", audit_rbac=False)
 
     warmup_calls: list[tuple[str, dict[str, Any]]] = [
         ("stigmerig_guide", {"tier": "L1"}),

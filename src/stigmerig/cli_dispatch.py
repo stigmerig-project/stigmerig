@@ -1322,9 +1322,50 @@ def _run_audit_verify_chain_only(rig: Any, as_json: bool, min_entries: Optional[
     return 1
 
 
+def _run_audit_receipt(args: argparse.Namespace, rig: Any) -> int:
+    from stigmerig.db_audit import NativeRequiredError, export_signed_receipt
+
+    as_json = bool(getattr(args, "json", False))
+    out_raw = getattr(args, "out", None)
+    out_path = Path(out_raw) if out_raw else None
+    try:
+        envelope = export_signed_receipt(rig.rig_dir, int(args.entry_id), out_path=out_path)
+    except NativeRequiredError as exc:
+        print(json.dumps({"ok": False, "code": exc.code, "message": str(exc)}, indent=2))
+        return 2
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(json.dumps({"ok": False, "code": "RECEIPT_SIGN_FAILED", "message": str(exc)}, indent=2) if as_json else f"[ERROR] {exc}", file=sys.stdout if as_json else sys.stderr)
+        return 1
+    if as_json:
+        print(json.dumps(envelope, indent=2))
+    else:
+        print(f"Signed receipt exported for entry_id={args.entry_id} (key_id={envelope.get('key_id')})")
+    return 0
+
+
+def _run_audit_verify_receipt(args: argparse.Namespace, rig: Any) -> int:
+    from stigmerig.db_audit import verify_signed_receipt
+
+    as_json = bool(getattr(args, "json", False))
+    res = verify_signed_receipt(
+        Path(str(args.receipt)),
+        rig_dir=rig.rig_dir,
+        public_key_b64=getattr(args, "public_key", None),
+    )
+    if as_json:
+        print(json.dumps(res, indent=2))
+    else:
+        stream = sys.stdout if res.get("ok") else sys.stderr
+        print(f"Receipt verification {'PASSED' if res.get('ok') else 'FAILED'}: {res.get('code')} - {res.get('message')}", file=stream)
+    return 0 if res.get("ok") else 1
+
+
 def _run_audit_verify(args: argparse.Namespace, rig: Any) -> int:
     from stigmerig.nist_report import verify_audit_witness
 
+    receipt_path = getattr(args, "receipt", None)
+    if receipt_path:
+        return _run_audit_verify_receipt(args, rig)
     witness_path = getattr(args, "witness", None)
     as_json = bool(getattr(args, "json", False))
     min_entries = _parse_min_entries_arg(args)
@@ -1404,6 +1445,8 @@ def _run_audit_or_board(args: argparse.Namespace, rig: Any, write_output: Any = 
             return 0
         if args.subcommand == "summary":
             return _run_audit_summary(args, rig)
+        if args.subcommand == "receipt":
+            return _run_audit_receipt(args, rig)
         if args.subcommand in ("report", "witness"):
             return _run_audit_report_or_witness(args, rig, write_output)
         return _run_audit_verify(args, rig)

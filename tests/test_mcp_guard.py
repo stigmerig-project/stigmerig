@@ -362,14 +362,14 @@ def _rpc_msg(method: str, req_id: int = 1, params: dict | None = None) -> str:
 
 
 def test_tools_list_unconfigured_returns_all_36(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Unconfigured policy still exposes all 36 CLI tools + 5 companion tools on tools/list."""
+    """v0.22 Decision 2 Option 1: unconfigured policy defaults to fail-closed readonly (5 tools)."""
     from stigmerig.mcp_server import handle_jsonrpc_message
 
     root = tmp_path / "repo"
     (root / ".stigmerig").mkdir(parents=True)
     monkeypatch.delenv("STIGMERIG_MCP_ROLE", raising=False)
     resp = handle_jsonrpc_message(_rpc_msg("tools/list"), load_guard_config(root), session_id="mcp-open")
-    assert resp is not None and len(resp["result"]["tools"]) == 41
+    assert resp is not None and len(resp["result"]["tools"]) == 5
 
 
 def test_tools_list_filtered_by_role_allow_and_deny(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -407,8 +407,11 @@ def test_compact_surface_tools_list_filters_by_role(tmp_path: Path, monkeypatch:
     open_root = tmp_path / "open_repo"
     (open_root / ".stigmerig").mkdir(parents=True)
     monkeypatch.delenv("STIGMERIG_MCP_ROLE", raising=False)
+    from stigmerig.capabilities import build_canonical_role_presets
+    import dataclasses
+    open_cfg = dataclasses.replace(load_guard_config(open_root), allowed_tools=build_canonical_role_presets()["admin"])
     open_list = mcp_server.handle_jsonrpc_message(
-        _rpc_msg("tools/list", 1), load_guard_config(open_root), session_id="mc-open", surface="compact"
+        _rpc_msg("tools/list", 1), open_cfg, session_id="mc-open", surface="compact"
     )
     assert {t["name"] for t in open_list["result"]["tools"]} == {
         "stigmerig_discover", "stigmerig_task", "stigmerig_gate", "stigmerig_oversight",

@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "stigmerig"
-version = "0.21.0"
+version = "0.22.0"
 description = "Sovereign, local-first multi-agent stigmergy coordination engine"
 readme = "README.md"
 requires-python = ">=3.10"

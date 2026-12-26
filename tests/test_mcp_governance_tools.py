@@ -54,6 +54,10 @@ def _rpc(
         "method": "tools/call",
         "params": {"name": tool_name, "arguments": arguments if arguments is not None else {}},
     }
+    import dataclasses as _dc
+    from stigmerig.capabilities import build_canonical_role_presets as _bcrp
+    if not config.role_tool_allowlists and config.allowed_tools is None:
+        config = _dc.replace(config, allowed_tools=_bcrp()['admin'], audit_rbac=False)
     resp = handle_jsonrpc_message(
         json.dumps(payload),
         config,
@@ -93,15 +97,17 @@ def test_catalog_and_inprocess_parity() -> None:
         assert "rig_dir" in spec.input_schema["properties"]
 
 
-def test_doctor_inprocess_healthy_and_warn_strict(tmp_path: Path) -> None:
+def test_doctor_inprocess_healthy_and_warn_strict(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """stigmerig_doctor returns healthy JSON on clean rig and toggles isError under strict mode."""
     healthy_root = tmp_path / "healthy"
-    _init_rig(healthy_root, {"enforce_code_health": True}, with_traps=True)
+    _init_rig(healthy_root, {"enforce_code_health": True, "mcp": {"roles": {"readonly": ["stigmerig_guide", "stigmerig_task_list", "stigmerig_task_get", "stigmerig_doctor", "stigmerig_policy_check"]}}}, with_traps=True)
     healthy_cfg = load_guard_config(healthy_root)
+    monkeypatch.setenv("STIGMERIG_MCP_ROLE", "readonly")
 
     _, healthy_data = _parse_inproc_json(_rpc(healthy_cfg, "stigmerig_doctor", {}, req_id=1), expect_error=False)
     assert healthy_data["status"] == "healthy"
     assert healthy_data["verdict"]["issue_count"] == 0
+    monkeypatch.delenv("STIGMERIG_MCP_ROLE", raising=False)
 
     warn_root = tmp_path / "warn"
     _init_rig(warn_root, {"budgets": {}}, with_traps=True)

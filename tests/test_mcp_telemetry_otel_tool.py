@@ -65,6 +65,10 @@ def _rpc(
         "method": "tools/call",
         "params": {"name": tool_name, "arguments": arguments if arguments is not None else {}},
     }
+    import dataclasses as _dc
+    from stigmerig.capabilities import build_canonical_role_presets as _bcrp
+    if not config.role_tool_allowlists and config.allowed_tools is None:
+        config = _dc.replace(config, allowed_tools=_bcrp()['admin'])
     resp = handle_jsonrpc_message(
         json.dumps(payload),
         config,
@@ -152,10 +156,13 @@ def test_build_argv_and_type_validation(tmp_path: Path) -> None:
 
 def test_uninitialized_rig_parity(tmp_path: Path) -> None:
     """Empty .stigmerig/ returns isError=True mentioning uninitialized rig and writes zero DB files."""
+    import dataclasses
+
     root = tmp_path / "uninit"
     rig_dir = root / ".stigmerig"
     rig_dir.mkdir(parents=True)
-    cfg = load_guard_config(root)
+    # Disable audit_rbac here so _rpc does not create mcp_rbac_stats.json in the empty rig dir.
+    cfg = dataclasses.replace(load_guard_config(root), audit_rbac=False)
 
     for req_id, args in ((1, {}), (2, {"include_governance": True})):
         resp = _rpc(cfg, args, req_id=req_id)

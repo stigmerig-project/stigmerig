@@ -54,6 +54,8 @@ def _assert_cli_lifecycle(repo: Path, rig_dir: Path) -> str:
     _run_cli(repo, ["init", "--profile", "enterprise"])
     cfg = json.loads((rig_dir / "rig.json").read_text(encoding="utf-8"))
     assert cfg["enforce_code_health"] is True and cfg["budgets"]["max_tokens"] == 500000
+    cfg.setdefault("mcp", {})["roles"] = {"readonly": ["stigmerig_guide", "stigmerig_task_list", "stigmerig_task_get", "stigmerig_doctor", "stigmerig_policy_check"]}
+    (rig_dir / "rig.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
     _run_cli(repo, ["doctor", "--fix", "--json"])
     _run_cli(repo, ["traps", "seed", "--pack", "python", "--json"])
     doc = json.loads(_run_cli(repo, ["doctor", "--strict", "--json"]).stdout)

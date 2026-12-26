@@ -215,6 +215,95 @@ pub fn read_regular_nonlink_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u
     Ok(buf)
 }
 
+/// Return `true` when `path` is a write target with more than one hard link (`st_nlink > 1`).
+///
+/// # Errors
+/// Returns [`ScanError::UnsafePath`] if the target has multiple hard links.
+pub fn guard_write_target_no_hardlink(path: &Path) -> Result<(), ScanError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(ScanError::Io(format!("lstat {}: {e}", redacted_display(path)))),
+    };
+    if is_reparse_metadata(&meta) {
+        return Err(ScanError::UnsafePath(redacted_display(path)));
+    }
+    if file_link_count(path)? > 1 {
+        return Err(ScanError::UnsafePath(format!(
+            "refusing hardlinked write target: {}",
+            redacted_display(path)
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn file_link_count(path: &Path) -> Result<u64, ScanError> {
+    use std::os::unix::fs::MetadataExt;
+    let file = open_nonlink_file(path)?;
+    let meta = file
+        .metadata()
+        .map_err(|e| ScanError::Io(format!("fstat {}: {e}", redacted_display(path))))?;
+    Ok(meta.nlink())
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct ByHandleFileInformation {
+    file_attributes: u32,
+    creation_time: [u32; 2],
+    last_access_time: [u32; 2],
+    last_write_time: [u32; 2],
+    volume_serial_number: u32,
+    file_size_high: u32,
+    file_size_low: u32,
+    number_of_links: u32,
+    file_index_high: u32,
+    file_index_low: u32,
+}
+
+#[cfg(windows)]
+extern "system" {
+    fn GetFileInformationByHandle(
+        h_file: *mut std::ffi::c_void,
+        info: *mut ByHandleFileInformation,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+fn file_link_count(path: &Path) -> Result<u64, ScanError> {
+    use std::os::windows::io::AsRawHandle;
+
+    let file = open_nonlink_file(path)?;
+    let mut info = ByHandleFileInformation {
+        file_attributes: 0,
+        creation_time: [0; 2],
+        last_access_time: [0; 2],
+        last_write_time: [0; 2],
+        volume_serial_number: 0,
+        file_size_high: 0,
+        file_size_low: 0,
+        number_of_links: 0,
+        file_index_high: 0,
+        file_index_low: 0,
+    };
+    // SAFETY: `file` owns a valid Windows handle and `info` is an initialized stack struct.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(ScanError::Io(format!(
+            "GetFileInformationByHandle {}: {err}",
+            redacted_display(path)
+        )));
+    }
+    Ok(u64::from(info.number_of_links))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_link_count(_path: &Path) -> Result<u64, ScanError> {
+    Ok(1)
+}
+
 #[cfg(unix)]
 fn open_nonlink_file(path: &Path) -> Result<fs::File, ScanError> {
     use std::ffi::CString;
@@ -224,7 +313,12 @@ fn open_nonlink_file(path: &Path) -> Result<fs::File, ScanError> {
     let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| ScanError::UnsafePath("NUL byte in path".to_string()))?;
     // SAFETY: `c_path` is a valid NUL-terminated string for the duration of `open`.
-    let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK) };
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
     if fd < 0 {
         let err = std::io::Error::last_os_error();
         return Err(ScanError::UnsafePath(format!(
@@ -236,7 +330,29 @@ fn open_nonlink_file(path: &Path) -> Result<fs::File, ScanError> {
     Ok(unsafe { fs::File::from_raw_fd(fd) })
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn open_nonlink_file(path: &Path) -> Result<fs::File, ScanError> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .map_err(|e| ScanError::Io(format!("open {}: {e}", redacted_display(path))))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| ScanError::Io(format!("fstat {}: {e}", redacted_display(path))))?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.file_type().is_file() {
+        return Err(ScanError::UnsafePath(redacted_display(path)));
+    }
+    Ok(file)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn open_nonlink_file(path: &Path) -> Result<fs::File, ScanError> {
     let meta = fs::symlink_metadata(path)
         .map_err(|e| ScanError::Io(format!("lstat {}: {e}", redacted_display(path))))?;
@@ -245,6 +361,67 @@ fn open_nonlink_file(path: &Path) -> Result<fs::File, ScanError> {
     }
     fs::File::open(path)
         .map_err(|e| ScanError::Io(format!("open {}: {e}", redacted_display(path))))
+}
+
+fn verify_dir_handle_nonreparse(dir: &Path) -> Result<(), ScanError> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::FromRawFd;
+
+        let c_path = CString::new(dir.as_os_str().as_bytes())
+            .map_err(|_| ScanError::UnsafePath("NUL byte in dir path".to_string()))?;
+        // SAFETY: `c_path` is a valid NUL-terminated string for `open`.
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(ScanError::UnsafePath(redacted_display(dir)));
+        }
+        // SAFETY: `fd` is a newly opened owned descriptor checked >= 0.
+        let file = unsafe { fs::File::from_raw_fd(fd) };
+        let meta = file
+            .metadata()
+            .map_err(|e| ScanError::Io(format!("fstat dir {}: {e}", redacted_display(dir))))?;
+        if !meta.file_type().is_dir() || is_reparse_metadata(&meta) {
+            return Err(ScanError::UnsafePath(redacted_display(dir)));
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir)
+            .map_err(|e| ScanError::Io(format!("open dir {}: {e}", redacted_display(dir))))?;
+        let meta = handle
+            .metadata()
+            .map_err(|e| ScanError::Io(format!("fstat dir {}: {e}", redacted_display(dir))))?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.file_type().is_dir() {
+            return Err(ScanError::UnsafePath(redacted_display(dir)));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let meta = fs::symlink_metadata(dir)
+            .map_err(|e| ScanError::Io(format!("lstat dir {}: {e}", redacted_display(dir))))?;
+        if is_reparse_metadata(&meta) || !meta.file_type().is_dir() {
+            return Err(ScanError::UnsafePath(redacted_display(dir)));
+        }
+        Ok(())
+    }
 }
 
 fn path_has_sentinel_component(root: &Path, stop_root: Option<&Path>) -> bool {
@@ -286,6 +463,7 @@ fn walk_dir_recursive(
     if depth > opts.max_depth {
         return Ok(());
     }
+    verify_dir_handle_nonreparse(dir)?;
     if dir_has_sentinel_marker(dir)? {
         return Ok(());
     }
@@ -376,4 +554,25 @@ pub fn walk_safe(root: &Path, opts: &WalkOptions) -> Result<Vec<SafeEntry>, Scan
     walk_dir_recursive(root, root, 0, opts, &mut out)?;
     out.sort_by(|a, b| a.rel_posix.cmp(&b.rel_posix));
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hardlink_write_target_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+        let base = std::env::temp_dir().join(format!("stigmerig-hlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base)?;
+        let orig = base.join("orig.txt");
+        let link = base.join("link.txt");
+        fs::write(&orig, "hello")?;
+        assert!(guard_write_target_no_hardlink(&orig).is_ok());
+        fs::hard_link(&orig, &link)?;
+        assert!(guard_write_target_no_hardlink(&orig).is_err());
+        assert!(guard_write_target_no_hardlink(&link).is_err());
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
 }

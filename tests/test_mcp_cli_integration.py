@@ -111,8 +111,14 @@ def _rpc_call(
 
 def _init_temp_rig(tmp_path: Path) -> None:
     from stigmerig import cli
+    from stigmerig.capabilities import build_canonical_role_presets
 
     assert cli.main(["init", "--path", str(tmp_path / ".stigmerig")]) == 0
+    presets = build_canonical_role_presets()
+    cfg_path = tmp_path / ".stigmerig" / "rig.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg["mcp"] = {"roles": {k: sorted(v) for k, v in presets.items()}}
+    cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
     restricted_rig = tmp_path / "Restricted" / ".stigmerig"
     restricted_rig.mkdir(parents=True, exist_ok=True)
     (restricted_rig / "DO_NOT_READ_UNLESS_REQUESTED.md").write_text("# Restricted Sentinel\n", encoding="utf-8")
@@ -126,7 +132,7 @@ def _spawn_mcp_process(root: Path) -> subprocess.Popen[str]:
         stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
-        env={**os.environ, "PYTHONUTF8": "1"},
+        env={**os.environ, "PYTHONUTF8": "1", "STIGMERIG_MCP_ROLE": "admin"},
         cwd=str(root),
     )
 

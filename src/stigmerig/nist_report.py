@@ -830,6 +830,49 @@ def _verify_git_tag_anchor(
     return True, False, f"git_tag:{clean_tag}"
 
 
+def _validate_anchor_receipt_path(repo_root: Path, raw_rel: str) -> tuple[Optional[Path], Optional[str]]:
+    """Validate repo-relative non-reparse non-sentinel anchor receipt path."""
+    from stigmerig.safe_io import has_ancestor_reparse_link, has_sentinel_ancestor, is_reparse_or_junction
+
+    norm = raw_rel.strip().replace("\\", "/")
+    parts = norm.split("/")
+    if not norm or norm.startswith("/") or ".." in parts:
+        return None, "Invalid or unsafe receipt_path in anchor"
+    if any(seg.lower() in ("restricted", "personal", "do_not_read_unless_requested.md") for seg in parts):
+        return None, "Anchor receipt_path redacted: [REDACTED_SENTINEL_PATH]"
+    rcpt_path = repo_root / norm
+    if is_reparse_or_junction(rcpt_path) or has_ancestor_reparse_link(rcpt_path, stop_root=repo_root):
+        return None, "Refusing symlink or reparse receipt_path"
+    if has_sentinel_ancestor(rcpt_path, stop_root=repo_root):
+        return None, "Anchor receipt_path guarded by sentinel: [REDACTED_SENTINEL_PATH]"
+    return rcpt_path, None
+
+
+def _verify_ed25519_receipt_anchor(
+    repo_root: Path,
+    anchor: Mapping[str, Any],
+    expected_merkle: str,
+    *,
+    rig_dir: Optional[Path] = None,
+) -> tuple[bool, bool, bool, str]:
+    """Verify an ed25519_receipt witness anchor via db_audit.verify_signed_receipt."""
+    from stigmerig.db_audit import verify_signed_receipt
+
+    rcpt_path, err = _validate_anchor_receipt_path(repo_root, str(anchor.get("receipt_path") or ""))
+    if err is not None or rcpt_path is None:
+        return False, False, False, err or "Invalid receipt_path"
+    res = verify_signed_receipt(rcpt_path, rig_dir=rig_dir or (repo_root / ".stigmerig"))
+    if not res.get("ok"):
+        return False, False, False, f"Receipt verify failed: {res.get('code')} ({res.get('message')})"
+    if anchor.get("key_id") and str(anchor["key_id"]) != str(res.get("key_id")):
+        return False, False, False, "Anchor key_id mismatch"
+    if anchor.get("entry_hash") and str(anchor["entry_hash"]) != str(res.get("entry_hash")):
+        return False, False, False, "Anchor entry_hash mismatch"
+    if str(res.get("merkle_root") or "") != expected_merkle:
+        return False, False, False, "Receipt merkle_root mismatch"
+    return True, True, True, f"ed25519_receipt:{res.get('key_id')}"
+
+
 def _verify_witness_anchor_block(
     repo_root: Path,
     anchor: Any,
@@ -837,12 +880,18 @@ def _verify_witness_anchor_block(
     *,
     require_signed: bool = False,
     expected_policy_digest: Optional[Mapping[str, Any]] = None,
+    rig_dir: Optional[Path] = None,
 ) -> tuple[bool, bool, bool, str]:
     if anchor is None:
         if require_signed:
             return False, False, False, "Signed git tag anchor required"
         return True, False, False, "unanchored_local"
-    if not isinstance(anchor, Mapping) or anchor.get("kind") != "git_tag":
+    if not isinstance(anchor, Mapping):
+        return False, False, False, f"Unsupported anchor kind: {anchor!r}"
+    anchor_kind = anchor.get("kind") or anchor.get("type")
+    if anchor_kind == "ed25519_receipt":
+        return _verify_ed25519_receipt_anchor(repo_root, anchor, expected_merkle, rig_dir=rig_dir)
+    if anchor_kind != "git_tag":
         return False, False, False, f"Unsupported anchor kind: {anchor!r}"
     ok, signed_ok, msg = _verify_git_tag_anchor(
         repo_root, anchor, expected_merkle,
@@ -898,7 +947,7 @@ def verify_audit_witness(
     exp_pd = raw_pd if isinstance(raw_pd, Mapping) else None
     ok_anc, anchor_ok, anchor_signed, anchor_msg = _verify_witness_anchor_block(
         resolved.parent, witness.get("anchor"), chain["merkle_root"],
-        require_signed=require_signed, expected_policy_digest=exp_pd,
+        require_signed=require_signed, expected_policy_digest=exp_pd, rig_dir=resolved,
     )
     if not ok_anc:
         return {"ok": False, "prefix_only": prefix_only, "anchor_verified": False, "anchor_signed": False, "message": anchor_msg}

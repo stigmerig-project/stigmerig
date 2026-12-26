@@ -38,6 +38,10 @@ def _init_rig(tmp_path: Path, name: str = "repo", *, with_traps: bool = True) ->
     rig_dir = tmp_path / name / ".stigmerig"
     rc = cli.main(["init", "--profile", "enterprise", "--path", str(rig_dir)])
     assert rc == 0
+    _cfg_p = rig_dir / "rig.json"
+    _cfg_d = json.loads(_cfg_p.read_text(encoding="utf-8"))
+    _cfg_d.setdefault("mcp", {})["roles"] = {"readonly": ["stigmerig_guide", "stigmerig_task_list", "stigmerig_task_get", "stigmerig_doctor", "stigmerig_policy_check"]}
+    _cfg_p.write_text(json.dumps(_cfg_d, indent=2), encoding="utf-8")
     if with_traps:
         (rig_dir / "traps.json").write_text('{"version": 1, "traps": []}\n', encoding="utf-8")
     return StigmeRigDB(rig_dir=rig_dir)

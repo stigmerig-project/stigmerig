@@ -34,6 +34,10 @@ def _setup_drifted_workspace(
     ws_root = tmp_path / name
     rig_dir = ws_root / ".stigmerig"
     assert cli.main(["init", "--profile", "enterprise", "--path", str(rig_dir)]) == 0
+    _cfg_p = rig_dir / "rig.json"
+    _cfg_d = json.loads(_cfg_p.read_text(encoding="utf-8"))
+    _cfg_d.setdefault("mcp", {})["roles"] = {"readonly": ["stigmerig_guide", "stigmerig_task_list", "stigmerig_task_get", "stigmerig_doctor", "stigmerig_policy_check"]}
+    _cfg_p.write_text(json.dumps(_cfg_d, indent=2), encoding="utf-8")
     (rig_dir / "traps.json").write_text('{"version": 1, "traps": []}\n', encoding="utf-8")
 
     monkeypatch.setattr(skills_installer, "_package_version", lambda: "0.3.3")

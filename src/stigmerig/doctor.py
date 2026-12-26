@@ -217,6 +217,14 @@ def _check_policy_and_hygiene(rig_dir: Path, q_probe: Optional[Dict[str, Any]] =
         issues.append({"level": item["level"], "code": item["code"], "msg": item["message"], "fix": f"stigmerig --rig-dir {quoted_rig} policy check --json"})
     s = res["summary"]
     budget_state = _eval_doctor_budget_state(rig_dir, bool(s["budgets_configured"]), issues, q_probe)
+    rbac_ok = bool(s["mcp_rbac_configured"])
+    if not rbac_ok:
+        issues.append({
+            "level": "WARN",
+            "code": "MCP_ROLES_UNSET_READONLY",
+            "msg": "mcp.roles is unset; MCP defaults to fail-closed readonly",
+            "fix": f"stigmerig --rig-dir {quoted_rig} policy diff --profile team",
+        })
     traps_ok = bool(s["traps_configured"])
     if not traps_ok:
         issues.append({"level": "WARN", "code": "no_traps", "msg": "No trap registry configured", "fix": f"stigmerig --rig-dir {quoted_rig} traps seed --pack python"})
@@ -227,7 +235,7 @@ def _check_policy_and_hygiene(rig_dir: Path, q_probe: Optional[Dict[str, Any]] =
         "teams_configured": bool(s["teams_configured"]),
         "budgets_configured": bool(s["budgets_configured"]),
         "budget_status": budget_state,
-        "mcp_rbac_configured": bool(s["mcp_rbac_configured"]),
+        "mcp_rbac_configured": rbac_ok,
         "traps_configured": traps_ok,
         "issues": issues,
     }

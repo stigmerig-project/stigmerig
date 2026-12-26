@@ -214,17 +214,235 @@ def reset_persistent_queue_conn(rig: Any, log_fn: Any) -> None:
             log_fn("db.queue_conn_reset_close", exc)
 
 
+RECEIPT_PREIMAGE_PREFIX: bytes = b"STIGMERIG-RECEIPT-V1\x00"
+
+
+class NativeRequiredError(RuntimeError):
+    """Raised when an operation requires the native _stigmerig_rust extension."""
+
+    def __init__(self, code: str = "ED25519_NATIVE_REQUIRED", message: str = "") -> None:
+        super().__init__(message or f"Native extension required: {code}")
+        self.code = code
+
+
+def _load_rust_receipt_module() -> Any:
+    """Return _stigmerig_rust module when Ed25519 receipt exports exist, else None."""
+    try:
+        from stigmerig import _stigmerig_rust as rust_mod  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    if hasattr(rust_mod, "sign_receipt_json") and hasattr(rust_mod, "verify_receipt_json"):
+        return rust_mod
+    return None
+
+
+def _has_forbidden_receipt_value(payload: Any) -> bool:
+    """Reject non-object payloads or values other than str/int (no floats, bools, lists, dicts)."""
+    if not isinstance(payload, Mapping):
+        return True
+    for val in payload.values():
+        if isinstance(val, bool) or not isinstance(val, (str, int)):
+            return True
+    return False
+
+
+def _compute_merkle_root_from_hashes(hashes: Sequence[str]) -> str:
+    if not hashes:
+        return GENESIS_HASH
+    level = list(hashes)
+    while len(level) > 1:
+        if len(level) % 2 == 1:
+            level.append(level[-1])
+        next_level: list[str] = []
+        for idx in range(0, len(level), 2):
+            raw = f"{level[idx]}:{level[idx + 1]}".encode("utf-8")
+            next_level.append(hashlib.sha256(raw).hexdigest())
+        level = next_level
+    return level[0]
+
+
+def load_trusted_receipt_keys(rig_dir: Path) -> Dict[str, str]:
+    """Load receipts.trusted_public_keys from <rig_dir>/rig.json using safe non-link reads."""
+    from stigmerig.safe_io import read_regular_nonlink_json
+
+    rig_json = Path(rig_dir) / "rig.json"
+    if not rig_json.is_file():
+        return {}
+    data = read_regular_nonlink_json(rig_json, stop_root=Path(rig_dir).parent)
+    rcpt_cfg = data.get("receipts")
+    if not isinstance(rcpt_cfg, Mapping):
+        return {}
+    raw_keys = rcpt_cfg.get("trusted_public_keys")
+    if not isinstance(raw_keys, Mapping):
+        return {}
+    return {str(k): str(v) for k, v in raw_keys.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def _read_audit_entry_for_receipt(rig_dir: Path, entry_id: int) -> Dict[str, Any]:
+    """Fetch a single audit_log row and Merkle root read-only without mutating audit.db."""
+    from stigmerig.db_helpers import open_sqlite_readonly
+
+    audit_db = Path(rig_dir) / "audit.db"
+    conn = open_sqlite_readonly(audit_db, rig_dir=Path(rig_dir))
+    try:
+        rows = conn.execute("SELECT id, timestamp, task_id, action, agent, verification_status, entry_hash FROM audit_log ORDER BY id ASC").fetchall()
+    finally:
+        conn.close()
+    target = next((r for r in rows if int(r["id"]) == int(entry_id)), None)
+    if target is None:
+        raise ValueError(f"Audit entry id={entry_id} not found")
+    merkle = _compute_merkle_root_from_hashes([str(r["entry_hash"]) for r in rows])
+    return {
+        "action": str(target["action"]),
+        "entry_hash": str(target["entry_hash"]),
+        "entry_id": int(target["id"]),
+        "merkle_root": merkle,
+        "rig_path": str(Path(rig_dir).name),
+        "task_id": str(target["task_id"]),
+        "timestamp": str(target["timestamp"]),
+    }
+
+
+def export_signed_receipt(
+    rig_dir: Path,
+    entry_id: int,
+    out_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Sign a detached receipt via _stigmerig_rust (key seed never enters Python)."""
+    import json
+    from stigmerig.safe_io import atomic_write_text
+
+    rust_mod = _load_rust_receipt_module()
+    if rust_mod is None:
+        raise NativeRequiredError("ED25519_NATIVE_REQUIRED", "Ed25519 receipt signing requires native _stigmerig_rust")
+    fields = _read_audit_entry_for_receipt(Path(rig_dir), int(entry_id))
+    signed_json = rust_mod.sign_receipt_json(json.dumps(fields))
+    envelope: Dict[str, Any] = json.loads(signed_json)
+    dest = Path(out_path) if out_path is not None else (Path(rig_dir) / "receipts" / f"{int(entry_id)}.receipt.json")
+    atomic_write_text(dest, json.dumps(envelope, indent=2) + "\n")
+    return envelope
+
+
+def _verify_receipt_python_fallback(
+    envelope: Mapping[str, Any],
+    trusted_map: Mapping[str, str],
+) -> Dict[str, Any]:
+    """Pure-Python Option 1b RFC 8032 verifier fallback when native wheel is absent."""
+    import base64
+    import hmac
+    import json
+    from stigmerig.ed25519_verify import verify_ed25519_strict
+
+    if envelope.get("schema_version") != 1:
+        return {"ok": False, "code": "RECEIPT_BAD_SCHEMA", "key_id": "", "message": "unsupported schema_version"}
+    key_id = envelope.get("key_id")
+    pub_b64 = envelope.get("public_key_b64")
+    sig_b64 = envelope.get("signature")
+    payload = envelope.get("payload")
+    if not all(isinstance(x, str) for x in (key_id, pub_b64, sig_b64)):
+        return {"ok": False, "code": "RECEIPT_MALFORMED", "key_id": str(key_id or ""), "message": "missing fields"}
+    if _has_forbidden_receipt_value(payload):
+        return {"ok": False, "code": "RECEIPT_INVALID_PAYLOAD", "key_id": str(key_id), "message": "invalid payload or float"}
+    try:
+        pub_bytes = base64.b64decode(str(pub_b64), validate=True)
+        sig_bytes = base64.b64decode(str(sig_b64), validate=True)
+    except ValueError:
+        return {"ok": False, "code": "RECEIPT_BAD_KEY", "key_id": str(key_id), "message": "invalid base64"}
+    if len(pub_bytes) != 32:
+        return {"ok": False, "code": "RECEIPT_BAD_KEY", "key_id": str(key_id), "message": "public key must be 32 bytes"}
+    computed_id = hashlib.sha256(pub_bytes).hexdigest()[:16]
+    if not hmac.compare_digest(computed_id, str(key_id)):
+        return {"ok": False, "code": "RECEIPT_KEY_ID_MISMATCH", "key_id": str(key_id), "message": "key_id mismatch"}
+    trusted_b64 = trusted_map.get(str(key_id))
+    if not isinstance(trusted_b64, str):
+        return {"ok": False, "code": "RECEIPT_UNTRUSTED_KEY", "key_id": str(key_id), "message": "receipt key_id is not trusted"}
+    try:
+        trusted_bytes = base64.b64decode(trusted_b64, validate=True)
+    except ValueError:
+        return {"ok": False, "code": "RECEIPT_UNTRUSTED_KEY", "key_id": str(key_id), "message": "malformed trusted key"}
+    if not hmac.compare_digest(pub_bytes, trusted_bytes):
+        return {"ok": False, "code": "RECEIPT_UNTRUSTED_KEY", "key_id": str(key_id), "message": "public key mismatch"}
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    if not verify_ed25519_strict(pub_bytes, RECEIPT_PREIMAGE_PREFIX + canonical, sig_bytes):
+        return {"ok": False, "code": "RECEIPT_BAD_SIGNATURE", "key_id": str(key_id), "message": "Ed25519 verify failed"}
+    return {
+        "ok": True,
+        "code": "OK",
+        "key_id": str(key_id),
+        "entry_id": payload.get("entry_id"),
+        "entry_hash": payload.get("entry_hash"),
+        "merkle_root": payload.get("merkle_root"),
+        "message": "Receipt verified (python fallback)",
+    }
+
+
+def _resolve_trusted_map(
+    rig_dir: Optional[Path],
+    trusted_keys: Optional[Mapping[str, str]],
+    public_key_b64: Optional[str],
+) -> Dict[str, str]:
+    import base64
+
+    if public_key_b64 is not None:
+        try:
+            pub_bytes = base64.b64decode(public_key_b64, validate=True)
+        except ValueError:
+            return {}
+        if len(pub_bytes) != 32:
+            return {}
+        return {hashlib.sha256(pub_bytes).hexdigest()[:16]: public_key_b64}
+    if trusted_keys is not None:
+        return {str(k): str(v) for k, v in trusted_keys.items()}
+    if rig_dir is not None:
+        return load_trusted_receipt_keys(Path(rig_dir))
+    return {}
+
+
+def verify_signed_receipt(
+    receipt_path: Path,
+    *,
+    rig_dir: Optional[Path] = None,
+    trusted_keys: Optional[Mapping[str, str]] = None,
+    public_key_b64: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Verify a detached signed receipt via _stigmerig_rust or pure-Python RFC 8032 fallback."""
+    import json
+    from stigmerig.safe_io import read_regular_nonlink_text
+
+    try:
+        raw_text = read_regular_nonlink_text(Path(receipt_path), max_bytes=1_048_576, errors="strict")
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "code": "RECEIPT_UNREADABLE", "key_id": "", "message": str(exc)}
+    trusted_map = _resolve_trusted_map(rig_dir, trusted_keys, public_key_b64)
+    rust_mod = _load_rust_receipt_module()
+    if rust_mod is not None:
+        res_json = rust_mod.verify_receipt_json(raw_text, json.dumps(trusted_map))
+        return dict(json.loads(res_json))
+    try:
+        envelope = json.loads(raw_text)
+    except (ValueError, RecursionError):
+        return {"ok": False, "code": "RECEIPT_MALFORMED", "key_id": "", "message": "invalid receipt JSON"}
+    if not isinstance(envelope, Mapping):
+        return {"ok": False, "code": "RECEIPT_MALFORMED", "key_id": "", "message": "receipt must be object"}
+    return _verify_receipt_python_fallback(envelope, trusted_map)
+
+
 __all__ = [
     "ALLOWED_MMAP_SCHEMAS",
     "AuditEntryHeader",
     "GENESIS_HASH",
+    "NativeRequiredError",
+    "RECEIPT_PREIMAGE_PREFIX",
     "apply_mmap_pragma",
     "compute_entry_hash",
     "compute_payload_hash",
+    "export_signed_receipt",
     "get_persistent_queue_conn",
     "latest_task_audit_hash",
     "load_rig_config_cached",
+    "load_trusted_receipt_keys",
     "open_wal_sqlite",
     "reset_persistent_queue_conn",
     "verify_audit_chain_conn",
+    "verify_signed_receipt",
 ]

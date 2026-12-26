@@ -62,6 +62,7 @@ _EXTRA_TOP_KEYS: frozenset[str] = frozenset({
     "versioning",
     "ci",
     "policy_tier",
+    "receipts",
 })
 _SECTION_ALLOWED_KEYS: Mapping[str, frozenset[str]] = {
     "traps": frozenset({"registry_path"}),
@@ -80,6 +81,7 @@ _SECTION_ALLOWED_KEYS: Mapping[str, frozenset[str]] = {
         "provider", "repo", "require_remote", "required_workflows",
         "require_clean_tree", "digest_max_bytes",
     }),
+    "receipts": frozenset({"trusted_public_keys"}),
 }
 _VERIFY_ARCHETYPES: frozenset[str] = frozenset({"unit_tester", "prose_auditor", "policy_gatekeeper", "security_reviewer"})
 

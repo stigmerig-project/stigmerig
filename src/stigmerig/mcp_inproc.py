@@ -450,49 +450,202 @@ def _make_telem_handler(name: str) -> Callable[[Mapping[str, Any], Any, Path, st
     return lambda a, r, _rp, _sid: _inproc_telemetry(name, a, r)
 
 
-_STATELESS_INPROC_HANDLERS: dict[str, Callable[[Mapping[str, Any], Path], tuple[int, str]]] = {
-    "stigmerig_guide": _inproc_guide,
-    "stigmerig_plan_phases": _inproc_plan_phases,
-    "stigmerig_doctor": _inproc_doctor,
-    "stigmerig_policy_check": lambda a, rp: _inproc_policy("stigmerig_policy_check", a, rp),
-    "stigmerig_policy_diff": lambda a, rp: _inproc_policy("stigmerig_policy_diff", a, rp),
-    "stigmerig_nist_report": _inproc_nist_report,
-    "stigmerig_telemetry_bundle": _inproc_telemetry_bundle,
-    "stigmerig_telemetry_rbac": _inproc_telemetry_rbac,
+_ACTOR_FIELDS_BY_TOOL: dict[str, tuple[str, ...]] = {
+    "stigmerig_task_create": ("author",),
+    "stigmerig_task_claim": ("agent",),
+    "stigmerig_task_review": ("agent",),
+    "stigmerig_task_approve": ("verifier",),
+    "stigmerig_task_done": ("agent", "verifier"),
+    "stigmerig_task_fail": ("agent",),
+    "stigmerig_task_cancel": ("agent",),
+    "stigmerig_task_defer": ("agent",),
+    "stigmerig_audit_log": ("agent",),
+    "stigmerig_plan_advance": ("author",),
+}
+_PATH_ARG_KEYS: frozenset[str] = frozenset({
+    "plan", "witness", "verify_bundle", "verify_manifest", "registry", "baseline", "file",
+})
+_LIST_PATH_ARG_KEYS: frozenset[str] = frozenset({"evidence", "touched", "paths"})
+
+
+def _guard_inproc_arg_paths(arguments: Mapping[str, Any], resolved_rig: Path, config: Optional[Any]) -> None:
+    if config is None:
+        return
+    from stigmerig.mcp_guard import resolve_safe_repo_path
+
+    base_dir = resolved_rig.parent
+    for key in _PATH_ARG_KEYS:
+        val = arguments.get(key)
+        if isinstance(val, str):
+            resolve_safe_repo_path(config, val, base_dir=base_dir)
+    for key in _LIST_PATH_ARG_KEYS:
+        val = arguments.get(key)
+        if isinstance(val, str):
+            resolve_safe_repo_path(config, val, base_dir=base_dir)
+        elif isinstance(val, list):
+            for item in val:
+                if isinstance(item, str):
+                    resolve_safe_repo_path(config, item, base_dir=base_dir)
+
+
+def _apply_bound_actor_fields(
+    bound: dict[str, Any],
+    fields: tuple[str, ...],
+    env_actor: str,
+    role: Optional[str],
+    session_id: str,
+) -> str:
+    from stigmerig.mcp_guard import McpPermissionError
+
+    if env_actor:
+        for fld in fields:
+            submitted = bound.get(fld)
+            if isinstance(submitted, str) and submitted.strip() and submitted.strip() != env_actor:
+                raise McpPermissionError(
+                    f"Actor '{submitted}' does not match STIGMERIG_MCP_ACTOR '{env_actor}'",
+                    code="actor_mismatch",
+                )
+            bound[fld] = env_actor
+        return env_actor
+    clean_role = (role or "readonly").strip() or "readonly"
+    syn_actor = f"mcp:{clean_role}:{session_id}"
+    for fld in fields:
+        bound[fld] = syn_actor
+    return syn_actor
+
+
+def _enforce_inproc_anti_self_approval(rig: Any, task_id: Any, effective_verifier: str) -> None:
+    if rig is None or not task_id:
+        return
+    task = rig.get_task(task_id)
+    if not task:
+        return
+    from stigmerig.db_helpers import _extract_agent_principal
+    from stigmerig.mcp_guard import McpPermissionError
+
+    v_prin = _extract_agent_principal(effective_verifier)
+    for owner_key in ("author", "claimed_by"):
+        owner = str(task.get(owner_key) or "").strip()
+        if owner and (owner.casefold() == effective_verifier.casefold() or (v_prin and _extract_agent_principal(owner) == v_prin)):
+            raise McpPermissionError(
+                f"Self-approval denied for '{effective_verifier}' on task '{task_id}'",
+                code="self_approval_denied",
+            )
+
+
+def _bind_inproc_actor(
+    tool_name: str,
+    arguments: Mapping[str, Any],
+    rig: Any,
+    session_id: str,
+    *,
+    config: Optional[Any],
+    role: Optional[str],
+) -> Mapping[str, Any]:
+    import os
+
+    fields = _ACTOR_FIELDS_BY_TOOL.get(tool_name)
+    if not fields:
+        return arguments
+    env_actor = (os.environ.get("STIGMERIG_MCP_ACTOR") or "").strip()
+    if not env_actor and config is None and role is None:
+        return arguments
+    bound = dict(arguments)
+    effective_verifier = _apply_bound_actor_fields(bound, fields, env_actor, role, session_id)
+    if tool_name in ("stigmerig_task_approve", "stigmerig_task_done"):
+        _enforce_inproc_anti_self_approval(rig, bound.get("id"), effective_verifier)
+    return bound
+
+
+def _wrap_rig_handler(
+    tool_name: str,
+    fn: Callable[[Mapping[str, Any], Any, Path, str], tuple[int, str]],
+) -> Callable[..., tuple[int, str]]:
+    def _wrapped(
+        arguments: Mapping[str, Any],
+        rig: Any,
+        resolved_rig: Path,
+        session_id: str,
+        *,
+        config: Optional[Any] = None,
+        role: Optional[str] = None,
+    ) -> tuple[int, str]:
+        _guard_inproc_arg_paths(arguments, resolved_rig, config)
+        bound = _bind_inproc_actor(tool_name, arguments, rig, session_id, config=config, role=role)
+        return fn(bound, rig, resolved_rig, session_id)
+
+    return _wrapped
+
+
+def _wrap_stateless_handler(
+    fn: Callable[[Mapping[str, Any], Path], tuple[int, str]],
+) -> Callable[..., tuple[int, str]]:
+    def _wrapped(
+        arguments: Mapping[str, Any],
+        resolved_rig: Path,
+        *,
+        config: Optional[Any] = None,
+        role: Optional[str] = None,
+    ) -> tuple[int, str]:
+        _ = role
+        _guard_inproc_arg_paths(arguments, resolved_rig, config)
+        return fn(arguments, resolved_rig)
+
+    return _wrapped
+
+
+_STATELESS_INPROC_HANDLERS: dict[str, Callable[..., tuple[int, str]]] = {
+    name: _wrap_stateless_handler(fn)
+    for name, fn in {
+        "stigmerig_guide": _inproc_guide,
+        "stigmerig_plan_phases": _inproc_plan_phases,
+        "stigmerig_doctor": _inproc_doctor,
+        "stigmerig_policy_check": lambda a, rp: _inproc_policy("stigmerig_policy_check", a, rp),
+        "stigmerig_policy_diff": lambda a, rp: _inproc_policy("stigmerig_policy_diff", a, rp),
+        "stigmerig_nist_report": _inproc_nist_report,
+        "stigmerig_telemetry_bundle": _inproc_telemetry_bundle,
+        "stigmerig_telemetry_rbac": _inproc_telemetry_rbac,
+    }.items()
 }
 
-_RIG_INPROC_HANDLERS: dict[str, Callable[[Mapping[str, Any], Any, Path, str], tuple[int, str]]] = {
-    "stigmerig_plan_advance": _h_plan_advance,
-    "stigmerig_task_create": _h_task_create,
-    "stigmerig_task_list": _h_task_list,
-    "stigmerig_task_get": _h_task_get,
-    "stigmerig_task_claim": _h_task_claim,
-    "stigmerig_task_review": _make_review_handler("stigmerig_task_review"),
-    "stigmerig_task_approve": _make_review_handler("stigmerig_task_approve"),
-    "stigmerig_task_done": _make_review_handler("stigmerig_task_done"),
-    "stigmerig_task_fail": _h_task_fail,
-    "stigmerig_task_cancel": _h_task_cancel,
-    "stigmerig_task_defer": _h_task_defer,
-    "stigmerig_audit_log": _h_audit_log,
-    "stigmerig_audit_summary": _h_audit_summary,
-    "stigmerig_audit_verify": _h_audit_verify,
-    "stigmerig_board_sync": _h_board_sync,
-    "stigmerig_telemetry_budget": _make_telem_handler("stigmerig_telemetry_budget"),
-    "stigmerig_telemetry_otel": _make_telem_handler("stigmerig_telemetry_otel"),
-    "stigmerig_telemetry_bands": _make_telem_handler("stigmerig_telemetry_bands"),
-    "stigmerig_telemetry_metrics": _make_telem_handler("stigmerig_telemetry_metrics"),
-    "stigmerig_telemetry_friction": _make_telem_handler("stigmerig_telemetry_friction"),
+_RIG_INPROC_HANDLERS: dict[str, Callable[..., tuple[int, str]]] = {
+    name: _wrap_rig_handler(name, fn)
+    for name, fn in {
+        "stigmerig_plan_advance": _h_plan_advance,
+        "stigmerig_task_create": _h_task_create,
+        "stigmerig_task_list": _h_task_list,
+        "stigmerig_task_get": _h_task_get,
+        "stigmerig_task_claim": _h_task_claim,
+        "stigmerig_task_review": _make_review_handler("stigmerig_task_review"),
+        "stigmerig_task_approve": _make_review_handler("stigmerig_task_approve"),
+        "stigmerig_task_done": _make_review_handler("stigmerig_task_done"),
+        "stigmerig_task_fail": _h_task_fail,
+        "stigmerig_task_cancel": _h_task_cancel,
+        "stigmerig_task_defer": _h_task_defer,
+        "stigmerig_audit_log": _h_audit_log,
+        "stigmerig_audit_summary": _h_audit_summary,
+        "stigmerig_audit_verify": _h_audit_verify,
+        "stigmerig_board_sync": _h_board_sync,
+        "stigmerig_telemetry_budget": _make_telem_handler("stigmerig_telemetry_budget"),
+        "stigmerig_telemetry_otel": _make_telem_handler("stigmerig_telemetry_otel"),
+        "stigmerig_telemetry_bands": _make_telem_handler("stigmerig_telemetry_bands"),
+        "stigmerig_telemetry_metrics": _make_telem_handler("stigmerig_telemetry_metrics"),
+        "stigmerig_telemetry_friction": _make_telem_handler("stigmerig_telemetry_friction"),
+    }.items()
 }
 
-_NATIVE_INPROC_HANDLERS: dict[str, Callable[[Mapping[str, Any], Any, Path, str], tuple[int, str]]] = {
-    "stigmerig_escalation_check": _n_escalation_check,
-    "stigmerig_health_diff": _n_health_diff,
-    "stigmerig_needs_you": _n_needs_you,
-    "stigmerig_press": _n_press,
-    "stigmerig_pushback_check": _n_pushback_check,
-    "stigmerig_secrets_scan": _n_secrets_scan,
-    "stigmerig_traps_scan": _n_traps_scan,
-    "stigmerig_traps_verify_receipt": _n_traps_verify_receipt,
+_NATIVE_INPROC_HANDLERS: dict[str, Callable[..., tuple[int, str]]] = {
+    name: _wrap_rig_handler(name, fn)
+    for name, fn in {
+        "stigmerig_escalation_check": _n_escalation_check,
+        "stigmerig_health_diff": _n_health_diff,
+        "stigmerig_needs_you": _n_needs_you,
+        "stigmerig_press": _n_press,
+        "stigmerig_pushback_check": _n_pushback_check,
+        "stigmerig_secrets_scan": _n_secrets_scan,
+        "stigmerig_traps_scan": _n_traps_scan,
+        "stigmerig_traps_verify_receipt": _n_traps_verify_receipt,
+    }.items()
 }
 
 _NATIVE_NEEDS_RIG: frozenset[str] = frozenset({

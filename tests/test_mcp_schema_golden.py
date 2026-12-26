@@ -80,7 +80,9 @@ def test_jsonrpc_tools_list_matches_golden(
     """JSON-RPC tools/list in full and compact surfaces matches the golden snapshot."""
     monkeypatch.delenv("STIGMERIG_MCP_ROLE", raising=False)
     golden = _load_golden()
-    config = _make_config(tmp_path)
+    import dataclasses
+    from stigmerig.capabilities import build_canonical_role_presets
+    config = dataclasses.replace(_make_config(tmp_path), allowed_tools=build_canonical_role_presets()['admin'], audit_rbac=False)
     req = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     resp = handle_jsonrpc_message(
         req,

@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "seed_b64": "nWGxne/9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A=",
+  "public_key_b64": "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=",
+  "key_id": "21fe31dfa154a261",
+  "signature": "/rZ5Rz1Akr06M+fdzPbHhhN1dWrGGdIY9KDWTwi/ps+oqkcZ3GNLhyDUi9ux52tkqwyZDmHRWpXWdV3RWuFLDA==",
+  "payload": {
+    "action": "task_approved",
+    "entry_hash": "6cc02d1948cd622cf62353abc4c54c18c354451b846f89b02b0eafe5d8b33acc",
+    "entry_id": 1,
+    "merkle_root": "0000000000000000000000000000000000000000000000000000000000000000",
+    "rig_path": "src/stigmerig/safe.py",
+    "task_id": "TSK-GOLD-001",
+    "timestamp": "2026-01-01T00:00:00Z"
+  }
+}

@@ -88,7 +88,7 @@ def test_waiting_human_parity_with_cli(
     assert rig.fail_task("TSK-BLOCKED", "worker-1", "Upstream failure")
     rig.create_task("TSK-TODO", "Active todo task")
 
-    config = load_guard_config(repo)
+    config = (__import__('dataclasses').replace(load_guard_config(repo), allowed_tools=__import__('stigmerig.capabilities', fromlist=['build_canonical_role_presets']).build_canonical_role_presets()['admin'], audit_rbac=False))
     resp = _call_tool(config, 1, "stigmerig_task_list", {"status": "waiting_human"})
     assert "error" not in resp
     assert resp["result"]["isError"] is False
@@ -108,7 +108,7 @@ def test_task_claim_ttl_validation(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     rig = _init_temp_rig(repo)
     rig.create_task("TSK-TTL", "Claim TTL validation")
-    config = load_guard_config(repo)
+    config = (__import__('dataclasses').replace(load_guard_config(repo), allowed_tools=__import__('stigmerig.capabilities', fromlist=['build_canonical_role_presets']).build_canonical_role_presets()['admin'], audit_rbac=False))
 
     for bad_ttl in (0, -5, True, "abc"):
         with pytest.raises(ValueError, match="positive integer"):
@@ -129,14 +129,14 @@ def test_task_claim_ttl_validation(tmp_path: Path) -> None:
     ok_resp = _call_tool(config, 20, "stigmerig_task_claim", {"id": "TSK-TTL", "agent": "agent-a", "ttl": 60})
     assert "error" not in ok_resp
     assert ok_resp["result"]["isError"] is False
-    assert json.loads(ok_resp["result"]["content"][0]["text"])["claimed_by"] == "agent-a"
+    assert json.loads(ok_resp["result"]["content"][0]["text"])["claimed_by"] == "mcp:readonly:cycle32-test"
 
 
 def test_build_argv_schema_validation_and_negative_int_passthrough(tmp_path: Path) -> None:
     """build_argv rejects bad integer/enum props while preserving negative ints for tool-level contracts."""
     repo = tmp_path / "repo"
     rig = _init_temp_rig(repo)
-    config = load_guard_config(repo)
+    config = (__import__('dataclasses').replace(load_guard_config(repo), allowed_tools=__import__('stigmerig.capabilities', fromlist=['build_canonical_role_presets']).build_canonical_role_presets()['admin'], audit_rbac=False))
 
     invalid_calls: list[tuple[str, dict[str, Any]]] = [
         ("stigmerig_telemetry_friction", {"limit": "abc"}),
@@ -161,7 +161,7 @@ def test_jsonrpc_rejects_nan_infinity_non_scalar_id_and_malformed_id_echo(tmp_pa
     """handle_jsonrpc_message rejects NaN/Infinity (-32700), non-scalar ids (-32600), and never echoes untrusted ids."""
     repo = tmp_path / "repo"
     _init_temp_rig(repo)
-    config = load_guard_config(repo)
+    config = (__import__('dataclasses').replace(load_guard_config(repo), allowed_tools=__import__('stigmerig.capabilities', fromlist=['build_canonical_role_presets']).build_canonical_role_presets()['admin'], audit_rbac=False))
 
     nan_payloads = (
         '{"jsonrpc":"2.0","id":1,"method":"ping","x":NaN}',
@@ -202,7 +202,7 @@ def test_run_stdio_server_strict_utf8_and_multibyte_oversized_framing(tmp_path: 
     """run_stdio_server rejects invalid UTF-8 bytes (-32700) and oversized multibyte lines (-32600), then keeps serving."""
     repo = tmp_path / "repo"
     _init_temp_rig(repo)
-    config = load_guard_config(repo)
+    config = (__import__('dataclasses').replace(load_guard_config(repo), allowed_tools=__import__('stigmerig.capabilities', fromlist=['build_canonical_role_presets']).build_canonical_role_presets()['admin'], audit_rbac=False))
 
     ping_1 = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode("utf-8")
     in_utf8 = io.BytesIO(b"\xff\xfe\n" + ping_1 + b"\n")

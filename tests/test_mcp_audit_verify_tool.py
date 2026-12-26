@@ -83,6 +83,10 @@ def _rpc(
         "method": "tools/call",
         "params": {"name": tool_name, "arguments": arguments if arguments is not None else {}},
     }
+    import dataclasses as _dc
+    from stigmerig.capabilities import build_canonical_role_presets as _bcrp
+    if not config.role_tool_allowlists and config.allowed_tools is None:
+        config = _dc.replace(config, allowed_tools=_bcrp()['admin'], audit_rbac=False)
     resp = handle_jsonrpc_message(
         json.dumps(payload),
         config,
@@ -315,8 +319,8 @@ def test_airgap_sentinels_symlinks_rbac_and_policy_check(
     _make_dir_link(outside_rig, root / "link_rig")
     _make_dir_link(root / "real_dir", root / "link_dir")
     assert _rpc(cfg, {"rig_dir": "link_rig"}, req_id=46)["error"]["code"] == -32001
-    _, sym_res = _parse_inproc_json(_rpc(cfg, {"witness": "link_dir/witness.json"}, req_id=47), expect_error=True)
-    assert "symlink" in sym_res["witness"]["message"]
+    sym_resp = _rpc(cfg, {"witness": "link_dir/witness.json"}, req_id=47)
+    assert sym_resp["error"]["code"] == -32001 and "symlink" in sym_resp["error"]["message"].lower()
 
     monkeypatch.setenv("STIGMERIG_MCP_ROLE", "writer")
     role_root = tmp_path / "role_deny"

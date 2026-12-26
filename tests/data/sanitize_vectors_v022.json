@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "vectors": [
+    {"id": "SAN-01", "input": "ok\u0000end", "expected": "okend"},
+    {"id": "SAN-02", "input": "\u001b]0;evil\u0007ok", "expected": "ok"},
+    {"id": "SAN-03", "input": "\u001b[31mred\u001b[0m", "expected": "red"},
+    {"id": "SAN-04", "input": "a\u001b[31;2", "expected": "a"},
+    {"id": "SAN-05", "input": "a\u001bPpayload\u001b\\b", "expected": "ab"},
+    {"id": "SAN-06", "input": "a\u001bXsos\u001b\\b", "expected": "ab"},
+    {"id": "SAN-07", "input": "a\u001b^pm\u001b\\b", "expected": "ab"},
+    {"id": "SAN-08", "input": "a\u001b_apc\u001b\\b", "expected": "ab"},
+    {"id": "SAN-09", "input": "a\u001b=b\u001b(Bc", "expected": "abc"},
+    {"id": "SAN-10", "input": "a\u009b1;32mb", "expected": "ab"},
+    {"id": "SAN-11", "input": "a\u009dtitle\u009cb", "expected": "ab"},
+    {"id": "SAN-12", "input": "a\u0090dcs\u009cb", "expected": "ab"},
+    {"id": "SAN-13", "input": "a\u0098sos\u009cb", "expected": "ab"},
+    {"id": "SAN-14", "input": "a\u009epm\u009cb", "expected": "ab"},
+    {"id": "SAN-15", "input": "a\u009fapc\u009cb", "expected": "ab"},
+    {"id": "SAN-16", "input": "ok\u200b\u200c\u200d\ufeff!", "expected": "ok!"},
+    {"id": "SAN-17", "input": "tag\udb40\udc01\udb40\udc41\udb40\udc7fend", "expected": "tagend"},
+    {"id": "SAN-18", "input": "bi\u202edi\u2066iso\u2069\u061c!", "expected": "bidiiso!"},
+    {"id": "SAN-19", "input": "line1\n\r\tline2", "expected": "line1 line2"},
+    {"id": "SAN-20", "input": "a\u2028b\u2029c", "expected": "a b c"},
+    {"id": "SAN-21", "input": "trail\u001b", "expected": "trail"},
+    {"id": "SAN-22", "input": "  spaced  ", "expected": "spaced"},
+    {"id": "SAN-23", "input": "\u0000\u0000\u0000", "expected": ""},
+    {"id": "SAN-24", "input": "a\u001b[1;2;3;4", "expected": "a"}
+  ]
+}

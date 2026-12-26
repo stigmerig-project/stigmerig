@@ -65,18 +65,88 @@ pub fn is_self_approval(actor: &str, verifier: &str) -> bool {
     !pa.is_empty() && pa == pv
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_once(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0_usize;
+    while let Some(&b) = bytes.get(idx) {
+        if b == b'%' {
+            if let (Some(&hi), Some(&lo)) = (bytes.get(idx + 1), bytes.get(idx + 2)) {
+                if let (Some(h), Some(l)) = (hex_nibble(hi), hex_nibble(lo)) {
+                    out.push((h << 4) | l);
+                    idx += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(b);
+        idx += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn has_sensitive_segment(norm_path: &str) -> bool {
+    let lower = norm_path.to_ascii_lowercase();
+    for raw_seg in lower.replace(['\\', '\0'], "/").split('/') {
+        let seg = raw_seg.trim().trim_end_matches('.');
+        if matches!(seg, "restricted" | "personal" | "do_not_read_unless_requested.md") {
+            return true;
+        }
+    }
+    false
+}
+
 /// Redact sensitive path segments matching personal or restricted sentinels.
+///
+/// Applies bounded 2-pass percent-decoding to catch `%2f`, `%252f`, `%5c`, bare names, and `..` traversal.
 #[must_use]
 pub fn redact_sentinel_path(path: &str) -> String {
-    let norm = path.replace('\\', "/");
-    let lower = norm.to_ascii_lowercase();
-    let sensitive = lower.contains("/restricted/")
-        || lower.starts_with("restricted/")
-        || lower.contains("/personal/")
-        || lower.starts_with("personal/");
-    if sensitive {
+    if has_sensitive_segment(path) {
+        return "[REDACTED_SENTINEL_PATH]".to_string();
+    }
+    let pass1 = percent_decode_once(path);
+    if has_sensitive_segment(&pass1) {
+        return "[REDACTED_SENTINEL_PATH]".to_string();
+    }
+    let pass2 = percent_decode_once(&pass1);
+    if has_sensitive_segment(&pass2) {
         "[REDACTED_SENTINEL_PATH]".to_string()
     } else {
         path.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_bare_percent_encoded_and_traversal_sentinels() {
+        for case in [
+            "Restricted",
+            "personal",
+            "./Restricted",
+            "foo/../restricted",
+            "restricted/../safe.py",
+            "foo%2fRestricted%2fsecret.md",
+            "foo%252fPersonal%252fnotes.txt",
+            "a%255c..%255crestricted%255cx",
+            "vault/DO_NOT_READ_UNLESS_REQUESTED.md",
+            "vault%252fdo_not_read_unless_requested.md",
+            "Restricted./secret.md",
+        ] {
+            assert_eq!(redact_sentinel_path(case), "[REDACTED_SENTINEL_PATH]", "case={case}");
+        }
+        assert_eq!(redact_sentinel_path("src/stigmerig/safe.py"), "src/stigmerig/safe.py");
+        assert_eq!(redact_sentinel_path("docs/personalization.md"), "docs/personalization.md");
     }
 }

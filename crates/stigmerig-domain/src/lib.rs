@@ -4,6 +4,7 @@ pub mod clock;
 pub mod errors;
 pub mod hash;
 pub mod models;
+pub mod receipts;
 pub mod sanitize;
 pub mod security;
 pub mod state;
@@ -12,6 +13,7 @@ pub use clock::{format_unix_utc_iso, Clock};
 pub use errors::StigmerigError;
 pub use hash::{compute_audit_merkle_root, compute_entry_hash, is_sha256_hex, sha256_hex, GENESIS_HASH};
 pub use models::{AuditEntryHeader, AuditVerifyResult, TaskRecord, TaskStatus, TaskSummary};
+pub use receipts::{sign_receipt_json, verify_receipt_json};
 pub use sanitize::{redact_sentinel_or_marker_path, sanitize_cowan_text};
 pub use security::{
     constant_time_eq_hex, extract_agent_principal, is_self_approval, redact_sentinel_path,

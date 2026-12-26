@@ -14,7 +14,8 @@ COMPANION_HTML = Path(__file__).resolve().parents[1] / "src" / "stigmerig" / "ui
 
 
 def _cfg(root: Path, **kwargs) -> GuardConfig:
-    base = load_guard_config(root)
+    from stigmerig.capabilities import build_canonical_role_presets
+    base = dataclasses.replace(load_guard_config(root), allowed_tools=build_canonical_role_presets()['admin'], audit_rbac=False)
     return dataclasses.replace(base, **kwargs) if kwargs else base
 
 

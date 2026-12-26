@@ -10,6 +10,133 @@ use stigmerig_domain::{compute_entry_hash, sha256_hex, AuditEntryHeader, Stigmer
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
+const SENTINEL_MARKER_LOWER: &str = "do_not_read_unless_requested.md";
+
+fn check_no_hardlink(path: &Path) -> Result<(), StigmerigError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.is_file() && meta.nlink() > 1 {
+                return Err(StigmerigError::ReparsePointBlocked(format!(
+                    "hardlinked write target blocked: {}",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::windows::io::AsRawHandle;
+
+        #[repr(C)]
+        struct ByHandleFileInfo {
+            file_attributes: u32,
+            creation_time: [u32; 2],
+            last_access_time: [u32; 2],
+            last_write_time: [u32; 2],
+            volume_serial_number: u32,
+            file_size_high: u32,
+            file_size_low: u32,
+            number_of_links: u32,
+            file_index_high: u32,
+            file_index_low: u32,
+        }
+        extern "system" {
+            fn GetFileInformationByHandle(
+                h_file: *mut std::ffi::c_void,
+                info: *mut ByHandleFileInfo,
+            ) -> i32;
+        }
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x0020_0000 | 0x0200_0000)
+            .open(path)
+        else {
+            return Ok(());
+        };
+        let Ok(meta) = file.metadata() else {
+            return Ok(());
+        };
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(StigmerigError::ReparsePointBlocked(path.display().to_string()));
+        }
+        if !meta.file_type().is_file() {
+            return Ok(());
+        }
+        let mut info = ByHandleFileInfo {
+            file_attributes: 0, creation_time: [0; 2], last_access_time: [0; 2],
+            last_write_time: [0; 2], volume_serial_number: 0, file_size_high: 0,
+            file_size_low: 0, number_of_links: 0, file_index_high: 0, file_index_low: 0,
+        };
+        // SAFETY: `file` owns a valid handle and `info` is initialized on the stack.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) };
+        if ok != 0 && info.number_of_links > 1 {
+            return Err(StigmerigError::ReparsePointBlocked(format!(
+                "hardlinked write target blocked: {}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+fn dir_has_sentinel(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            == SENTINEL_MARKER_LOWER
+    })
+}
+
+/// Guard a DB path, its `-wal`/`-shm` sidecars, and `rig_dir` ancestors against reparse links and sentinels.
+///
+/// # Errors
+/// Returns [`StigmerigError::ReparsePointBlocked`] if any check fails.
+pub fn guard_db_paths_and_ancestors(
+    rig_dir: &Path,
+    db_path: &Path,
+    check_write_hardlink: bool,
+) -> Result<(), StigmerigError> {
+    guard_no_reparse_link(rig_dir)?;
+    guard_no_reparse_link(db_path)?;
+    if let Some(name) = db_path.file_name().and_then(|n| n.to_str()) {
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = db_path.with_file_name(format!("{name}{suffix}"));
+            guard_no_reparse_link(&sidecar)?;
+            if check_write_hardlink {
+                check_no_hardlink(&sidecar)?;
+            }
+        }
+    }
+    if check_write_hardlink {
+        check_no_hardlink(db_path)?;
+    }
+    if let Some(parent) = rig_dir.parent() {
+        guard_no_reparse_link(parent)?;
+    }
+    let mut cur = Some(rig_dir);
+    while let Some(node) = cur {
+        if node.is_dir() && dir_has_sentinel(node) {
+            return Err(StigmerigError::ReparsePointBlocked("[REDACTED_SENTINEL_PATH]".to_string()));
+        }
+        cur = node.parent();
+    }
+    Ok(())
+}
+
 /// Reject symlinks and NTFS reparse points before opening any SQLite path.
 ///
 /// # Errors
@@ -77,8 +204,7 @@ fn readonly_flags() -> OpenFlags {
 /// # Errors
 /// Returns `StigmerigError::ReparsePointBlocked` or `StigmerigError::Storage`.
 pub fn open_readonly(rig_dir: &Path, db_path: &Path) -> Result<Connection, StigmerigError> {
-    guard_no_reparse_link(rig_dir)?;
-    guard_no_reparse_link(db_path)?;
+    guard_db_paths_and_ancestors(rig_dir, db_path, false)?;
     let uri = encode_sqlite_uri(db_path, "mode=ro");
     let conn = Connection::open_with_flags(&uri, readonly_flags())
         .map_err(|e| StigmerigError::Storage(format!("open_readonly failed ({}): {e}", db_path.display())))?;
@@ -92,6 +218,9 @@ pub fn open_readonly(rig_dir: &Path, db_path: &Path) -> Result<Connection, Stigm
 /// Returns `StigmerigError::ReparsePointBlocked` or `StigmerigError::Storage`.
 pub fn open_snapshot_readonly(snapshot_db: &Path) -> Result<Connection, StigmerigError> {
     guard_no_reparse_link(snapshot_db)?;
+    if let Some(parent) = snapshot_db.parent() {
+        guard_db_paths_and_ancestors(parent, snapshot_db, false)?;
+    }
     let uri = encode_sqlite_uri(snapshot_db, "mode=ro&immutable=1");
     Connection::open_with_flags(&uri, readonly_flags())
         .map_err(|e| StigmerigError::Storage(format!("open_snapshot_readonly failed: {e}")))
@@ -159,27 +288,35 @@ where
 {
     let queue_path = rig_dir.join("queue.db");
     let audit_path = rig_dir.join("audit.db");
-    guard_no_reparse_link(rig_dir)?;
-    guard_no_reparse_link(&queue_path)?;
-    guard_no_reparse_link(&audit_path)?;
+    guard_db_paths_and_ancestors(rig_dir, &queue_path, true)?;
+    guard_db_paths_and_ancestors(rig_dir, &audit_path, true)?;
 
     let conn = Connection::open(&queue_path)
         .map_err(|e| StigmerigError::Storage(format!("open queue.db failed: {e}")))?;
     let _ = conn.busy_timeout(Duration::from_secs(5));
     apply_wal_pragmas(&conn)?;
+    guard_db_paths_and_ancestors(rig_dir, &audit_path, true)?;
     conn.execute("ATTACH DATABASE ?1 AS audit_db", params![audit_path.to_string_lossy().to_string()])
         .map_err(|e| StigmerigError::Storage(format!("ATTACH audit.db failed: {e}")))?;
-    let result = execute_attached_body(&conn, &mut body);
+    let result = execute_attached_body(rig_dir, &queue_path, &audit_path, &conn, &mut body);
     let _ = conn.execute("DETACH DATABASE audit_db", []);
     result
 }
 
-fn execute_attached_body<T, F>(conn: &Connection, body: &mut F) -> Result<T, StigmerigError>
+fn execute_attached_body<T, F>(
+    rig_dir: &Path,
+    queue_path: &Path,
+    audit_path: &Path,
+    conn: &Connection,
+    body: &mut F,
+) -> Result<T, StigmerigError>
 where
     F: FnMut(&Connection) -> Result<Option<T>, StigmerigError>,
 {
     apply_attached_audit_pragmas(conn)?;
     verify_audit_schema_v2(conn, "audit_db")?;
+    guard_db_paths_and_ancestors(rig_dir, queue_path, true)?;
+    guard_db_paths_and_ancestors(rig_dir, audit_path, true)?;
     conn.execute_batch("BEGIN IMMEDIATE;")
         .map_err(|e| StigmerigError::Storage(format!("BEGIN IMMEDIATE failed: {e}")))?;
     match body(conn) {

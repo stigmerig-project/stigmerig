@@ -241,6 +241,10 @@ def test_cli_doctor_strict_healthy_vs_warnings(
     """CLI doctor --strict exits 0 on healthy rig and 1 on warnings, while plain doctor exits 0 on warnings."""
     rig_dir = tmp_path / "doc_proj" / ".stigmerig"
     assert cli.main(["init", "--profile", "enterprise", "--path", str(rig_dir)]) == 0
+    _cfg_p = rig_dir / "rig.json"
+    _cfg_d = json.loads(_cfg_p.read_text(encoding="utf-8"))
+    _cfg_d.setdefault("mcp", {})["roles"] = {"readonly": ["stigmerig_guide", "stigmerig_task_list", "stigmerig_task_get", "stigmerig_doctor", "stigmerig_policy_check"]}
+    _cfg_p.write_text(json.dumps(_cfg_d, indent=2), encoding="utf-8")
     (rig_dir / "traps.json").write_text('{"version": 1, "traps": []}\n', encoding="utf-8")
     capsys.readouterr()
 

@@ -40,6 +40,10 @@ def _init_healthy_workspace(tmp_path: Path, name: str = "ws") -> Tuple[Path, Pat
     rig_dir = ws_root / ".stigmerig"
     rc = cli.main(["init", "--profile", "enterprise", "--path", str(rig_dir)])
     assert rc == 0
+    _cfg_p = rig_dir / "rig.json"
+    _cfg_d = json.loads(_cfg_p.read_text(encoding="utf-8"))
+    _cfg_d.setdefault("mcp", {})["roles"] = {"readonly": ["stigmerig_guide", "stigmerig_task_list", "stigmerig_task_get", "stigmerig_doctor", "stigmerig_policy_check"]}
+    _cfg_p.write_text(json.dumps(_cfg_d, indent=2), encoding="utf-8")
     (rig_dir / "traps.json").write_text('{"version": 1, "traps": []}\n', encoding="utf-8")
     return ws_root, rig_dir
 

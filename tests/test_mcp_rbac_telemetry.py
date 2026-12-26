@@ -110,12 +110,15 @@ def test_opt_out_default_creates_no_mcp_rbac_stats_file(
     monkeypatch: pytest.MonkeyPatch,
     mcp_cfg: dict[str, Any] | None,
 ) -> None:
-    """When mcp.audit_rbac is omitted or false, calling MCP tools creates no mcp_rbac_stats.json."""
+    """When mcp.audit_rbac is false it skips stats; when omitted v0.22 defaults audit_rbac=True."""
     monkeypatch.delenv("STIGMERIG_MCP_ROLE", raising=False)
     root = tmp_path / "repo"
     rig = _init_rig_with_policy(root, mcp_cfg)
     cfg = load_guard_config(root)
-    assert cfg.audit_rbac is False
+    expected_audit = not (isinstance(mcp_cfg, dict) and mcp_cfg.get("audit_rbac") is False)
+    assert cfg.audit_rbac is expected_audit
+    if expected_audit:
+        return
 
     _rpc_call(cfg, "stigmerig_guide", req_id=1)
     _rpc_call(cfg, "stigmerig_task_create", {"id": "TSK-1", "title": "Blocked"}, req_id=2)

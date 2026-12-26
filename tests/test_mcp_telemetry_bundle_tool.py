@@ -61,6 +61,10 @@ def _rpc(
         "method": "tools/call",
         "params": {"name": tool_name, "arguments": arguments if arguments is not None else {}},
     }
+    import dataclasses as _dc
+    from stigmerig.capabilities import build_canonical_role_presets as _bcrp
+    if not config.role_tool_allowlists and config.allowed_tools is None:
+        config = _dc.replace(config, allowed_tools=_bcrp()['admin'], audit_rbac=False)
     resp = handle_jsonrpc_message(
         json.dumps(payload),
         config,
@@ -412,10 +416,8 @@ def test_symlink_rig_and_verify_path_blocked(tmp_path: Path) -> None:
     cfg = load_guard_config(root)
     assert _rpc(cfg, {"rig_dir": "link_rig"}, req_id=90)["error"]["code"] == -32001
     for req_id, field, fname in ((91, "verify_bundle", "bundle.json"), (92, "verify_manifest", "manifest.json")):
-        raw_sym, sym_res = _parse_inproc_json(_rpc(cfg, {field: f"link_dir/{fname}"}, req_id=req_id), expect_error=True)
-        assert raw_sym.startswith("Exit code 1\n")
-        assert sym_res["verified"] is False
-        assert "symlink" in str(sym_res["error"])
+        sym_resp = _rpc(cfg, {field: f"link_dir/{fname}"}, req_id=req_id)
+        assert sym_resp["error"]["code"] == -32001 and "symlink" in sym_resp["error"]["message"].lower()
 
 
 def test_zero_stdout_and_explicit_runner(tmp_path: Path) -> None:

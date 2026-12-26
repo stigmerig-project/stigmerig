@@ -169,6 +169,7 @@ CORE_CAPABILITIES: tuple[CapabilitySpec, ...] = (
             _param('rig_dir', 'string', description='Repo-relative .stigmerig directory (default .stigmerig)'),
             _param('plan', 'string', required=True, description='Repo-relative markdown plan path', cli_flag='--plan'),
         ),
+        rbac_roles=('admin',),
         cli_verb=('plan', 'phases'),
     ),
     _cap(
@@ -184,6 +185,7 @@ CORE_CAPABILITIES: tuple[CapabilitySpec, ...] = (
             _param('author', 'string', description='Author attribution', cli_flag='--author'),
             _param('dry_run', 'boolean', description='Preview without mutating queue', cli_flag='--dry-run'),
         ),
+        rbac_roles=('admin',),
         cli_verb=('plan', 'advance'),
     ),
     _cap(
@@ -201,6 +203,7 @@ CORE_CAPABILITIES: tuple[CapabilitySpec, ...] = (
             _param('archetype', 'string', description='Assigned archetype', cli_flag='--archetype'),
             _param('priority', 'integer', description='Integer priority', cli_flag='--priority'),
         ),
+        rbac_roles=('admin',),
         cli_verb=('task', 'create'),
     ),
     _cap(
@@ -294,6 +297,7 @@ CORE_CAPABILITIES: tuple[CapabilitySpec, ...] = (
             _param('touched', 'string_or_list', description='Repo-relative touched file path(s)', cli_flag='--touched'),
             _param('check_code_health', 'boolean', description='Enforce code-health diff ratchet', cli_flag='--check-code-health'),
         ),
+        rbac_roles=('admin',),
         cli_verb=('task', 'done'),
         high_friction=True,
     ),
@@ -309,6 +313,7 @@ CORE_CAPABILITIES: tuple[CapabilitySpec, ...] = (
             _param('reason', 'string', required=True, description='Blocker reason', cli_flag='--reason'),
             _param('friction', 'string', description='Optional friction note', cli_flag='--friction'),
         ),
+        rbac_roles=('admin',),
         cli_verb=('task', 'fail'),
     ),
     _cap(
@@ -322,6 +327,7 @@ CORE_CAPABILITIES: tuple[CapabilitySpec, ...] = (
             _param('agent', 'string', required=True, description='Reporting agent', cli_flag='--agent'),
             _param('reason', 'string', required=True, description='Cancellation reason', cli_flag='--reason'),
         ),
+        rbac_roles=('admin',),
         cli_verb=('task', 'cancel'),
         high_friction=True,
     ),
@@ -336,6 +342,7 @@ CORE_CAPABILITIES: tuple[CapabilitySpec, ...] = (
             _param('agent', 'string', required=True, description='Reporting agent', cli_flag='--agent'),
             _param('reason', 'string', required=True, description='Deferral reason', cli_flag='--reason'),
         ),
+        rbac_roles=('admin',),
         cli_verb=('task', 'defer'),
     ),
     _cap(
@@ -351,6 +358,7 @@ CORE_CAPABILITIES: tuple[CapabilitySpec, ...] = (
             _param('status', 'string', required=True, description='Verification status', cli_flag='--status'),
             _param('payload', 'string', description='Optional payload', cli_flag='--payload'),
         ),
+        rbac_roles=('admin',),
         cli_verb=('audit', 'log'),
     ),
     _cap(
@@ -361,6 +369,7 @@ CORE_CAPABILITIES: tuple[CapabilitySpec, ...] = (
         (
             _param('rig_dir', 'string', description='Repo-relative .stigmerig directory (default .stigmerig)'),
         ),
+        rbac_roles=('admin',),
         cli_verb=('board', 'sync'),
     ),
     _cap(
@@ -400,6 +409,7 @@ CORE_CAPABILITIES: tuple[CapabilitySpec, ...] = (
             _param('rig_dir', 'string', description='Repo-relative .stigmerig directory (default .stigmerig)'),
             _param('file', 'string', required=True, description='Repo-relative receipt JSON file', cli_flag='--file'),
         ),
+        rbac_roles=('admin',),
         cli_verb=('traps', 'verify-receipt'),
     ),
     _cap(
@@ -425,6 +435,7 @@ CORE_CAPABILITIES: tuple[CapabilitySpec, ...] = (
             _param('status', 'string', description='Filter status (waiting_human, blocked, or review)', cli_flag='--status'),
             _param('parent', 'string', description='Optional parent epic ID', cli_flag='--parent'),
         ),
+        rbac_roles=('admin',),
         cli_verb=('task', 'list'),
     ),
     _cap(
@@ -438,6 +449,7 @@ CORE_CAPABILITIES: tuple[CapabilitySpec, ...] = (
             _param('id', 'string', description='Optional epic or task ID', cli_flag='--id'),
             _param('format', 'string', description='Output format (json or markdown)', cli_flag='--format'),
         ),
+        rbac_roles=('admin',),
         cli_verb=('press',),
     ),
     _cap(
@@ -451,6 +463,7 @@ CORE_CAPABILITIES: tuple[CapabilitySpec, ...] = (
             _param('task', 'string', description='Optional task ID', cli_flag='--task'),
             _param('new_subsystem', 'boolean', description='Flag new subsystem creation', cli_flag='--new-subsystem'),
         ),
+        rbac_roles=('admin',),
         cli_verb=('pushback', 'check'),
     ),
     _cap(
@@ -465,6 +478,7 @@ CORE_CAPABILITIES: tuple[CapabilitySpec, ...] = (
             _param('tags', 'string', description='Comma-separated task tags', cli_flag='--tags'),
             _param('fan_in', 'integer', description='Optional fan-in count override', cli_flag='--fan-in'),
         ),
+        rbac_roles=('admin',),
         cli_verb=('escalation', 'check'),
     ),
     _cap(
@@ -501,6 +515,7 @@ CORE_CAPABILITIES: tuple[CapabilitySpec, ...] = (
             _param('rig_dir', 'string', description='Repo-relative .stigmerig directory (default .stigmerig)'),
             _param('profile', 'string', required=True, description='Target profile to preview (solo, team, or enterprise)', cli_flag='--profile', enum=('solo', 'team', 'enterprise')),
         ),
+        rbac_roles=('admin',),
         cli_verb=('policy', 'diff'),
     ),
     _cap(
@@ -552,6 +567,7 @@ CORE_CAPABILITIES: tuple[CapabilitySpec, ...] = (
             _param('rig_dir', 'string', description='Repo-relative .stigmerig directory (default .stigmerig)'),
             _param('strict', 'boolean', description='Fail (exit 1) on budget warning/downgrade while preserving exit 2 on halt', cli_flag='--strict'),
         ),
+        rbac_roles=('admin',),
         cli_verb=('telemetry', 'budget'),
     ),
     _cap(
@@ -590,6 +606,7 @@ CORE_CAPABILITIES: tuple[CapabilitySpec, ...] = (
             _param('rig_dir', 'string', description='Repo-relative .stigmerig directory (default .stigmerig)'),
             _param('include_governance', 'boolean', description='Include read-only stigmerig.mcp_rbac and stigmerig.audit_chain governance spans', cli_flag='--include-governance'),
         ),
+        rbac_roles=('admin',),
         cli_verb=('telemetry', 'otel'),
     ),
     _cap(
@@ -623,6 +640,7 @@ CORE_CAPABILITIES: tuple[CapabilitySpec, ...] = (
             _param('rig_dir', 'string', description='Repo-relative .stigmerig directory (default .stigmerig)'),
             _param('limit', 'integer', description='Maximum recent active friction entries to return (default 100)', cli_flag='--limit'),
         ),
+        rbac_roles=('admin',),
         cli_verb=('telemetry', 'friction'),
     ),
 )
@@ -741,18 +759,44 @@ COMPANION_CAPABILITIES: tuple[CapabilitySpec, ...] = (
     ),
 )
 
+RESOURCE_CAPABILITIES_ROLES: dict[str, tuple[str, ...]] = {
+    "stigmerig_resources_list": ("readonly", "builder", "verifier", "auditor", "admin"),
+    "stigmerig_resources_read": ("admin",),
+}
+
+CANONICAL_ROLE_NAMES: tuple[str, ...] = ("readonly", "builder", "verifier", "auditor", "admin")
+
+
+def build_canonical_role_presets() -> dict[str, frozenset[str]]:
+    """Derive canonical 5-role allowlists from CORE_CAPABILITIES, COMPANION_CAPABILITIES, and resources."""
+    presets: dict[str, set[str]] = {r: set() for r in CANONICAL_ROLE_NAMES}
+    for cap in (*CORE_CAPABILITIES, *COMPANION_CAPABILITIES):
+        presets["admin"].add(cap.name)
+        for role in cap.rbac_roles:
+            if role in presets:
+                presets[role].add(cap.name)
+    for res_name, roles in RESOURCE_CAPABILITIES_ROLES.items():
+        for role in roles:
+            if role in presets:
+                presets[role].add(res_name)
+    return {role: frozenset(names) for role, names in presets.items()}
+
+
 ALL_CAPABILITIES: tuple[CapabilitySpec, ...] = (
     CORE_CAPABILITIES + COMPACT_ROUTER_CAPABILITIES + COMPANION_CAPABILITIES
 )
 
 __all__ = [
     "ALL_CAPABILITIES",
+    "CANONICAL_ROLE_NAMES",
     "COMPANION_APP_URI",
     "COMPANION_CAPABILITIES",
     "COMPACT_ROUTER_CAPABILITIES",
     "CORE_CAPABILITIES",
+    "RESOURCE_CAPABILITIES_ROLES",
     "CapabilitySpec",
     "ParamSpec",
+    "build_canonical_role_presets",
     "to_compact_descriptions",
     "to_compact_router_map",
     "to_guide_summary",
