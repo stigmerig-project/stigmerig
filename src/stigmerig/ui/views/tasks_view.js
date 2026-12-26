@@ -125,16 +125,20 @@ function _renderInspector(task, store) {
       on: { click: async () => SafeDOM.toast((await SafeDOM.copyText(cliCmd)) ? 'CLI copied' : cliCmd, 'ok') },
     }),
   );
+  const diagnostics = SafeDOM.el('details', { className: 'sr-details' },
+    SafeDOM.el('summary', { text: 'Handoff & diagnostics' }),
+    _renderHandoffBlock(task),
+    SafeDOM.el('p', { className: 'sr-strip-body', text: `Parent: ${task.parent_id || 'none'}  Agent: ${task.claimed_by || 'unclaimed'}` }),
+    SafeDOM.el('p', { className: 'muted', text: 'Completion via HTTP Done stays blocked (403); use CLI verifier handoff.' }),
+  );
   return SafeDOM.el('aside', { className: 'sr-card sr-inspector' },
     SafeDOM.el('div', { className: 'sr-strip-head' },
       SafeDOM.el('span', { className: 'mono', text: task.id }),
       SafeDOM.el('span', { className: _badgeClass(st), text: st.toUpperCase() }),
     ),
     SafeDOM.el('h3', { className: 'sr-strip-title', text: task.title || task.id }),
-    _renderHandoffBlock(task),
-    SafeDOM.el('p', { className: 'sr-strip-body', text: `Parent: ${task.parent_id || 'none'}  Agent: ${task.claimed_by || 'unclaimed'}` }),
-    SafeDOM.el('p', { className: 'muted', text: 'Completion via HTTP Done stays blocked (403); use CLI verifier handoff.' }),
     actions,
+    diagnostics,
   );
 }
 

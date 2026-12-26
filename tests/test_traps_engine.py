@@ -269,6 +269,69 @@ class TestSegmentAwareGlobsAndDiscovery(unittest.TestCase):
         )
 
 
+_LINEAR_DFA_EQUIVALENCE_PAIRS: dict[str, tuple[str, str, list[str]]] = {
+    "TRAP-PY-002": (
+        r"#\s*type:\s*ignore(?!\s*\x5b[A-Za-z0-9_,\s-]+\x5d)",
+        r"#\s*type:\s*ignore\s*(?:$|[^\[\s]|\[[^\]A-Za-z0-9_]*\])",
+        [
+            "x = 1  # type: ignore", "x = 1  # type: ignore\ny = 2",
+            "x = 1  # type:ignore", "x = 1  # type: ignore[]",
+            "x = 1  # type: ignore[attr-defined]", "x = 1  # type: ignore[no-any-return]\ny = 2",
+            "x = 1  # type: ignore [misc]", "x = 1  # type: ignore  # reason",
+            "x = 1  # normal comment",
+        ],
+    ),
+    "TRAP-VER-001": (
+        r"@unittest\.skip\(\s*(?:['\"]\s*['\"]\s*)?\)|@(?:pytest\.)?mark\.skip\b(?:\(\s*(?:reason\s*=\s*['\"]\s*['\"]\s*)?\))?(?!\s*\()|\b(?:it|test)\.skip\(|#\[\s*ignore\s*\]",
+        r"@unittest\.skip\(\s*(?:['\"]\s*['\"]\s*)?\)|@(?:pytest\.)?mark\.skip(?:\s*$|\s*[^\s(\w]|\(\s*(?:reason\s*=\s*['\"]\s*['\"]\s*)?\))|\b(?:it|test)\.skip\(|#\[\s*ignore\s*\]",
+        [
+            "@unittest" + ".skip()\ndef test_a(): pass", '@unittest' + '.skip("")\ndef test_a(): pass',
+            '@unittest' + '.skip("tracked #1")\ndef test_a(): pass', "@pytest" + ".mark.skip\ndef test_a(): pass",
+            "@pytest" + ".mark.skip()\ndef test_a(): pass", "@pytest" + ".mark.skip(reason='')\ndef test_a(): pass",
+            "@pytest" + ".mark.skip(reason='ok')\ndef test_a(): pass", "@pytest" + ".mark.skip(\n reason='x')\ndef test_a(): pass",
+            "@mark" + ".skip\ndef test_a(): pass", "@pytest" + ".mark.skipif(True, reason='ok')\ndef test_a(): pass",
+            "it" + ".skip('x', () => {})", "test" + ".skip('x', () => {})",
+            "\x23[ignore]\nfn t() {}", '\x23[ignore = "gpu"]\nfn t() {}',
+        ],
+    ),
+    "TRAP-VER-002A": (
+        r"#\s*noqa\b(?!\s*:\s*[A-Za-z0-9_-]+)",
+        r"#\s*noqa\s*(?:$|[^\s\w:]|:\s*(?:$|[^\s\w-]))",
+        [
+            "x = 1  # noqa", "x = 1  # noqa\ny = 2", "x = 1  #noqa",
+            "x = 1  # noqa:", "x = 1  # noqa: ", "x = 1  # noqa: E501",
+            "x = 1  # noqa: E501,F401", "x = 1  # noqa: PLC0415\ny = 2", "x = 1  # regular comment",
+        ],
+    ),
+    "TRAP-VER-002B": (
+        r"(?://|/\*)\s*eslint-disable(?:-next-line|-line)?(?![A-Za-z0-9_-])(?![ \t]+[A-Za-z0-9_@/])",
+        r"(?://|/\*)\s*eslint-disable(?:-next-line|-line)?[ \t]*(?:$|[^ \t\w@/-])",
+        [
+            "// eslint-disable", "// eslint-disable\nconst a = 1;", "/* eslint-disable */",
+            "// eslint-disable-next-line", "// eslint-disable-line", "// eslint-disable-next-line no-console",
+            "// eslint-disable-next-line @typescript-eslint/no-explicit-any", "/* eslint-disable no-undef */", "// normal comment",
+        ],
+    ),
+    "TRAP-VER-002C": (
+        r"//\s*nolint\b(?!\s*:\s*[A-Za-z0-9_,-]+)",
+        r"//\s*nolint\s*(?:$|[^\s\w:]|:\s*(?:$|[^\s\w,-]))",
+        [
+            "// nolint", "// nolint\nfunc main() {}", "// nolint:",
+            "// nolint:errcheck", "// nolint:errcheck,gosec", "// normal comment",
+        ],
+    ),
+    "TRAP-STIG-003": (
+        r"f[\"'][^\"']*--rig-dir\s+\{(?!quote)",
+        r"f[\"'][^\"']*--rig-dir\s+\{(?:[^q]|q[^u]|qu[^o]|quo[^t]|quot[^e])",
+        [
+            'msg = f"stigmerig --rig-dir {rig_dir} doctor"', "msg = f'stigmerig --rig-dir {path} status'",
+            'msg = f"stigmerig --rig-dir {quote_rig_dir_flag(rig_dir)} doctor"', 'msg = f"stigmerig --rig-dir {quoted_x}"',
+            'msg = f"stigmerig --rig-dir {q_dir}"', 'msg = "stigmerig --rig-dir {rig_dir}"',
+        ],
+    ),
+}
+
+
 class TestMultilineScanningLocksAndPromotion(unittest.TestCase):
     """Verify multiline scanning, stale lock recovery, Tier A/B schemas, and starter packs."""
 
@@ -504,17 +567,17 @@ class TestMultilineScanningLocksAndPromotion(unittest.TestCase):
         all_reg = self.tmp_dir / "traps_all.json"
         first_seed = seed_starter_traps(all_reg, pack="all", status="promoted")
         second_seed = seed_starter_traps(all_reg, pack="all", status="promoted")
-        self.assertEqual(len(first_seed), 13)
-        self.assertEqual(len(second_seed), 13)
+        self.assertEqual(len(first_seed), 15)
+        self.assertEqual(len(second_seed), 15)
 
         persisted_all = json.loads(all_reg.read_text(encoding="utf-8"))
-        self.assertEqual(len(persisted_all["traps"]), 13)
+        self.assertEqual(len(persisted_all["traps"]), 15)
 
         ok_all, errors_all, count_all = verify_trap_fixtures(all_reg)
         self.assertTrue(ok_all, errors_all)
-        self.assertEqual(count_all, 13)
+        self.assertEqual(count_all, 15)
 
-        # Scanning StigmeRig/src/stigmerig/traps.py itself with all 13 starter traps must yield 0 violations
+        # Scanning StigmeRig/src/stigmerig/traps.py itself with all 15 starter traps must yield 0 violations
         engine_file = Path(__file__).resolve().parent.parent / "src" / "stigmerig" / "traps.py"
         active_traps = load_promoted_traps(all_reg)
         self_violations = audit_file(engine_file, active_traps, repo_root=engine_file.parent.parent.parent)
@@ -535,6 +598,25 @@ class TestMultilineScanningLocksAndPromotion(unittest.TestCase):
         self.assertEqual(scanned_count, 2)
         self.assertEqual(len(violations), 1)
         self.assertEqual(violations[0]["trap_id"], "TRAP-GO-001")
+
+    def test_linear_dfa_trap_rewrites_match_legacy_patterns_on_52_fixtures(self) -> None:
+        """Verify R-3 linear DFA patterns match legacy lookahead traps with zero semantic diffs."""
+        import re
+
+        pairs = _LINEAR_DFA_EQUIVALENCE_PAIRS
+        total = 0
+        diffs = []
+        for trap_id, (old_pat, new_pat, samples) in pairs.items():
+            old_re = re.compile(old_pat)
+            new_re = re.compile(new_pat, re.MULTILINE)
+            for sample in samples:
+                total += 1
+                if bool(old_re.search(sample)) != bool(new_re.search(sample)):
+                    diffs.append((trap_id, sample))
+        self.assertGreaterEqual(total, 52)
+        self.assertEqual(diffs, [])
+        py002_new = re.compile(pairs["TRAP-PY-002"][1], re.MULTILINE)
+        self.assertIsNotNone(py002_new.search("x = 1  # type: ignore[ ]"))
 
     def test_explicit_cli_target_overrides_exclude_rel_prefixes_and_warns_on_zero_files(self) -> None:
         import contextlib
@@ -609,6 +691,22 @@ class TestMultilineScanningLocksAndPromotion(unittest.TestCase):
             self.assertEqual(rc_mix, 1)
         finally:
             os.chdir(orig_cwd)
+
+    def test_linear_construct_validator_and_py001_indent_post_check(self) -> None:
+        from stigmerig.traps_engine import _passes_py001_indent_check, validate_linear_trap_pattern
+
+        for bad in (r"foo(?=bar)", r"foo(?!bar)", r"(?<=foo)bar", r"(?<!foo)bar", r"(\w+)\s+\1", r"(?P<k>\w+)\s+(?P=k)"):
+            ok, msg = validate_linear_trap_pattern(bad, trap_id="TRAP-CUSTOM")
+            self.assertFalse(ok, f"expected rejection for {bad}: {msg}")
+        ok_allow, _ = validate_linear_trap_pattern(r"^([ \t]*)except.*:\r?\n\1[ \t]+pass\b", trap_id="TRAP-PY-001")
+        self.assertTrue(ok_allow)
+        ok_lin, _ = validate_linear_trap_pattern(r"#\s*noqa\s*(?:$|[^\s\w:])", trap_id="TRAP-CUSTOM")
+        self.assertTrue(ok_lin)
+
+        self.assertTrue(_passes_py001_indent_check("except Exception: pass", 0, 22))
+        self.assertTrue(_passes_py001_indent_check("    except Exception:\n        pass", 0, 34))
+        self.assertFalse(_passes_py001_indent_check("    except Exception:\n    pass", 0, 30))
+        self.assertFalse(_passes_py001_indent_check("    except Exception:\n\tpass", 0, 27))
 
 
 if __name__ == "__main__":

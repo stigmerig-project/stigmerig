@@ -130,9 +130,10 @@ def _parse_porcelain_z(stdout: str) -> List[str]:
 
 def _is_link_or_sentinel(fpath: Path, ws_root: Path, pruned: set[str], sentinels: set[str]) -> bool:
     """Reject symlinks/junctions, pruned directory parts, or sentinel-contained paths."""
-    from stigmerig.leaks import _has_ancestor_sentinel, _is_link_or_junction, _path_in_pruned_parts
+    from stigmerig.leaks import _has_ancestor_sentinel, _path_in_pruned_parts
+    from stigmerig.safe_io import is_reparse_or_junction
 
-    if _is_link_or_junction(fpath) or not fpath.is_file():
+    if is_reparse_or_junction(fpath) or not fpath.is_file():
         return True
     if _path_in_pruned_parts(fpath, ws_root, pruned):
         return True
@@ -179,22 +180,16 @@ def _scan_texts_for_secrets(
     entropy: bool = False,
 ) -> List[Dict[str, Any]]:
     """Scan in-memory file contents once against secret patterns and optional entropy DLP."""
-    from stigmerig.leaks import DEFAULT_SECRET_PATTERNS, SCANNABLE_EXTENSIONS, find_entropy_findings
+    from stigmerig.leaks import DEFAULT_SECRET_PATTERNS, SCANNABLE_EXTENSIONS, _scan_text_patterns, find_entropy_findings
 
-    extra = tuple(cfg.get("secrets", {}).get("extra_patterns", ()))
-    patterns = (*DEFAULT_SECRET_PATTERNS, *extra)
+    patterns = (*DEFAULT_SECRET_PATTERNS, *tuple(cfg.get("secrets", {}).get("extra_patterns", ())))
     out = list(env_findings)
     for rel, content in texts.items():
         if Path(rel).suffix.lower() not in SCANNABLE_EXTENSIONS:
             continue
-        for line_no, line_text in enumerate(content.splitlines(), start=1):
-            for pat, desc in patterns:
-                if pat.search(line_text):
-                    out.append({"gate": "secrets", "path": rel, "line": line_no, "message": desc})
-                    break
+        out.extend({"gate": "secrets", "path": h["path"], "line": h["line"], "message": h["description"]} for h in _scan_text_patterns(rel, content, patterns))
         if entropy:
-            for hit in find_entropy_findings(rel, content):
-                out.append({"gate": "secrets", "path": rel, "line": hit["line"], "message": hit["description"]})
+            out.extend({"gate": "secrets", "path": rel, "line": h["line"], "message": h["description"]} for h in find_entropy_findings(rel, content))
     return out
 
 
@@ -1017,25 +1012,31 @@ def add_gate_parser(subparsers: Any) -> argparse.ArgumentParser:
     """Register `stigmerig gate` subcommand on the CLI parser."""
     p_gate = subparsers.add_parser("gate", help="Run unified secrets, traps, health, test-lock, and Red-First receipt gate")
     grp = p_gate.add_mutually_exclusive_group()
-    grp.add_argument("--changed", action="store_true", default=False, help="Check working-tree changed and untracked files (default)")
-    grp.add_argument("--staged", action="store_true", default=False, help="Check git-staged files only")
-    grp.add_argument("--full", action="store_true", default=False, help="Scan configured default_targets with warm cache")
-    grp.add_argument("--verify-red", default=None, dest="verify_red", help="Validate a Red-First failing test receipt file")
+    for flag, opts in (
+        ("--changed", {"action": "store_true", "default": False, "help": "Check working-tree changed and untracked files (default)"}),
+        ("--staged", {"action": "store_true", "default": False, "help": "Check git-staged files only"}),
+        ("--full", {"action": "store_true", "default": False, "help": "Scan configured default_targets with warm cache"}),
+        ("--verify-red", {"default": None, "dest": "verify_red", "help": "Validate a Red-First failing test receipt file"}),
+    ):
+        grp.add_argument(flag, **opts)
     ci_grp = p_gate.add_mutually_exclusive_group()
     ci_grp.add_argument("--ci-record", action="store_true", default=False, dest="ci_record", help="Write Stage 1 local ci_verified WORM audit receipt")
     ci_grp.add_argument("--ci-watch", action="store_true", default=False, dest="ci_watch", help="Watch GitHub CI run for ref and record ci_verified on green")
-    p_gate.add_argument("--provider", default="local", choices=("local",), help="CI receipt provider for --ci-record (default: local)")
-    p_gate.add_argument("--ref", default="", help="Commit SHA or git ref for --ci-watch")
-    p_gate.add_argument("--timeout", type=float, default=1200.0, help="Polling timeout in seconds for --ci-watch (default: 1200)")
-    p_gate.add_argument("--agent", default=None, help="Verifier identity recorded on ci_verified receipts")
-    p_gate.add_argument("--runner", default="auto", choices=("auto", "pytest", "go", "cargo", "vitest"), help="Test runner format for --verify-red (default: auto)")
-    p_gate.add_argument("--task", default=None, help="Optional task ID for test-lock and high-friction tag checks")
-    p_gate.add_argument("--json", action="store_true", default=False, help="Emit structured JSON truth table")
-    p_gate.add_argument("--compact", action="store_true", default=False, help="Emit single-line compact JSON (requires --json)")
-    p_gate.add_argument("--progress", action="store_true", default=False, help="Emit Doherty stage ticks to stderr without polluting JSON stdout")
-    p_gate.add_argument("--entropy", action="store_true", default=False, help="Enable opt-in Shannon-entropy DLP scanning (isolated cache key)")
-    p_gate.add_argument("--policy-check", action="store_true", default=False, dest="policy_check", help="Include read-only rig.json policy validation in gate verdict")
-    p_gate.add_argument("--no-cache", action="store_true", default=False, dest="no_cache", help="Bypass reading and writing the per-file gate blob cache")
+    for flag, opts in (
+        ("--provider", {"default": "local", "choices": ("local",), "help": "CI receipt provider for --ci-record (default: local)"}),
+        ("--ref", {"default": "", "help": "Commit SHA or git ref for --ci-watch"}),
+        ("--timeout", {"type": float, "default": 1200.0, "help": "Polling timeout in seconds for --ci-watch (default: 1200)"}),
+        ("--agent", {"default": None, "help": "Verifier identity recorded on ci_verified receipts"}),
+        ("--runner", {"default": "auto", "choices": ("auto", "pytest", "go", "cargo", "vitest"), "help": "Test runner format for --verify-red (default: auto)"}),
+        ("--task", {"default": None, "help": "Optional task ID for test-lock and high-friction tag checks"}),
+        ("--json", {"action": "store_true", "default": False, "help": "Emit structured JSON truth table"}),
+        ("--compact", {"action": "store_true", "default": False, "help": "Emit single-line compact JSON (requires --json)"}),
+        ("--progress", {"action": "store_true", "default": False, "help": "Emit Doherty stage ticks to stderr without polluting JSON stdout"}),
+        ("--entropy", {"action": "store_true", "default": False, "help": "Enable opt-in Shannon-entropy DLP scanning (isolated cache key)"}),
+        ("--policy-check", {"action": "store_true", "default": False, "dest": "policy_check", "help": "Include read-only rig.json policy validation in gate verdict"}),
+        ("--no-cache", {"action": "store_true", "default": False, "dest": "no_cache", "help": "Bypass reading and writing the per-file gate blob cache"}),
+    ):
+        p_gate.add_argument(flag, **opts)
     return p_gate
 
 
@@ -1093,39 +1094,23 @@ def _format_gate_text(report: Mapping[str, Any]) -> str:
 
 
 def _load_gate_rig_cfg(rig_dir: Path) -> Dict[str, Any]:
-    import json
-    from stigmerig.safe_io import read_regular_nonlink_text
+    from stigmerig.safe_io import read_regular_nonlink_json
 
     cfg_path = rig_dir / "rig.json"
     if not cfg_path.is_file():
         return {}
     try:
-        text = read_regular_nonlink_text(cfg_path)
-        data = json.loads(text)
-        return data if isinstance(data, dict) else {}
+        return read_regular_nonlink_json(cfg_path)
     except (OSError, ValueError):
         return {}
 
 
 def _git_capture(ws_root: Path, *git_args: str) -> tuple[int, str]:
-    import os
-    import subprocess
-
-    env = {
-        k: v for k, v in os.environ.items()
-        if not k.startswith("GIT_")
-    }
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     try:
         proc = subprocess.run(
-            ["git", *git_args],
-            cwd=str(ws_root),
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-            check=False,
+            ["git", *git_args], cwd=str(ws_root), env=env, capture_output=True,
+            text=True, encoding="utf-8", errors="replace", timeout=10, check=False,
         )
         return proc.returncode, (proc.stdout or "").strip()
     except (OSError, subprocess.TimeoutExpired):
@@ -1222,11 +1207,13 @@ def run_gate_ci_watch(rig_dir: Path, ref: str = "", timeout_s: float = 1200.0, a
     return {**res, "provider": "github", "receipt": receipt, "entry_hash": entry_hash}
 
 
-def _emit_ci_result(res: Mapping[str, Any], as_json: bool, as_compact: bool) -> int:
-    import json
+def _emit_gate_json(payload: Mapping[str, Any], as_compact: bool) -> None:
+    print(json.dumps(dict(payload), separators=(",", ":")) if as_compact else json.dumps(dict(payload), indent=2))
 
+
+def _emit_ci_result(res: Mapping[str, Any], as_json: bool, as_compact: bool) -> int:
     if as_json:
-        print(json.dumps(dict(res), separators=(",", ":")) if as_compact else json.dumps(dict(res), indent=2))
+        _emit_gate_json(res, as_compact)
     else:
         status = "PASS" if res.get("ok") else "FAIL"
         lines = [f"GATE-CI [{status}] provider={_clean_gate_line(res.get('provider', 'local'))}"]
@@ -1234,52 +1221,29 @@ def _emit_ci_result(res: Mapping[str, Any], as_json: bool, as_compact: bool) -> 
             rcpt = res.get("receipt") or {}
             lines.append(f"  run_id={_clean_gate_line(rcpt.get('run_id', ''))} head={_clean_gate_line(str(rcpt.get('head_sha', ''))[:12])}")
         else:
-            lines.append(f"  {_clean_gate_line(res.get('error') or res.get('reason') or 'ci gate failed')}")
-            lines.append(f"  Fix: {_clean_gate_line(res.get('fix', 'stigmerig gate --ci-watch'))}")
+            lines.extend((f"  {_clean_gate_line(res.get('error') or res.get('reason') or 'ci gate failed')}", f"  Fix: {_clean_gate_line(res.get('fix', 'stigmerig gate --ci-watch'))}"))
         print("\n".join(lines[:4]))
     return int(res.get("exit_code", 0 if res.get("ok") else 2))
 
 
 def run_gate_command(args: argparse.Namespace, rig_dir: Path) -> int:
     """Execute `stigmerig gate` CLI command and return process exit code."""
-    import json
-
-    as_compact = bool(getattr(args, "compact", False))
-    as_json = bool(getattr(args, "json", False))
+    as_compact, as_json = bool(getattr(args, "compact", False)), bool(getattr(args, "json", False))
     if as_compact and not as_json:
         raise ValueError("--compact requires --json")
     if bool(getattr(args, "ci_record", False)):
-        res = run_gate_ci_record(rig_dir, provider=str(getattr(args, "provider", "local")), agent=getattr(args, "agent", None))
-        return _emit_ci_result(res, as_json, as_compact)
+        return _emit_ci_result(run_gate_ci_record(rig_dir, provider=str(getattr(args, "provider", "local")), agent=getattr(args, "agent", None)), as_json, as_compact)
     if bool(getattr(args, "ci_watch", False)):
-        res = run_gate_ci_watch(
-            rig_dir,
-            ref=str(getattr(args, "ref", "") or ""),
-            timeout_s=float(getattr(args, "timeout", 1200.0)),
-            agent=getattr(args, "agent", None),
-        )
-        return _emit_ci_result(res, as_json, as_compact)
-    verify_red = getattr(args, "verify_red", None)
-    if verify_red is not None:
-        ws_root = Path(rig_dir).resolve().parent
-        res = validate_red_receipt(verify_red, runner=str(getattr(args, "runner", "auto")), ws_root=ws_root)
-        if as_json:
-            print(json.dumps(res, separators=(",", ":")) if as_compact else json.dumps(res, indent=2))
-        else:
-            print(_format_red_receipt_cowan(res))
+        return _emit_ci_result(run_gate_ci_watch(rig_dir, ref=str(getattr(args, "ref", "") or ""), timeout_s=float(getattr(args, "timeout", 1200.0)), agent=getattr(args, "agent", None)), as_json, as_compact)
+    if (verify_red := getattr(args, "verify_red", None)) is not None:
+        res = validate_red_receipt(verify_red, runner=str(getattr(args, "runner", "auto")), ws_root=Path(rig_dir).resolve().parent)
+        _emit_gate_json(res, as_compact) if as_json else print(_format_red_receipt_cowan(res))
         return 0 if res["ok"] else 1
     mode = "staged" if getattr(args, "staged", False) else ("full" if getattr(args, "full", False) else "changed")
     report = run_gate(
-        rig_dir,
-        mode=mode,
-        task_id=getattr(args, "task", None),
-        progress=bool(getattr(args, "progress", False)),
-        entropy=bool(getattr(args, "entropy", False)),
-        policy_check=bool(getattr(args, "policy_check", False)),
-        no_cache=bool(getattr(args, "no_cache", False)),
+        rig_dir, mode=mode, task_id=getattr(args, "task", None),
+        progress=bool(getattr(args, "progress", False)), entropy=bool(getattr(args, "entropy", False)),
+        policy_check=bool(getattr(args, "policy_check", False)), no_cache=bool(getattr(args, "no_cache", False)),
     )
-    if as_json:
-        print(json.dumps(report, separators=(",", ":")) if as_compact else json.dumps(report, indent=2))
-    else:
-        print(_format_gate_text(report))
+    _emit_gate_json(report, as_compact) if as_json else print(_format_gate_text(report))
     return 0 if report["ok"] else 1

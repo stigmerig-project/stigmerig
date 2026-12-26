@@ -3,6 +3,23 @@
 All notable public changes to StigmeRig are documented in this file.
 This project uses Semantic Versioning and keeps zero runtime dependencies (`dependencies = []`).
 
+## [0.21.0] - 2026-12-26
+
+### Added
+
+- **Linear DFA Trap Migration & `--strict-dfa` (`traps_engine.py`, `traps_packs.py`, `.stigmerig/traps.json`):** Rewrote `TRAP-PY-002`, `TRAP-VER-001`, and `TRAP-STIG-003` into linear Thompson DFA patterns (`flags: "MULTILINE"`), split `TRAP-VER-002` into language-scoped `TRAP-VER-002A/B/C` (`15` starter traps), kept `TRAP-PY-001` allowlisted with a deterministic indent post-check and Python fallback, and added `--strict-dfa` support to `traps verify` and `traps scan`.
+- **UI Mutation Split (`src/stigmerig/ui_mutations.py`):** Extracted UI mutation handlers into `ui_mutations.py` with zero direct or deferred import cycles while preserving legacy test patch re-exports in `ui_actions.py`.
+
+### Changed
+
+- **Subtractive Hardening II (`-558` net Python LOC):** Trimmed redundant helpers across `traps_engine.py`, `traps_cli.py`, `leaks.py`, `gate.py`, `cli.py`, `cli_dispatch.py`, `db_helpers.py`, `db_tasks.py`, `telemetry.py` (Mermaid renderer kept live), and `policy.py` (`39,583` raw / `34,921` non-blank LOC, `-586` raw / `-501` non-blank across `66` files; `max_fan_in = 35`, `gini = 0.3919`, `0` cycles, `0` clones, `0` expired `@remove-when`). Remaining `-10,623` deletion debt carried to `v1.0.0` GA cutover; `STIGMERIG_ENGINE=python` fallback preserved through `v0.23.0`.
+- **4-Chunk UI Companion Density & Mobile Header:** Quarantined diagnostic metadata into collapsible drawers across `tasks_view.js` and `companion.html`, tightened `style.css` / `shell.js`, removed the unused private import in `ui_server.py`, and fixed mobile `390x844` header clipping with a two-row flex layout (`92.8%` desktop / `90.0%` mobile canvas, `0` errors).
+- **Release Notes & Evidence:** Updated [docs/RELEASE_NOTES_V021.md](docs/RELEASE_NOTES_V021.md) for local `v0.21.0` closure; see `evidence/v021/RELEASE_CHECKLIST_V021.md` and [docs/ROADMAP_V1.md](docs/ROADMAP_V1.md).
+
+### Fixed
+
+- **Rust Trap Loader & Comment Masking (`crates/stigmerig-scan/src/traps.rs`):** Fixed dual `id`/`trap_id` serde loading and comment masking so non-Rust files retain comment traps during Rust scans (`43/43` workspace release tests, `12/12` shadow parity, `2,085` pytest passed).
+
 ## [0.20.0] - 2026-12-26
 
 ### Added

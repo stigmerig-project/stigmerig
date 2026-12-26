@@ -13,6 +13,7 @@ import subprocess
 import sys
 from typing import Any, Optional, Sequence
 
+from stigmerig.safe_io import is_reparse_or_junction as _safe_is_link
 from stigmerig.traps import DEFAULT_PRUNED_DIRS
 
 
@@ -132,19 +133,15 @@ def _is_airgap_part(name: str) -> bool:
 def _dir_has_sentinel(dirpath: Path, sentinel_files: set[str]) -> bool:
     """Return True if any sentinel marker file (including default airgap marker) exists directly inside dirpath."""
     try:
-        for entry in os.scandir(dirpath):
-            low = entry.name.casefold()
-            if low == _AIRGAP_SENTINEL_CF or low in sentinel_files:
-                return True
+        return any(e.name.casefold() == _AIRGAP_SENTINEL_CF or e.name.casefold() in sentinel_files for e in os.scandir(dirpath))
     except OSError:
         return True
-    return False
 
 
 def _is_link_or_junction(path: Path) -> bool:
     """Return True if path is a POSIX/Windows symlink or NTFS reparse junction."""
     try:
-        return path.is_symlink() or (hasattr(path, "is_junction") and bool(path.is_junction()))
+        return _safe_is_link(path)
     except OSError:
         return True
 
@@ -161,10 +158,9 @@ def _has_ancestor_sentinel(target: Path, root: Path, sentinel_files: set[str]) -
                 return False
         except OSError:
             return False
-        parent = cur.parent
-        if parent == cur:
+        if cur.parent == cur:
             return False
-        cur = parent
+        cur = cur.parent
 
 
 def _is_scannable_file(filepath: Path, ignore_files: set[str]) -> bool:
@@ -569,47 +565,35 @@ def run_secret_scan(root: str | Path, **options: Any) -> dict[str, Any]:
 
 
 def scan_secrets_in_paths(
-    root: str | Path,
-    paths: Optional[Sequence[str | Path]] = None,
-    staged_only: bool = False,
-    git_history: int = 0,
-    extra_pruned_dirs: Sequence[str] = (),
-    sentinel_files: Sequence[str] = (),
+    root: str | Path, paths: Optional[Sequence[str | Path]] = None, staged_only: bool = False,
+    git_history: int = 0, extra_pruned_dirs: Sequence[str] = (), sentinel_files: Sequence[str] = (),
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Scan workspace or repository paths for secret and credential leaks."""
-    _ALLOWED = {"ignore_files", "extra_patterns", "entropy", "max_files", "allow_large_root"}
-    unexpected = set(kwargs) - _ALLOWED
+    unexpected = set(kwargs) - {"ignore_files", "extra_patterns", "entropy", "max_files", "allow_large_root"}
     if unexpected:
         raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(unexpected))}")
     return run_secret_scan(
-        root,
-        paths=paths,
-        staged_only=staged_only,
-        git_history=git_history,
-        extra_pruned_dirs=extra_pruned_dirs,
-        sentinel_files=sentinel_files,
-        ignore_files=kwargs.get("ignore_files", ()),
-        extra_patterns=kwargs.get("extra_patterns", ()),
-        entropy=bool(kwargs.get("entropy", False)),
-        max_files=kwargs.get("max_files"),
-        allow_large_root=bool(kwargs.get("allow_large_root", False)),
+        root, paths=paths, staged_only=staged_only, git_history=git_history,
+        extra_pruned_dirs=extra_pruned_dirs, sentinel_files=sentinel_files, **kwargs,
     )
 
 
 def add_secrets_parser(subparsers: Any) -> argparse.ArgumentParser:
     """Register `stigmerig secrets scan` CLI parser."""
     p_sec = subparsers.add_parser("secrets", help="Scan files and staged diffs for credential leaks")
-    sec_sub = p_sec.add_subparsers(dest="subcommand", required=True)
-    p_scan = sec_sub.add_parser("scan", help="Scan directory, staged files, or explicit paths")
-    p_scan.add_argument("--root", default=None, help="Repository or directory root (defaults to --rig-dir parent when explicit)")
-    p_scan.add_argument("--staged", action="store_true", help="Scan only git staged files")
-    p_scan.add_argument("--paths", nargs="+", default=None, help="Explicit file or directory paths")
-    p_scan.add_argument("--git-history", type=int, default=0, help="Scan last N commits in git history")
-    p_scan.add_argument("--entropy", action="store_true", default=False, help="Enable opt-in Shannon-entropy DLP scanning")
-    p_scan.add_argument("--max-files", type=int, default=10000, dest="max_files", help="Abort directory walk if scannable files exceed limit")
-    p_scan.add_argument("--allow-large-root", action="store_true", default=False, dest="allow_large_root", help="Bypass --max-files guard")
-    p_scan.add_argument("--json", action="store_true", help="Emit structured JSON output")
+    p_scan = p_sec.add_subparsers(dest="subcommand", required=True).add_parser("scan", help="Scan directory, staged files, or explicit paths")
+    for flag, opts in (
+        ("--root", {"default": None, "help": "Repository or directory root"}),
+        ("--staged", {"action": "store_true", "help": "Scan only git staged files"}),
+        ("--paths", {"nargs": "+", "default": None, "help": "Explicit file or directory paths"}),
+        ("--git-history", {"type": int, "default": 0, "help": "Scan last N commits in git history"}),
+        ("--entropy", {"action": "store_true", "default": False, "help": "Enable Shannon-entropy DLP scanning"}),
+        ("--max-files", {"type": int, "default": 10000, "dest": "max_files", "help": "Abort walk if files exceed limit"}),
+        ("--allow-large-root", {"action": "store_true", "default": False, "dest": "allow_large_root", "help": "Bypass --max-files"}),
+        ("--json", {"action": "store_true", "help": "Emit structured JSON output"}),
+    ):
+        p_scan.add_argument(flag, **opts)
     return p_sec
 
 

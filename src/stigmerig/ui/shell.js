@@ -227,7 +227,7 @@ function _syncUpdateBanner() {
 }
 
 function _buildFooter() {
-  const ver = SafeDOM.el('span', { className: 'mono', text: 'stigmerig v0.14.0 loopback 127.0.0.1' });
+  const ver = SafeDOM.el('span', { className: 'mono', text: 'stigmerig loopback 127.0.0.1' });
   _app.els.footerVer = ver;
   return SafeDOM.el('footer', { className: 'sr-footer' },
     ver,
@@ -238,7 +238,7 @@ function _buildFooter() {
 function _renderFallbackView(tabId) {
   return SafeDOM.el('section', { className: 'sr-card' },
     SafeDOM.el('h2', { className: 'sr-section-title', text: `${tabId.toUpperCase()} view loading` }),
-    SafeDOM.el('p', { className: 'muted', text: 'Module scheduled in Wave 3.' }),
+    SafeDOM.el('p', { className: 'muted', text: 'Module unavailable.' }),
   );
 }
 

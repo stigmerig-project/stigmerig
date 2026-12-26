@@ -2,7 +2,7 @@
 //!
 //! Mirrors `src/stigmerig/traps_engine.py` JSON schema and caps.
 
-use crate::lexer::mask_comments_only;
+use crate::lexer::{mask_comments_only, mask_rust_cfg_test_blocks};
 use crate::safe_walk::{read_regular_nonlink_bytes, walk_safe, SafeEntry, WalkOptions};
 use crate::ScanError;
 use rayon::prelude::*;
@@ -25,7 +25,6 @@ pub const DEFAULT_EXCLUDED_FILENAMES: &[&str] = &[
 /// Loaded trap definition from `traps.json` or starter packs.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TrapDef {
-    #[serde(alias = "id")]
     pub trap_id: String,
     #[serde(default)]
     pub title: String,
@@ -118,6 +117,68 @@ pub fn validate_linear_traps(traps: &[TrapDef]) -> Result<(), ScanError> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+struct RawTrapDef {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    trap_id: Option<String>,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    domain: String,
+    #[serde(default)]
+    forbidden: Option<String>,
+    #[serde(default)]
+    forbidden_claim_or_action: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    remediation: Option<String>,
+    #[serde(default)]
+    remediation_atom: Option<String>,
+    #[serde(default)]
+    trigger_pattern: String,
+    #[serde(default)]
+    file_glob: String,
+    #[serde(default)]
+    target_globs: Vec<String>,
+    #[serde(default)]
+    match_mode: String,
+    #[serde(default)]
+    ignore_comments: bool,
+    #[serde(default)]
+    status: String,
+}
+
+fn first_nonempty(candidates: &[Option<String>]) -> String {
+    for s in candidates.iter().flatten() {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    String::new()
+}
+
+impl From<RawTrapDef> for TrapDef {
+    fn from(raw: RawTrapDef) -> Self {
+        Self {
+            trap_id: first_nonempty(&[raw.trap_id, raw.id]),
+            title: raw.title,
+            domain: raw.domain,
+            forbidden: first_nonempty(&[raw.forbidden, raw.forbidden_claim_or_action, raw.reason]),
+            remediation: first_nonempty(&[raw.remediation, raw.remediation_atom]),
+            trigger_pattern: raw.trigger_pattern,
+            file_glob: raw.file_glob,
+            target_globs: raw.target_globs,
+            match_mode: raw.match_mode,
+            ignore_comments: raw.ignore_comments,
+            status: raw.status,
+        }
+    }
+}
+
 /// Load promoted traps from a `traps.json` registry file.
 ///
 /// # Errors
@@ -141,10 +202,11 @@ pub fn load_promoted_traps_file(path: &Path) -> Result<Vec<TrapDef>, ScanError> 
         if status != "promoted" {
             continue;
         }
-        if let Ok(def) = serde_json::from_value::<TrapDef>(item.clone()) {
-            if !def.trigger_pattern.trim().is_empty() {
-                out.push(def);
-            }
+        let parsed: RawTrapDef = serde_json::from_value(item.clone())
+            .map_err(|e| ScanError::Config(format!("parse trap entry {}: {e}", path.display())))?;
+        let def = TrapDef::from(parsed);
+        if !def.trigger_pattern.trim().is_empty() {
+            out.push(def);
         }
     }
     Ok(out)
@@ -369,8 +431,14 @@ fn scan_content_with_compiled(
         if !trap_matches_path(&trap.globs, rel_posix) {
             continue;
         }
-        let scan_text = if trap.def.ignore_comments || trap.rust_cfg_mask {
+        let is_rust = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("rs"));
+        let scan_text = if trap.def.ignore_comments {
             mask_comments_only(path, orig_content, trap.rust_cfg_mask)
+        } else if trap.rust_cfg_mask && is_rust {
+            mask_rust_cfg_test_blocks(orig_content)
         } else {
             orig_content.to_string()
         };

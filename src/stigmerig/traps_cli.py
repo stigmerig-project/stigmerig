@@ -138,83 +138,97 @@ def validate_traps_cli_args(args: argparse.Namespace, rig_dir: Optional[Path] = 
         _validate_scan_or_freshness_args(args, subcommand, rig_dir)
     return reg_path
 
+def _add_specs(parser: Any, specs: Sequence[Tuple[Tuple[str, ...], Dict[str, Any]]]) -> None:
+    for flags, opts in specs:
+        parser.add_argument(*flags, **opts)
+
+
 def _add_freshness_and_receipt_parsers(traps_sub: Any) -> None:
     """Register `traps freshness` and `traps verify-receipt` subparsers."""
-    p_fresh = traps_sub.add_parser("freshness", help="Check annotation expiration and stale tracked files")
-    p_fresh.add_argument("paths", nargs="*", default=None, help="Files or directories to check (defaults to repo root if omitted)")
-    p_fresh.add_argument("--targets-json", default=None, dest="targets_json", help="Path to platform targets / freshness override JSON file")
-    p_fresh.add_argument("--stale-days", type=int, default=None, dest="stale_days", help="Threshold in days for flagging untouched tracked files as stale")
-    p_fresh.add_argument("--fail-on-expired", action="store_true", dest="fail_on_expired", help="Exit with code 1 when expired annotations are found")
-    p_fresh.add_argument("--json", action="store_true", help="Emit structured JSON freshness report")
+    _add_specs(traps_sub.add_parser("freshness", help="Check annotation expiration and stale tracked files"), (
+        (("paths",), {"nargs": "*", "default": None, "help": "Files or directories to check (defaults to repo root)"}),
+        (("--targets-json",), {"default": None, "dest": "targets_json", "help": "Platform targets / freshness override JSON"}),
+        (("--stale-days",), {"type": int, "default": None, "dest": "stale_days", "help": "Stale tracked file threshold in days"}),
+        (("--fail-on-expired",), {"action": "store_true", "dest": "fail_on_expired", "help": "Exit 1 on expired annotations"}),
+        (("--json",), {"action": "store_true", "help": "Emit structured JSON freshness report"}),
+    ))
+    _add_specs(traps_sub.add_parser("verify-receipt", help="Validate a Hunter-Verifier AppSec receipt JSON file"), (
+        (("--file",), {"required": True, "help": "Path to Hunter-Verifier receipt JSON"}),
+        (("--json",), {"action": "store_true", "help": "Emit structured JSON validation result"}),
+    ))
 
-    p_vr = traps_sub.add_parser("verify-receipt", help="Validate a Hunter-Verifier AppSec receipt JSON file")
-    p_vr.add_argument("--file", required=True, help="Path to Hunter-Verifier receipt JSON")
-    p_vr.add_argument("--json", action="store_true", help="Emit structured JSON validation result")
 
 def _add_scan_parser(traps_sub: Any) -> None:
     """Register `stigmerig traps scan` subparser with --full and baseline flags."""
-    p_scan = traps_sub.add_parser("scan", help="Scan polyglot source files against active trap invariants")
-    p_scan.add_argument("paths", nargs="*", default=None, help="Files or directories to scan (defaults to '.' if omitted)")
-    p_scan.add_argument("--root", default=None, dest="root", help="Root directory to scan (merged ahead of positional paths)")
-    p_scan.add_argument("--registry", default=None, help="Path to trap registry JSON (defaults to <rig_dir>/traps.json)")
-    p_scan.add_argument("--include-candidates", action="store_true", help="Include candidate traps in addition to promoted traps")
-    p_scan.add_argument("--json", action="store_true", help="Emit structured JSON scan report")
-    p_scan.add_argument("--write-baseline", default=None, dest="write_baseline", help="Write current scan violation fingerprints to a baseline JSON file")
-    p_scan.add_argument("--baseline", default=None, dest="baseline", help="Path to baseline JSON file; suppress recorded violation counts and fail only on new or excess violations")
-    p_scan.add_argument("--staged", action="store_true", default=False, help="Scan only git-staged files (fast pre-commit mode)")
-    p_scan.add_argument("--full", action="store_true", default=False, help="Force uncached full-tree scan ignoring default_targets and scan cache")
+    _add_specs(traps_sub.add_parser("scan", help="Scan polyglot source files against active trap invariants"), (
+        (("paths",), {"nargs": "*", "default": None, "help": "Files or directories to scan (defaults to '.')"}),
+        (("--root",), {"default": None, "dest": "root", "help": "Root directory to scan ahead of positional paths"}),
+        (("--registry",), {"default": None, "help": "Path to trap registry JSON (defaults to <rig_dir>/traps.json)"}),
+        (("--include-candidates",), {"action": "store_true", "help": "Include candidate traps alongside promoted traps"}),
+        (("--json",), {"action": "store_true", "help": "Emit structured JSON scan report"}),
+        (("--write-baseline",), {"default": None, "dest": "write_baseline", "help": "Write violation fingerprints baseline JSON"}),
+        (("--baseline",), {"default": None, "dest": "baseline", "help": "Suppress recorded baseline violation counts"}),
+        (("--staged",), {"action": "store_true", "default": False, "help": "Scan only git-staged files"}),
+        (("--full",), {"action": "store_true", "default": False, "help": "Force uncached full-tree scan"}),
+    ))
 
 
 def _add_verify_and_seed_parsers(traps_sub: Any) -> None:
-    p_verify = traps_sub.add_parser("verify", help="Verify trap regexes, positive/negative fixtures, and promoted remediations")
-    p_verify.add_argument("--registry", default=None, help="Path to trap registry JSON (defaults to <rig_dir>/traps.json)")
-    p_verify.add_argument("--include-candidates", action="store_true", help="Verify candidate traps in addition to promoted traps")
-    p_verify.add_argument("--json", action="store_true", help="Emit structured JSON verification report")
-    p_seed = traps_sub.add_parser("seed", help="Seed opt-in polyglot starter trap packs")
-    p_seed.add_argument("--pack", required=True, choices=[*STARTER_TRAP_PACKS.keys(), *OPT_IN_TRAP_PACKS.keys(), "all"], help="Starter pack to seed")
-    p_seed.add_argument("--status", choices=["candidate", "promoted"], default="promoted", help="Lifecycle status for newly seeded traps (default: promoted)")
-    p_seed.add_argument("--registry", default=None, help="Path to trap registry JSON (defaults to <rig_dir>/traps.json)")
-    p_seed.add_argument("--json", action="store_true", help="Emit structured JSON seed report")
+    _add_specs(traps_sub.add_parser("verify", help="Verify trap regexes, positive/negative fixtures, and promoted remediations"), (
+        (("--registry",), {"default": None, "help": "Path to trap registry JSON (defaults to <rig_dir>/traps.json)"}),
+        (("--include-candidates",), {"action": "store_true", "help": "Verify candidate traps alongside promoted traps"}),
+        (("--strict-dfa",), {"action": "store_true", "dest": "strict_dfa", "help": "Reject lookarounds/backrefs outside allowlist"}),
+        (("--json",), {"action": "store_true", "help": "Emit structured JSON verification report"}),
+    ))
+    _add_specs(traps_sub.add_parser("seed", help="Seed opt-in polyglot starter trap packs"), (
+        (("--pack",), {"required": True, "choices": [*STARTER_TRAP_PACKS.keys(), *OPT_IN_TRAP_PACKS.keys(), "all"], "help": "Starter pack"}),
+        (("--status",), {"choices": ["candidate", "promoted"], "default": "promoted", "help": "Lifecycle status for seeded traps"}),
+        (("--registry",), {"default": None, "help": "Path to trap registry JSON (defaults to <rig_dir>/traps.json)"}),
+        (("--json",), {"action": "store_true", "help": "Emit structured JSON seed report"}),
+    ))
 
 
 def _add_register_parser(traps_sub: Any) -> None:
-    p_reg = traps_sub.add_parser("register", help="Register a codified trap invariant with positive and negative fixtures")
-    p_reg.add_argument("--title", required=True, help="Human-readable trap title")
-    p_reg.add_argument("--pattern", required=True, help="Trigger regex pattern (max 200 chars)")
-    p_reg.add_argument("--positive-fixture", required=True, dest="positive_fixture", help="Fixture text that must match the trigger pattern")
-    p_reg.add_argument("--negative-fixture", required=True, dest="negative_fixture", help="Fixture text that must not match the trigger pattern")
-    p_reg.add_argument("--forbidden", "--reason", dest="forbidden", default=None, help="Forbidden claim, code construct, or blocker rationale")
-    p_reg.add_argument("--remediation", default=None, help="Prescriptive root-cause remediation (>= 20 chars required when promoted)")
-    p_reg.add_argument("--domain", default="general", help="Domain identifier (default: general)")
-    p_reg.add_argument("--source-trace", default="cli:manual", dest="source_trace", help="Lineage or provenance trace (default: cli:manual)")
-    p_reg.add_argument("--status", choices=["candidate", "promoted"], default="candidate", help="Trap lifecycle status (default: candidate)")
-    p_reg.add_argument("--target-globs", nargs="*", default=None, dest="target_globs", help="Optional POSIX glob patterns scoping applicable files")
-    p_reg.add_argument("--match-mode", choices=["line", "multiline"], default="line", dest="match_mode", help="Regex matching mode (default: line)")
-    p_reg.add_argument("--ignore-comments", action="store_true", default=False, dest="ignore_comments", help="Mask source comments when evaluating this trap")
-    p_reg.add_argument("--id", "--trap-id", dest="id", default=None, help="Explicit trap ID (auto-assigned if omitted)")
-    p_reg.add_argument("--registry", default=None, help="Path to trap registry JSON (defaults to <rig_dir>/traps.json)")
-    p_reg.add_argument("--json", action="store_true", help="Emit structured JSON registration output")
+    _add_specs(traps_sub.add_parser("register", help="Register a codified trap invariant with positive and negative fixtures"), (
+        (("--title",), {"required": True, "help": "Human-readable trap title"}),
+        (("--pattern",), {"required": True, "help": "Trigger regex pattern (max 200 chars)"}),
+        (("--positive-fixture",), {"required": True, "dest": "positive_fixture", "help": "Fixture that must match"}),
+        (("--negative-fixture",), {"required": True, "dest": "negative_fixture", "help": "Fixture that must not match"}),
+        (("--forbidden", "--reason"), {"dest": "forbidden", "default": None, "help": "Forbidden construct or rationale"}),
+        (("--remediation",), {"default": None, "help": "Prescriptive root-cause remediation (>= 20 chars if promoted)"}),
+        (("--domain",), {"default": "general", "help": "Domain identifier (default: general)"}),
+        (("--source-trace",), {"default": "cli:manual", "dest": "source_trace", "help": "Lineage trace"}),
+        (("--status",), {"choices": ["candidate", "promoted"], "default": "candidate", "help": "Lifecycle status"}),
+        (("--target-globs",), {"nargs": "*", "default": None, "dest": "target_globs", "help": "POSIX glob scope"}),
+        (("--match-mode",), {"choices": ["line", "multiline"], "default": "line", "dest": "match_mode", "help": "Match mode"}),
+        (("--ignore-comments",), {"action": "store_true", "default": False, "dest": "ignore_comments", "help": "Mask comments"}),
+        (("--id", "--trap-id"), {"dest": "id", "default": None, "help": "Explicit trap ID"}),
+        (("--registry",), {"default": None, "help": "Path to trap registry JSON"}),
+        (("--json",), {"action": "store_true", "help": "Emit structured JSON registration output"}),
+    ))
 
 
 def _add_promote_and_dismiss_parsers(traps_sub: Any) -> None:
-    p_prom = traps_sub.add_parser("promote", help="Promote a candidate trap invariant in-place while preserving provenance traces")
-    p_prom.add_argument("--id", "--trap-id", dest="id", required=True, help="Trap ID to promote")
-    p_prom.add_argument("--registry", default=None, help="Path to trap registry JSON (defaults to <rig_dir>/traps.json)")
-    p_prom.add_argument("--pattern", default=None, help="Source-code regex pattern (required when promoting raw harvested blockers)")
-    p_prom.add_argument("--positive-fixture", default=None, dest="positive_fixture", help="Positive fixture text that must trigger the trap")
-    p_prom.add_argument("--negative-fixture", default=None, dest="negative_fixture", help="Negative fixture text that must pass cleanly")
-    p_prom.add_argument("--remediation", default=None, help="Prescriptive root-cause remediation (>= 20 chars, non-stub)")
-    p_prom.add_argument("--forbidden", "--reason", dest="forbidden", default=None, help="Updated forbidden claim or failure rationale")
-    p_prom.add_argument("--domain", default=None, help="Optional domain identifier")
-    p_prom.add_argument("--title", default=None, help="Optional updated trap title")
-    p_prom.add_argument("--target-globs", nargs="*", default=None, dest="target_globs", help="Optional target POSIX glob patterns")
-    p_prom.add_argument("--match-mode", choices=["line", "multiline"], default=None, dest="match_mode", help="Optional regex matching mode")
-    p_prom.add_argument("--json", action="store_true", help="Emit structured JSON promotion result")
-    p_dis = traps_sub.add_parser("dismiss", help="Dismiss a candidate or active trap invariant")
-    p_dis.add_argument("--id", "--trap-id", dest="id", required=True, help="Trap ID to dismiss")
-    p_dis.add_argument("--reason", default="Operator dismissed", help="Dismissal rationale (default: 'Operator dismissed')")
-    p_dis.add_argument("--registry", default=None, help="Path to trap registry JSON (defaults to <rig_dir>/traps.json)")
-    p_dis.add_argument("--json", action="store_true", help="Emit structured JSON dismissal result")
+    _add_specs(traps_sub.add_parser("promote", help="Promote a candidate trap invariant in-place while preserving provenance traces"), (
+        (("--id", "--trap-id"), {"dest": "id", "required": True, "help": "Trap ID to promote"}),
+        (("--registry",), {"default": None, "help": "Path to trap registry JSON"}),
+        (("--pattern",), {"default": None, "help": "Source-code regex pattern"}),
+        (("--positive-fixture",), {"default": None, "dest": "positive_fixture", "help": "Positive fixture text"}),
+        (("--negative-fixture",), {"default": None, "dest": "negative_fixture", "help": "Negative fixture text"}),
+        (("--remediation",), {"default": None, "help": "Prescriptive root-cause remediation (>= 20 chars)"}),
+        (("--forbidden", "--reason"), {"dest": "forbidden", "default": None, "help": "Updated forbidden rationale"}),
+        (("--domain",), {"default": None, "help": "Optional domain identifier"}),
+        (("--title",), {"default": None, "help": "Optional updated trap title"}),
+        (("--target-globs",), {"nargs": "*", "default": None, "dest": "target_globs", "help": "Optional POSIX globs"}),
+        (("--match-mode",), {"choices": ["line", "multiline"], "default": None, "dest": "match_mode", "help": "Match mode"}),
+        (("--json",), {"action": "store_true", "help": "Emit structured JSON promotion result"}),
+    ))
+    _add_specs(traps_sub.add_parser("dismiss", help="Dismiss a candidate or active trap invariant"), (
+        (("--id", "--trap-id"), {"dest": "id", "required": True, "help": "Trap ID to dismiss"}),
+        (("--reason",), {"default": "Operator dismissed", "help": "Dismissal rationale"}),
+        (("--registry",), {"default": None, "help": "Path to trap registry JSON"}),
+        (("--json",), {"action": "store_true", "help": "Emit structured JSON dismissal result"}),
+    ))
 
 
 def add_traps_parser(subparsers: Any) -> None:
@@ -777,7 +791,9 @@ def _run_scan_cli(args: argparse.Namespace, rig_dir: Path, reg_path: Path) -> in
 
 def _run_verify_cli(args: argparse.Namespace, reg_path: Path) -> int:
     ok, errors, count = _traps_mod().verify_trap_fixtures(
-        reg_path, include_candidates=bool(args.include_candidates), require_prescriptive_on_promoted=True
+        reg_path, include_candidates=bool(args.include_candidates),
+        require_prescriptive_on_promoted=True,
+        strict_linear=bool(getattr(args, "strict_dfa", False)),
     )
     if args.json:
         print(json.dumps({"ok": ok, "success": ok, "registry": str(reg_path), "verified_traps": count, "errors": errors}, indent=2))

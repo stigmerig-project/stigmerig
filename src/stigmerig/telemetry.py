@@ -202,29 +202,13 @@ def evaluate_western_electric_bands(
 
 
 _EVENT_TYPE_MAP: Dict[str, str] = {
-    "AGENT CREATED": "created",
-    "TASK_CREATED": "created",
-    "CREATED": "created",
-    "AGENT CLAIMED": "claimed",
-    "AGENT WORKING": "claimed",
-    "CLAIMED": "claimed",
-    "AGENT DONE": "completed",
-    "AGENT_DONE": "completed",
-    "TASK_COMPLETE": "completed",
-    "TASK_COMPLETED": "completed",
-    "TASK_COMPLETION": "completed",
-    "TASK_DONE": "completed",
-    "COMPLETED": "completed",
-    "AGENT BLOCKED": "blocked",
-    "TASK_BLOCKED": "blocked",
-    "BLOCKED": "blocked",
-    "AGENT CANCELLED": "cancelled",
-    "TASK_CANCELLED": "cancelled",
-    "CANCELLED": "cancelled",
-    "AGENT REVIEW": "review",
-    "TASK_REVIEW": "review",
-    "REVIEW_SUBMITTED": "review",
-    "REVIEW": "review",
+    "AGENT CREATED": "created", "TASK_CREATED": "created", "CREATED": "created",
+    "AGENT CLAIMED": "claimed", "AGENT WORKING": "claimed", "CLAIMED": "claimed",
+    "AGENT DONE": "completed", "AGENT_DONE": "completed", "TASK_COMPLETE": "completed",
+    "TASK_COMPLETED": "completed", "TASK_COMPLETION": "completed", "TASK_DONE": "completed", "COMPLETED": "completed",
+    "AGENT BLOCKED": "blocked", "TASK_BLOCKED": "blocked", "BLOCKED": "blocked",
+    "AGENT CANCELLED": "cancelled", "TASK_CANCELLED": "cancelled", "CANCELLED": "cancelled",
+    "AGENT REVIEW": "review", "TASK_REVIEW": "review", "REVIEW_SUBMITTED": "review", "REVIEW": "review",
     "SELF_EXECUTION_OVERRIDE": "self_execution_override",
 }
 
@@ -1073,46 +1057,22 @@ class TelemetryExporter:
         if self.db.queue_db_path.is_file():
             with self.db.get_queue_conn() as conn:
                 has_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_usage'").fetchone()
-                rows = (
-                    conn.execute(
-                        "SELECT u.id, u.task_id, u.stage, u.model, u.tokens_in, u.tokens_out, "
-                        "u.cost_usd, u.duration_ms, u.agent, u.created_at, t.parent_id "
-                        "FROM task_usage u LEFT JOIN tasks t ON t.id = u.task_id ORDER BY u.id ASC"
-                    ).fetchall()
-                    if has_tbl
-                    else []
-                )
+                rows = conn.execute("SELECT u.id, u.task_id, u.stage, u.model, u.tokens_in, u.tokens_out, u.cost_usd, u.duration_ms, u.agent, u.created_at, t.parent_id FROM task_usage u LEFT JOIN tasks t ON t.id = u.task_id ORDER BY u.id ASC").fetchall() if has_tbl else []
             for r in rows:
-                attrs: List[Dict[str, Any]] = [
+                attrs = [
                     {"key": "stigmerig.task_id", "value": {"stringValue": str(r["task_id"])}},
                     {"key": "stigmerig.epic_id", "value": {"stringValue": str(r["parent_id"] or r["task_id"])}},
                     {"key": "stigmerig.stage", "value": {"stringValue": str(r["stage"])}},
                     {"key": "gen_ai.usage.input_tokens", "value": {"intValue": int(r["tokens_in"] or 0)}},
                     {"key": "gen_ai.usage.output_tokens", "value": {"intValue": int(r["tokens_out"] or 0)}},
                 ]
-                if r["model"]:
-                    attrs.append({"key": "gen_ai.request.model", "value": {"stringValue": str(r["model"])}})
-                if r["cost_usd"] is not None:
-                    attrs.append({"key": "gen_ai.usage.cost_usd", "value": {"doubleValue": float(r["cost_usd"])}})
-                if r["agent"]:
-                    attrs.append({"key": "stigmerig.agent", "value": {"stringValue": str(r["agent"])}})
-                spans.append({
-                    "spanId": f"{int(r['id']):016x}",
-                    "name": f"stigmerig.{r['stage']}",
-                    "startTime": str(r["created_at"]),
-                    "durationMs": int(r["duration_ms"] or 0),
-                    "attributes": attrs,
-                })
+                for col, k, vtype, cast in (("model", "gen_ai.request.model", "stringValue", str), ("cost_usd", "gen_ai.usage.cost_usd", "doubleValue", float), ("agent", "stigmerig.agent", "stringValue", str)):
+                    if r[col] is not None and r[col] != "":
+                        attrs.append({"key": k, "value": {vtype: cast(r[col])}})
+                spans.append({"spanId": f"{int(r['id']):016x}", "name": f"stigmerig.{r['stage']}", "startTime": str(r["created_at"]), "durationMs": int(r["duration_ms"] or 0), "attributes": attrs})
         if include_governance:
-            for gov_span in (self._build_mcp_rbac_otel_span(), self._build_audit_chain_otel_span()):
-                if gov_span is not None:
-                    spans.append(gov_span)
-        return {
-            "resourceSpans": [{
-                "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "stigmerig"}}]},
-                "scopeSpans": [{"scope": {"name": "stigmerig.telemetry.genai"}, "spans": spans}],
-            }]
-        }
+            spans.extend(s for s in (self._build_mcp_rbac_otel_span(), self._build_audit_chain_otel_span()) if s is not None)
+        return {"resourceSpans": [{"resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "stigmerig"}}]}, "scopeSpans": [{"scope": {"name": "stigmerig.telemetry.genai"}, "spans": spans}]}]}
 
     def compute_mcp_rbac_metrics(self) -> Dict[str, Any]:
         """Read opt-in aggregate MCP RBAC counters without importing mcp_* modules."""
@@ -1164,27 +1124,15 @@ class TelemetryExporter:
         ]
         usage = self.compute_token_usage_metrics().get("totals") or {}
         if int(usage.get("total_tokens") or 0) > 0:
-            lines.append(
-                f"- **Recorded Usage**: {usage['total_tokens']} tokens (in={usage['tokens_in']}, out={usage['tokens_out']}) | **Cost**: ${usage['cost_usd']:.4f} | **Records**: {usage['records']}"
-            )
+            lines.append(f"- **Recorded Usage**: {usage['total_tokens']} tokens (in={usage['tokens_in']}, out={usage['tokens_out']}) | **Cost**: ${usage['cost_usd']:.4f} | **Records**: {usage['records']}")
         return "\n".join(lines) + "\n"
 
     def generate_metrics_markdown(self, events: Optional[List[Dict[str, Any]]] = None, *, raw: bool = True) -> str:
         """Render task durations and governance summary in markdown."""
-        shared_events = self.get_events() if events is None else events
-        metrics = (
-            self.compute_duration_metrics(shared_events)
-            if inspect.signature(self.compute_duration_metrics).parameters
-            else self.compute_duration_metrics()
-        )
-        gov = (
-            self.compute_topology_and_dmv_metrics(shared_events)
-            if inspect.signature(self.compute_topology_and_dmv_metrics).parameters
-            else self.compute_topology_and_dmv_metrics()
-        )
-        if not raw:
-            return self._render_compact_metrics_md(metrics, gov)
-        return self._render_full_metrics_md(metrics, gov)
+        shared = self.get_events() if events is None else events
+        metrics = self.compute_duration_metrics(shared) if inspect.signature(self.compute_duration_metrics).parameters else self.compute_duration_metrics()
+        gov = self.compute_topology_and_dmv_metrics(shared) if inspect.signature(self.compute_topology_and_dmv_metrics).parameters else self.compute_topology_and_dmv_metrics()
+        return self._render_full_metrics_md(metrics, gov) if raw else self._render_compact_metrics_md(metrics, gov)
 
     def _render_full_metrics_md(self, metrics: Sequence[Mapping[str, Any]], gov: Mapping[str, Any]) -> str:
         """Render full per-task duration, epic topology, and trap tables."""
@@ -1304,59 +1252,27 @@ def _load_friction_jsonl_safe(rig_dir: Path, *, limit: Optional[int] = None) -> 
     return entries[-limit:] if (limit is not None and limit > 0) else entries
 
 
-def render_friction_report(
-    entries: Sequence[Dict[str, Any]],
-    as_json: bool = False,
-) -> str:
+def render_friction_report(entries: Sequence[Dict[str, Any]], as_json: bool = False) -> str:
     """Render sanitized active post-ship friction entries grouped by task and frequency."""
     by_task: Dict[str, int] = {}
     note_counts: Dict[str, int] = {}
-    normalized_entries: List[Dict[str, Any]] = []
-    for entry in entries:
-        if not isinstance(entry, Mapping):
-            continue
-        item = _sanitize_friction_entry(entry)
-        normalized_entries.append(item)
+    normalized = [_sanitize_friction_entry(e) for e in entries if isinstance(e, Mapping)]
+    for item in normalized:
         tid = item["task_id"] or "-"
         by_task[tid] = by_task.get(tid, 0) + 1
-        note_text = item["note"]
-        if note_text:
-            note_counts[note_text] = note_counts.get(note_text, 0) + 1
-
-    by_note = [
-        {"note": note, "count": count}
-        for note, count in sorted(note_counts.items(), key=lambda kv: (-kv[1], kv[0]))
-    ]
+        if item["note"]:
+            note_counts[item["note"]] = note_counts.get(item["note"], 0) + 1
+    by_note = [{"note": n, "count": c} for n, c in sorted(note_counts.items(), key=lambda kv: (-kv[1], kv[0]))]
     if as_json:
-        return json.dumps(
-            {
-                "total_entries": len(normalized_entries),
-                "by_task": dict(sorted(by_task.items())),
-                "by_note": by_note,
-                "entries": normalized_entries,
-            },
-            indent=2,
-        )
-
-    if not normalized_entries:
+        return json.dumps({"total_entries": len(normalized), "by_task": dict(sorted(by_task.items())), "by_note": by_note, "entries": normalized}, indent=2)
+    if not normalized:
         return "# StigmeRig Agent Friction Log\n\n_No active friction entries recorded._\n"
-
-    lines = [
-        "# StigmeRig Agent Friction Log",
-        "",
-        f"Total active entries: **{len(normalized_entries)}**",
-        "",
-        "| Timestamp | Task | Agent | Stage | Note |",
-        "| :--- | :--- | :--- | :--- | :--- |",
-    ]
-    for item in normalized_entries:
-        lines.append(
-            f"| `{_escape_md_cell(str(item.get('ts') or '-'))}` | "
-            f"`{_escape_md_cell(str(item.get('task_id') or '-'))}` | "
-            f"{_escape_md_cell(str(item.get('agent') or '-'))} | "
-            f"`{_escape_md_cell(str(item.get('stage') or '-'))}` | "
-            f"{_escape_md_cell(str(item.get('note') or ''))} |"
-        )
+    lines = ["# StigmeRig Agent Friction Log", "", f"Total active entries: **{len(normalized)}**", "", "| Timestamp | Task | Agent | Stage | Note |", "| :--- | :--- | :--- | :--- | :--- |"]
+    lines.extend(
+        f"| `{_escape_md_cell(str(it.get('ts') or '-'))}` | `{_escape_md_cell(str(it.get('task_id') or '-'))}` | "
+        f"{_escape_md_cell(str(it.get('agent') or '-'))} | `{_escape_md_cell(str(it.get('stage') or '-'))}` | {_escape_md_cell(str(it.get('note') or ''))} |"
+        for it in normalized
+    )
     return "\n".join(lines) + "\n"
 
 
@@ -1420,15 +1336,13 @@ def _sanitize_rbac_updated_at(raw_ts: Any) -> Optional[str]:
 
 def _read_rbac_enabled_flag(rig_dir: Path) -> bool:
     from stigmerig.db import _is_link_or_junction
+    from stigmerig.safe_io import read_regular_nonlink_json
 
     cfg_path = rig_dir / "rig.json"
     if not cfg_path.is_file() or _is_link_or_junction(cfg_path):
         return False
     try:
-        from stigmerig.safe_io import read_regular_nonlink_json
-
-        raw_cfg = read_regular_nonlink_json(cfg_path)
-        mcp_cfg = raw_cfg.get("mcp") if isinstance(raw_cfg, dict) else None
+        mcp_cfg = read_regular_nonlink_json(cfg_path).get("mcp")
         return isinstance(mcp_cfg, dict) and mcp_cfg.get("audit_rbac") is True
     except (OSError, ValueError):
         return False
@@ -1436,6 +1350,7 @@ def _read_rbac_enabled_flag(rig_dir: Path) -> bool:
 
 def _read_mcp_rbac_stats_dir(rig_dir: Path) -> Dict[str, Any]:
     from stigmerig.db import _is_link_or_junction
+    from stigmerig.safe_io import read_regular_nonlink_json
 
     empty: Dict[str, Any] = {"enabled": False, "allow": 0, "deny": 0, "by_tool": {}, "by_role": {}, "by_reason": {}}
     if _is_link_or_junction(rig_dir):
@@ -1445,56 +1360,31 @@ def _read_mcp_rbac_stats_dir(rig_dir: Path) -> Dict[str, Any]:
     if not stats_path.is_file() or _is_link_or_junction(stats_path):
         return empty
     try:
-        from stigmerig.safe_io import read_regular_nonlink_json
-
-        if stats_path.stat().st_size > 262144:
-            return empty
         raw = read_regular_nonlink_json(stats_path, max_bytes=262144)
     except (OSError, ValueError):
         return empty
-    if not isinstance(raw, dict) or raw.get("schema_version") != 1:
+    if raw.get("schema_version") != 1:
         return empty
     return {
-        "enabled": empty["enabled"],
-        "allow": _safe_nonneg_int(raw.get("allow")),
-        "deny": _safe_nonneg_int(raw.get("deny")),
-        "by_tool": _sanitize_rbac_counter_table(raw.get("by_tool")),
-        "by_role": _sanitize_rbac_counter_table(raw.get("by_role")),
-        "by_reason": _sanitize_rbac_reason_table(raw.get("by_reason")),
-        "updated_at": _sanitize_rbac_updated_at(raw.get("updated_at")),
+        "enabled": empty["enabled"], "allow": _safe_nonneg_int(raw.get("allow")), "deny": _safe_nonneg_int(raw.get("deny")),
+        "by_tool": _sanitize_rbac_counter_table(raw.get("by_tool")), "by_role": _sanitize_rbac_counter_table(raw.get("by_role")),
+        "by_reason": _sanitize_rbac_reason_table(raw.get("by_reason")), "updated_at": _sanitize_rbac_updated_at(raw.get("updated_at")),
     }
 
 
 def _top_deny_entries(table: Mapping[str, Any], top_n: int) -> List[Dict[str, Any]]:
-    rows: List[tuple[int, str]] = []
-    for k, v in table.items():
-        if isinstance(v, dict):
-            d = _safe_nonneg_int(v.get("deny"))
-            if d > 0:
-                rows.append((d, _safe_rbac_key(k)))
-    rows.sort(key=lambda pair: (-pair[0], pair[1]))
+    rows = sorted(((_safe_nonneg_int(v.get("deny")), _safe_rbac_key(k)) for k, v in table.items() if isinstance(v, dict) and _safe_nonneg_int(v.get("deny")) > 0), key=lambda p: (-p[0], p[1]))
     return [{"name": name, "deny": cnt} for cnt, name in rows[: max(0, top_n)]]
 
 
 def summarize_mcp_rbac_dir(rig_dir: Path, top_n: int = 5, *, strict: bool = False) -> Dict[str, Any]:
     """Summarize aggregate MCP RBAC stats safely without requiring queue.db or audit.db."""
     stats = _read_mcp_rbac_stats_dir(Path(rig_dir))
-    allow = _safe_nonneg_int(stats.get("allow"))
-    deny = _safe_nonneg_int(stats.get("deny"))
+    allow, deny = _safe_nonneg_int(stats.get("allow")), _safe_nonneg_int(stats.get("deny"))
     total = allow + deny
-    reasons: List[tuple[int, str]] = []
-    for k, v in (stats.get("by_reason") or {}).items():
-        if str(k) == "allowed":
-            continue
-        cnt = _safe_nonneg_int(v)
-        if cnt > 0:
-            reasons.append((cnt, _safe_rbac_key(k)))
-    reasons.sort(key=lambda pair: (-pair[0], pair[1]))
+    reasons = sorted(((_safe_nonneg_int(v), _safe_rbac_key(k)) for k, v in (stats.get("by_reason") or {}).items() if str(k) != "allowed" and _safe_nonneg_int(v) > 0), key=lambda p: (-p[0], p[1]))
     summary: Dict[str, Any] = {
-        "enabled": bool(stats.get("enabled", False)),
-        "allow": allow,
-        "deny": deny,
-        "total": total,
+        "enabled": bool(stats.get("enabled", False)), "allow": allow, "deny": deny, "total": total,
         "deny_rate": round(deny / total, 4) if total > 0 else 0.0,
         "top_denied_tools": _top_deny_entries(stats.get("by_tool") or {}, top_n),
         "top_denied_roles": _top_deny_entries(stats.get("by_role") or {}, top_n),

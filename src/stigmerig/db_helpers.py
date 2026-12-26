@@ -49,6 +49,7 @@ TIER_B_AUDIT_MARKERS: frozenset[str] = frozenset({"entry_hash", "payload_hash", 
 from stigmerig.safe_io import (
     _LINK_REPARSE_TAGS,
     atomic_write_text as _safe_atomic_write_text,
+    has_ancestor_reparse_link as _safe_has_ancestor_link,
     is_reparse_or_junction as _is_reparse_link,
 )
 
@@ -72,11 +73,8 @@ _DIFFSTAT_SHORTSTAT_RE: re.Pattern[str] = re.compile(
 )
 
 _DIFFSTAT_KV_KEYS: Dict[str, str] = {
-    "added": "lines_added",
-    "lines_added": "lines_added",
-    "deleted": "lines_deleted",
-    "lines_deleted": "lines_deleted",
-    "files_deleted": "files_deleted",
+    "added": "lines_added", "lines_added": "lines_added",
+    "deleted": "lines_deleted", "lines_deleted": "lines_deleted", "files_deleted": "files_deleted",
 }
 
 HIGH_FRICTION_PR_RUBRIC: Tuple[str, ...] = (
@@ -508,17 +506,11 @@ def estimate_text_tokens(text: str) -> Dict[str, Any]:
 
 
 resolve_rig_dir = _traps_mod.resolve_rig_dir
-
 _PLAN_REVIEW_INDEPENDENCE_MODES: frozenset[str] = _traps_mod._PLAN_REVIEW_INDEPENDENCE_MODES
-
 _validate_printable_str = _traps_mod._validate_printable_str
-
 _validate_str_list = _traps_mod._validate_str_list
-
 _validate_non_neg_int = _traps_mod._validate_non_neg_int
-
 _TEST_LOCK_MODES: frozenset[str] = _traps_mod._TEST_LOCK_MODES
-
 _WAIVER_METRICS: frozenset[str] = frozenset({"loc", "cc", "params"})
 
 def _canonicalize_rel_posix_path(raw_path: str) -> str:
@@ -552,50 +544,24 @@ def _git_head_exists_or_error(root: Path) -> bool:
     return proc.returncode not in (1, 128)
 
 
-_GIT_ENV_STRIP: frozenset[str] = frozenset({
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_EXTERNAL_DIFF",
-    "GIT_CONFIG",
-    "GIT_CONFIG_GLOBAL",
-    "GIT_CONFIG_SYSTEM",
-    "GIT_CONFIG_COUNT",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_EXEC_PATH",
-    "GIT_NAMESPACE",
-    "GIT_REPLACE_REF_BASE",
-    "GIT_GRAFT_FILE",
-    "GIT_SHALLOW_FILE",
+from stigmerig.safe_io import GIT_ENV_STRIP as _SAFE_GIT_ENV_STRIP
+
+_GIT_ENV_STRIP: frozenset[str] = _SAFE_GIT_ENV_STRIP | frozenset({
+    "GIT_CONFIG", "GIT_EXEC_PATH", "GIT_NAMESPACE", "GIT_REPLACE_REF_BASE", "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE",
 })
 
 _parse_rig_governance_scalars = _traps_mod._parse_rig_governance_scalars
-
 _parse_rig_friction_fields = _traps_mod._parse_rig_friction_fields
-
 _parse_rig_model_mappings = _traps_mod._parse_rig_model_mappings
-
 _parse_freshness_rig_config = _traps_mod._parse_freshness_rig_config
-
 _validate_band_bounds = _traps_mod._validate_band_bounds
-
 _validate_single_control_band = _traps_mod._validate_single_control_band
-
 _parse_control_bands_rig_config = _traps_mod._parse_control_bands_rig_config
-
 _merge_legacy_rig_config = _traps_mod._merge_legacy_rig_config
-
 _parse_plan_review_rig_config = _traps_mod._parse_plan_review_rig_config
-
 _parse_scan_rig_config = _traps_mod._parse_scan_rig_config
-
 _parse_secrets_rig_config = _traps_mod._parse_secrets_rig_config
-
 _parse_workflow_and_scan_rig_config = _traps_mod._parse_workflow_and_scan_rig_config
-
 _default_rig_config = _traps_mod._default_rig_config
 
 def _parse_health_waiver_target(raw_target: str) -> Dict[str, str]:
@@ -803,8 +769,7 @@ def _read_regular_nonlink_text(
 
 def _check_safe_policy_file(path: Path, label: str) -> None:
     """Fail closed if a policy or lock file is a symlink or unreadable."""
-    resolved_ancs = path.parents
-    if _is_reparse_link(path) or any(_is_reparse_link(p) for p in resolved_ancs if p.exists()):
+    if _safe_has_ancestor_link(path):
         raise PermissionError(f"{label} must not be or traverse a symlink or junction: {path}")
 
 
@@ -951,15 +916,9 @@ def load_effective_escalation_policy(
     _verify_floor_sha256(chain_paths, floor_sha)
 
     eff: Dict[str, Any] = {
-        "default_expires_days": 60,
-        "max_delegated_fan_in": 5,
-        "require_verified_principal": False,
-        "approval_threshold": 3,
-        "immutable_tags": [],
-        "immutable_globs": [],
-        "always_ask_globs": [],
-        "team_members": {},
-        "repo_id": None,
+        "default_expires_days": 60, "max_delegated_fan_in": 5, "require_verified_principal": False,
+        "approval_threshold": 3, "immutable_tags": [], "immutable_globs": [], "always_ask_globs": [],
+        "team_members": {}, "repo_id": None,
     }
     for path in chain_paths:
         _apply_monotonic_policy_layer(eff, _read_json_policy_file(path, "policy chain layer"))
@@ -1014,31 +973,20 @@ def resolve_verified_principal(
 
 def validate_usage_metrics(usage: Mapping[str, Any]) -> Dict[str, Any]:
     """Validate optional provider-agnostic token, cost, and duration usage metrics."""
-    out: Dict[str, Any] = {
-        "tokens_in": 0,
-        "tokens_out": 0,
-        "model": None,
-        "cost_usd": None,
-        "duration_ms": None,
-        "agent": None,
-    }
+    out: Dict[str, Any] = {"tokens_in": 0, "tokens_out": 0, "model": None, "cost_usd": None, "duration_ms": None, "agent": None}
     for key in ("tokens_in", "tokens_out", "duration_ms"):
-        val = usage.get(key)
-        if val is None:
+        if (val := usage.get(key)) is None:
             continue
         if isinstance(val, bool) or not isinstance(val, int) or val < 0:
             raise ValueError(f"Invalid {key}: must be a non-negative integer")
         out[key] = val
-    cost = usage.get("cost_usd")
-    if cost is not None:
+    if (cost := usage.get("cost_usd")) is not None:
         if isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(cost) or cost < 0:
             raise ValueError("Invalid cost_usd: must be a finite non-negative number")
         out["cost_usd"] = round(float(cost), 6)
     for key in ("model", "agent"):
-        val = usage.get(key)
-        if val is not None:
-            text = _validate_printable_str(val, key)
-            out[key] = text
+        if (val := usage.get(key)) is not None:
+            out[key] = _validate_printable_str(val, key)
     return out
 
 
@@ -1056,9 +1004,8 @@ def validate_team_slug(team: Any) -> str:
 
 def _has_rig_reparse_link(rig_dir: Path) -> bool:
     """Return True if rig_dir or any existing parent (including above cwd) is a symlink or junction."""
-    abs_rig = Path(os.path.abspath(str(rig_dir)))
     seen: set[Path] = set()
-    for base in (rig_dir, abs_rig):
+    for base in (rig_dir, Path(os.path.abspath(str(rig_dir)))):
         for p in (base, *base.parents):
             if p not in seen:
                 seen.add(p)
@@ -1402,30 +1349,12 @@ def _read_budget_rig_dict(raw_rig: Path, *, fail_closed: bool) -> Optional[Dict[
     cfg_path = raw_rig / "rig.json"
     if fail_closed and (_is_reparse_link(raw_rig) or _is_reparse_link(cfg_path)):
         raise PermissionError("rig.json or rig dir is a symlink/junction")
-    if not cfg_path.is_file():
-        if fail_closed:
-            try:
-                if not stat.S_ISREG(os.lstat(cfg_path).st_mode):
-                    raise ValueError("rig.json is not a regular file")
-            except FileNotFoundError:
-                return None
-        return None
-    text = _read_regular_nonlink_text(cfg_path, raw_rig)
-    if text is None:
-        if fail_closed:
-            raise ValueError("rig.json unreadable, oversized, or invalid UTF-8")
-        return None
     try:
-        raw = json.loads(text)
-    except json.JSONDecodeError as exc:
+        return _read_rig_json_strict(raw_rig, max_bytes=_MAX_TELEMETRY_FILE_BYTES)
+    except ValueError:
         if fail_closed:
-            raise ValueError(f"Invalid rig.json JSON: {exc}") from exc
+            raise
         return None
-    if not isinstance(raw, dict):
-        if fail_closed:
-            raise ValueError("rig.json root must be a JSON object")
-        return None
-    return raw
 
 
 def load_budget_envelope(rig_dir: Path, *, fail_closed: bool = False) -> Optional[Any]:
@@ -1536,7 +1465,7 @@ def atomic_write_text(path: Path, content: str) -> None:
     _safe_atomic_write_text(path, content, encoding="utf-8", newline="")
 
 
-def _read_rig_json_strict(rig_dir: Path) -> Optional[Dict[str, Any]]:
+def _read_rig_json_strict(rig_dir: Path, *, max_bytes: int = _MAX_RIG_JSON_BYTES) -> Optional[Dict[str, Any]]:
     """Read rig.json strictly; return None only when absent, raise ValueError on any safety/parse defect."""
     cfg_path = rig_dir / "rig.json"
     if _has_rig_reparse_link(rig_dir) or _is_reparse_link(cfg_path):
@@ -1549,7 +1478,7 @@ def _read_rig_json_strict(rig_dir: Path) -> Optional[Dict[str, Any]]:
         raise ValueError(f"Unreadable rig.json: {cfg_path}") from exc
     if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
         raise ValueError(f"rig.json is not a regular file: {cfg_path}")
-    raw_text = _read_regular_nonlink_text(cfg_path, rig_dir, max_bytes=_MAX_RIG_JSON_BYTES)
+    raw_text = _read_regular_nonlink_text(cfg_path, rig_dir, max_bytes=max_bytes)
     if raw_text is None:
         raise ValueError(f"Unreadable, oversized, or invalid UTF-8 rig.json: {cfg_path}")
     try:

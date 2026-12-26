@@ -14,19 +14,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from stigmerig.db_helpers import (
-    SHA256_HEX_PATTERN,
-    TASK_ID_PATTERN,
-    VERIFY_ONLY_ARCHETYPES,
-    WORKFLOW_RAILS,
-    _is_self_approval,
-    _validate_diff_metrics,
-    atomic_write_text as _dh_atomic_write_text,
-    build_health_waiver_request,
-    derive_seat,
-    load_allowed_teams,
-    load_require_distinct_model_family,
-    resolve_model_id,
-    validate_team_slug,
+    SHA256_HEX_PATTERN, TASK_ID_PATTERN, VERIFY_ONLY_ARCHETYPES, WORKFLOW_RAILS,
+    _is_self_approval, _validate_diff_metrics, atomic_write_text as _dh_atomic_write_text,
+    build_health_waiver_request, derive_seat, load_allowed_teams,
+    load_require_distinct_model_family, resolve_model_id, validate_team_slug,
 )
 from stigmerig.rules import ClosureReceipt, validate_closure_receipt
 from stigmerig.safe_io import is_reparse_or_junction as _safe_is_link
@@ -149,28 +140,20 @@ class _DBTasksMixin:
         self, conn: sqlite3.Connection, row_spec: Mapping[str, Any], tx_now: str,
     ) -> List[Tuple[str, str, str, str, str]]:
         """Insert a new task row and created event inside an active queue transaction."""
-        task_id, title = row_spec["task_id"], row_spec["title"]
-        parent_id, author, archetype = row_spec["parent_id"], row_spec["author"], row_spec["archetype"]
+        task_id, title, parent_id, author, archetype = row_spec["task_id"], row_spec["title"], row_spec["parent_id"], row_spec["author"], row_spec["archetype"]
         self._ensure_tasks_team_column(conn)
         try:
             conn.execute(
-                "INSERT INTO tasks (id, title, status, priority, created_at, updated_at, "
-                "claimed_by, lease_until, version, context_path, parent_id, tags, author, archetype, team) "
+                "INSERT INTO tasks (id, title, status, priority, created_at, updated_at, claimed_by, lease_until, version, context_path, parent_id, tags, author, archetype, team) "
                 "VALUES (?, ?, 'todo', ?, ?, ?, NULL, NULL, 0, ?, ?, ?, ?, ?, ?)",
-                (
-                    task_id, title, row_spec["priority"], tx_now, tx_now,
-                    row_spec["context_path"], parent_id, row_spec["tags"], author, archetype, row_spec["team"],
-                ),
+                (task_id, title, row_spec["priority"], tx_now, tx_now, row_spec["context_path"], parent_id, row_spec["tags"], author, archetype, row_spec["team"]),
             )
         except sqlite3.IntegrityError as exc:
             if "tasks.id" in str(exc) or getattr(exc, "sqlite_errorname", "") == "SQLITE_CONSTRAINT_PRIMARYKEY":
                 raise sqlite3.IntegrityError(f"Task '{task_id}' already exists") from exc
             raise
         json_mod = _json_mod()
-        conn.execute(
-            "INSERT INTO task_events (task_id, event_type, agent, payload, timestamp) VALUES (?, 'created', ?, ?, ?)",
-            (task_id, author or "system", json_mod.dumps({"title": title, "archetype": archetype}), tx_now),
-        )
+        conn.execute("INSERT INTO task_events (task_id, event_type, agent, payload, timestamp) VALUES (?, 'created', ?, ?, ?)", (task_id, author or "system", json_mod.dumps({"title": title, "archetype": archetype}), tx_now))
         return [(task_id, "task_created", author or "system", "unverified", json_mod.dumps({"title": title, "parent_id": parent_id}))]
 
     @staticmethod
@@ -341,16 +324,15 @@ class _DBTasksMixin:
         allowed_root, rig_resolved = roots
         rel = resolved.relative_to(allowed_root)
         sub_ancs = [r for r in anc_res if r != allowed_root and r.is_relative_to(allowed_root)]
-        check_parts = (
-            *(pt for c in (resolved, *sub_ancs) for pt in c.relative_to(allowed_root).parts),
-            *(() if p.is_absolute() else p.parts),
-        )
+        check_parts = (*(pt for c in (resolved, *sub_ancs) for pt in c.relative_to(allowed_root).parts), *(() if p.is_absolute() else p.parts))
         norm_parts = [part.rstrip(". ").lower() for part in check_parts]
         name_lower = resolved.name.rstrip(". ").lower()
-        denied_dir = any(d in norm_parts for d in (".stigmerig", ".git", ".worktrees"))
-        denied_env = any(part == ".env" or part.startswith(".env.") for part in norm_parts) or name_lower == ".env" or name_lower.startswith(".env.")
-        denied_db = name_lower.startswith("queue.db") or name_lower.startswith("audit.db")
-        if resolved.is_relative_to(rig_resolved) or any(r.is_relative_to(rig_resolved) for r in sub_ancs) or denied_dir or denied_env or denied_db:
+        denied = (
+            any(d in norm_parts for d in (".stigmerig", ".git", ".worktrees"))
+            or any(part == ".env" or part.startswith(".env.") for part in (*norm_parts, name_lower))
+            or name_lower.startswith(("queue.db", "audit.db"))
+        )
+        if resolved.is_relative_to(rig_resolved) or any(r.is_relative_to(rig_resolved) for r in sub_ancs) or denied:
             raise ValueError(f"Evidence path matches denied pattern: {raw_path}")
         return rel
 
@@ -908,12 +890,7 @@ class _DBTasksMixin:
 
     @staticmethod
     def _build_review_event_payload(summary: str, task: Mapping[str, Any], agent: str, meta: Mapping[str, Any]) -> Dict[str, Any]:
-        payload: Dict[str, Any] = {
-            "summary": summary.strip(),
-            "implementer": task.get("claimed_by") or agent,
-            "seat": derive_seat(agent),
-            "session_id": meta["session_id"],
-        }
+        payload: Dict[str, Any] = {"summary": summary.strip(), "implementer": task.get("claimed_by") or agent, "seat": derive_seat(agent), "session_id": meta["session_id"]}
         for key in ("model_id", "verification_cmd", "diffstat", "diff_metrics", "touched_paths", "evidence", "health_waiver_request"):
             val = meta.get(key)
             if val is not None and (key not in ("touched_paths", "evidence") or val):
@@ -938,18 +915,11 @@ class _DBTasksMixin:
         self._validate_task_id(task_id)
         if not isinstance(verifier, str) or not verifier.strip() or not verifier.replace("\r", " ").replace("\n", " ").isprintable():
             raise ValueError("verifier must be a non-empty printable string")
-        clean_verifier = verifier.strip()
-        if session_id is not None and (not isinstance(session_id, str) or not session_id.strip() or not session_id.isprintable()):
-            raise ValueError("session_id must be a non-empty printable string")
+        self._validate_printable_field(session_id, "session_id", allow_ws=False)
         norm_fu = self._validate_follow_ups(opts["follow_ups"], opts["follow_up_ids_out"])
         if norm_fu and (_is_link(self.tasks_dir) or (self.tasks_dir.exists() and not self.tasks_dir.is_dir())):
             raise ValueError(f"Invalid tasks directory (symlink or junction) for follow-ups: {self.tasks_dir}")
-        return {
-            "verifier": clean_verifier,
-            "resolved_model": resolve_model_id(opts["model_id"]),
-            "norm_touched": self._validate_touched_paths(opts["touched_paths"]),  # type: ignore[attr-defined]
-            "norm_follow_ups": norm_fu,
-        }
+        return {"verifier": verifier.strip(), "resolved_model": resolve_model_id(opts["model_id"]), "norm_touched": self._validate_touched_paths(opts["touched_paths"]), "norm_follow_ups": norm_fu}  # type: ignore[attr-defined]
 
     def _check_approve_preconditions(
         self, task_id: str, norm_follow_ups: Sequence[Any],
@@ -1006,21 +976,12 @@ class _DBTasksMixin:
         waiver_state: Tuple[Any, Tuple[str, ...], List[Dict[str, Any]]], opts: Mapping[str, Any],
     ) -> Dict[str, Any]:
         pending_waiver, combined_touched, evidence_records = waiver_state
-        verifier = parsed["verifier"]
-        verifier_seat = derive_seat(verifier)
+        verifier, verifier_seat = parsed["verifier"], derive_seat(parsed["verifier"])
         resolved_model = parsed["resolved_model"] if parsed["resolved_model"] is not None else self.resolve_task_model(verifier_seat)  # type: ignore[attr-defined]
-        payload: Dict[str, Any] = {
-            "verifier": verifier, "implementer": history["implementer"] or verifier,
-            "seat": verifier_seat, "session_id": opts["session_id"],
-        }
-        if resolved_model is not None:
-            payload["model_id"] = resolved_model
-        if history["diff_metrics"] is not None:
-            payload["diff_metrics"] = history["diff_metrics"]
-        if evidence_records:
-            payload["evidence"] = evidence_records
-        if pending_waiver is not None:
-            payload["health_waiver_approved"] = pending_waiver
+        payload: Dict[str, Any] = {"verifier": verifier, "implementer": history["implementer"] or verifier, "seat": verifier_seat, "session_id": opts["session_id"]}
+        for k, v in (("model_id", resolved_model), ("diff_metrics", history["diff_metrics"]), ("evidence", evidence_records or None), ("health_waiver_approved", pending_waiver)):
+            if v is not None:
+                payload[k] = v
         self._record_closure_receipt(task, "done", opts["raw_receipt"], payload, combined_touched)
         return payload
 
@@ -1038,10 +999,7 @@ class _DBTasksMixin:
             return {}
         preferred = list(WORKFLOW_RAILS[WORKFLOW_RAILS.index(current_arch) + 1:]) if current_arch in WORKFLOW_RAILS else list(WORKFLOW_RAILS)
         selected = next((s for arch in preferred for s in todo_siblings if s.get("archetype") == arch), todo_siblings[0])
-        return {
-            "task_id": selected["id"], "title": selected["title"],
-            "archetype": selected.get("archetype"), "priority": selected.get("priority", 100), "parent_id": parent_id,
-        }
+        return {"task_id": selected["id"], "title": selected["title"], "archetype": selected.get("archetype"), "priority": selected.get("priority", 100), "parent_id": parent_id}
 
     @staticmethod
     def _fetch_todo_siblings_ordered(conn: sqlite3.Connection, parent_id: str, task_id: str) -> List[Dict[str, Any]]:
@@ -1141,8 +1099,7 @@ class _DBTasksMixin:
             raise ValueError(f"Task file traversal detected: '{task_file}' escapes '{tasks_root}'")
         context_path = str(resolved_file.relative_to(self.rig_dir.parent.resolve()))
         conn.execute(
-            "INSERT INTO tasks (id, title, status, priority, created_at, updated_at, "
-            "claimed_by, lease_until, version, context_path, parent_id, tags, author, archetype) "
+            "INSERT INTO tasks (id, title, status, priority, created_at, updated_at, claimed_by, lease_until, version, context_path, parent_id, tags, author, archetype) "
             "VALUES (?, ?, 'todo', ?, ?, ?, NULL, NULL, 0, ?, ?, ?, ?, ?)",
             (tid, spec["title"], spec["priority"], tx_now, tx_now, context_path, epic_id, merged_tags, author, spec["archetype"]),
         )
@@ -1150,11 +1107,7 @@ class _DBTasksMixin:
             "INSERT INTO task_events (task_id, event_type, agent, payload, timestamp) VALUES (?, 'created', ?, ?, ?)",
             (tid, author or "system", _json_mod().dumps({"title": spec["title"], "archetype": spec["archetype"]}), tx_now),
         )
-        return tid, context_path, {
-            "id": tid, "title": spec["title"], "parent_id": epic_id,
-            "tags": merged_tags, "author": author, "archetype": spec["archetype"],
-            "priority": spec["priority"], "created_at": tx_now,
-        }
+        return tid, context_path, {"id": tid, "title": spec["title"], "parent_id": epic_id, "tags": merged_tags, "author": author, "archetype": spec["archetype"], "priority": spec["priority"], "created_at": tx_now}
 
     def seed_epic_wave(
         self, *, epic_id: str, specs: Sequence[Mapping[str, Any]],

@@ -123,11 +123,7 @@ def format_policy_text(result: Mapping[str, Any]) -> str:
 
 
 
-def _open_regular_nonlink_bytes(
-    path: Path,
-    *,
-    max_bytes: int = _MAX_POLICY_FILE_BYTES,
-) -> Tuple[Optional[bytes], Optional[str]]:
+def _open_regular_nonlink_bytes(path: Path, *, max_bytes: int = _MAX_POLICY_FILE_BYTES) -> Tuple[Optional[bytes], Optional[str]]:
     """Read raw bytes from path after symlink/junction, size, and fd fstat checks."""
     from stigmerig.safe_io import open_regular_nonlink
 
@@ -141,20 +137,14 @@ def _open_regular_nonlink_bytes(
             return (None, "invalid_rig_json") if len(data) > max_bytes else (data, None)
     except ValueError as exc:
         msg = str(exc)
-        if "symlink" in msg or "junction" in msg or "not a regular" in msg:
+        if any(t in msg for t in ("symlink", "junction", "not a regular")):
             return None, "policy_symlink_blocked"
-        if "No such file" in msg or "ENOENT" in msg:
-            return None, "missing_rig_json"
-        return None, "invalid_rig_json"
+        return (None, "missing_rig_json") if ("No such file" in msg or "ENOENT" in msg) else (None, "invalid_rig_json")
     except OSError:
         return None, "invalid_rig_json"
 
 
-def _open_regular_nonlink_text(
-    path: Path,
-    *,
-    max_bytes: int = _MAX_POLICY_FILE_BYTES,
-) -> Tuple[Optional[str], Optional[str]]:
+def _open_regular_nonlink_text(path: Path, *, max_bytes: int = _MAX_POLICY_FILE_BYTES) -> Tuple[Optional[str], Optional[str]]:
     """Read UTF-8 text from path after symlink/junction, size, and fd fstat checks."""
     raw, err_code = _open_regular_nonlink_bytes(path, max_bytes=max_bytes)
     if err_code is not None or raw is None:
@@ -1083,13 +1073,7 @@ def _load_sim_precedents_readonly(
         return "precedents_unreadable", ()
 
 
-def _eval_sim_escalation_layer(
-    rig_dir: Path,
-    rel_path: Optional[str],
-    tags: Sequence[str],
-    fan_in: int,
-    decision_class: str = "general",
-) -> Dict[str, Any]:
+def _eval_sim_escalation_layer(rig_dir: Path, rel_path: Optional[str], tags: Sequence[str], fan_in: int, decision_class: str = "general") -> Dict[str, Any]:
     if not rel_path and not tags:
         return {"status": "skipped", "allowed": True, "band": None, "reason_code": "no_scope"}
     try:
@@ -1101,13 +1085,7 @@ def _eval_sim_escalation_layer(
         return {"status": "deny", "allowed": False, "band": "invalid", "exit_code": 2, "reason_code": prec_err}
     from stigmerig.rules import EscalationQuery, resolve_escalation_band
 
-    query = EscalationQuery(
-        scope_path=rel_path or "",
-        task_tags=tuple(tags),
-        decision_class=decision_class,
-        current_fan_in=fan_in,
-        codeowners_rules=tuple(eff.get("codeowners") or ()),
-    )
+    query = EscalationQuery(scope_path=rel_path or "", task_tags=tuple(tags), decision_class=decision_class, current_fan_in=fan_in, codeowners_rules=tuple(eff.get("codeowners") or ()))
     band = resolve_escalation_band(query, eff, precedents)
     allowed = band == "delegated_auto"
     return {"status": "allow" if allowed else "deny", "allowed": allowed, "band": band, "reason_code": band}
@@ -1119,33 +1097,22 @@ def _sim_error_result(layer: str, reason: str) -> Dict[str, Any]:
     return {"schema_version": SCHEMA_VERSION, "allowed": False, "exit_code": 2, "deciding_layer": layer, "reason_code": reason, "layers": {}}
 
 
-def _validate_sim_inputs(
-    tags: Sequence[str],
-    options: Dict[str, Any],
-) -> Tuple[Optional[Dict[str, Any]], int, str, Tuple[str, ...]]:
-    fan_in = options.pop("fan_in", 1)
-    decision_class = options.pop("decision_class", "general")
+def _validate_sim_inputs(tags: Sequence[str], options: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], int, str, Tuple[str, ...]]:
+    fan_in, decision_class = options.pop("fan_in", 1), options.pop("decision_class", "general")
     if options:
-        unexpected = ", ".join(sorted(options))
-        raise TypeError(f"simulate_policy_decision() got unexpected keyword argument(s): {unexpected}")
+        raise TypeError(f"simulate_policy_decision() got unexpected keyword argument(s): {', '.join(sorted(options))}")
     if isinstance(fan_in, bool) or not isinstance(fan_in, int) or fan_in < 0:
         return _sim_error_result("escalation", "invalid_fan_in"), 0, "general", ()
     if not isinstance(decision_class, str) or not decision_class.strip() or not decision_class.isprintable():
         return _sim_error_result("escalation", "invalid_decision_class"), 0, "general", ()
     if isinstance(tags, (str, bytes, bytearray)) or not isinstance(tags, Sequence):
         return _sim_error_result("escalation", "invalid_tags"), 0, "general", ()
-    clean_tags = tuple(t.strip() for t in tags if str(t).strip())
-    return None, fan_in, decision_class.strip(), clean_tags
+    return None, fan_in, decision_class.strip(), tuple(t.strip() for t in tags if str(t).strip())
 
 
 def simulate_policy_decision(
-    rig_dir: Path,
-    *,
-    role: Optional[str] = None,
-    tool: Optional[str] = None,
-    path: Optional[str] = None,
-    tags: Sequence[str] = (),
-    **options: Any,
+    rig_dir: Path, *, role: Optional[str] = None, tool: Optional[str] = None,
+    path: Optional[str] = None, tags: Sequence[str] = (), **options: Any,
 ) -> Dict[str, Any]:
     """Read-only 3-layer policy dry-run across MCP RBAC, airgap/sentinels, and escalation."""
     err, fan_in, decision_class, clean_tags = _validate_sim_inputs(tags, options)
@@ -1157,106 +1124,78 @@ def simulate_policy_decision(
     raw_rig = Path(rig_dir)
     if _has_any_reparse_link(raw_rig):
         return _sim_error_result("airgap", "rig_symlink_blocked")
-    repo_root = raw_rig.resolve().parent
     try:
-        guard_cfg = load_guard_config(repo_root, rig_json_path=raw_rig / "rig.json")
+        guard_cfg = load_guard_config(raw_rig.resolve().parent, rig_json_path=raw_rig / "rig.json")
     except AirgapViolation as exc:
         reason = _classify_airgap_reason(str(exc))
         layer = "airgap" if reason in ("rig_symlink_blocked", "sentinel_blocked", "blocked_dir", "root_escape") else "rbac"
         return _sim_error_result(layer, reason)
-    layers = {
-        "rbac": _eval_sim_rbac_layer(guard_cfg, tool, role),
-        "airgap": _eval_sim_airgap_layer(guard_cfg, path),
-        "escalation": _eval_sim_escalation_layer(raw_rig, path, clean_tags, fan_in, decision_class=decision_class),
-    }
+    layers = {"rbac": _eval_sim_rbac_layer(guard_cfg, tool, role), "airgap": _eval_sim_airgap_layer(guard_cfg, path), "escalation": _eval_sim_escalation_layer(raw_rig, path, clean_tags, fan_in, decision_class=decision_class)}
     for name in ("rbac", "airgap", "escalation"):
         if not layers[name]["allowed"]:
-            return {
-                "schema_version": SCHEMA_VERSION, "allowed": False, "exit_code": int(layers[name].get("exit_code", 1)),
-                "deciding_layer": name, "reason_code": layers[name]["reason_code"], "layers": layers,
-            }
-    return {
-        "schema_version": SCHEMA_VERSION, "allowed": True, "exit_code": 0,
-        "deciding_layer": "none", "reason_code": "allowed", "layers": layers,
-    }
-
-
+            return {"schema_version": SCHEMA_VERSION, "allowed": False, "exit_code": int(layers[name].get("exit_code", 1)), "deciding_layer": name, "reason_code": layers[name]["reason_code"], "layers": layers}
+    return {"schema_version": SCHEMA_VERSION, "allowed": True, "exit_code": 0, "deciding_layer": "none", "reason_code": "allowed", "layers": layers}
 
 
 def _run_policy_simulate(args: Any, rig_dir: Path) -> int:
-    raw_tags = str(getattr(args, "tags", "") or "")
-    tags = [t.strip() for t in raw_tags.split(",") if t.strip()]
-    result = simulate_policy_decision(
-        rig_dir,
-        role=getattr(args, "role", None),
-        tool=getattr(args, "tool", None),
-        path=getattr(args, "scope", None),
-        tags=tags,
-        fan_in=int(getattr(args, "fan_in", 1)),
-    )
+    tags = [t.strip() for t in str(getattr(args, "tags", "") or "").split(",") if t.strip()]
+    result = simulate_policy_decision(rig_dir, role=getattr(args, "role", None), tool=getattr(args, "tool", None), path=getattr(args, "scope", None), tags=tags, fan_in=int(getattr(args, "fan_in", 1)))
     print(json.dumps(result, indent=2) if getattr(args, "json", False) else format_policy_simulate_text(result))
     return int(result["exit_code"])
 
 
+def _add_pol_flags(p: Any, specs: Sequence[tuple[str, dict[str, Any]]]) -> Any:
+    for flag, opts in specs:
+        p.add_argument(flag, **opts)
+    return p
+
+
 def add_policy_parser(subparsers: Any) -> None:
-    """Register `stigmerig policy check|diff|apply|explain|simulate` subcommands."""
-    p_pol = subparsers.add_parser("policy", help="Validate, preview, explain, simulate, or safely apply rig.json policy profiles (exit 0 pass, 1 violation, 2 unreadable)")
-    pol_sub = p_pol.add_subparsers(dest="subcommand", required=True)
-    p_chk = pol_sub.add_parser("check", help="Validate rig.json policy schema and coherence (0=pass, 1=policy fail or strict warn, 2=missing/invalid file)")
-    p_chk.add_argument("--json", action="store_true", default=False, help="Emit structured JSON report")
-    p_chk.add_argument("--strict", action="store_true", default=False, help="Exit 1 on warnings as well as policy violations")
-    p_exp = pol_sub.add_parser("explain", help="Explain a policy check issue code or list all codes (0=found, 1=unknown)")
-    p_exp.add_argument("code", type=str, nargs="?", default=None, help="Policy issue code to explain")
-    p_exp.add_argument("--list", action="store_true", default=False, help="List all policy issue codes alphabetically")
-    p_exp.add_argument("--json", action="store_true", default=False, help="Emit structured JSON explanation")
-    p_sim = pol_sub.add_parser("simulate", help="Read-only 3-layer dry-run across MCP RBAC, airgap/sentinels, and escalation (0=allow, 1=deny, 2=error)")
-    p_sim.add_argument("--role", default=None, help="Optional MCP role name")
-    p_sim.add_argument("--tool", default=None, help="Optional MCP tool name")
-    p_sim.add_argument("--scope", default=None, help="Optional repo-relative target path or scope")
-    p_sim.add_argument("--tags", default=None, help="Optional comma-separated task tags")
-    p_sim.add_argument("--fan-in", type=int, default=1, help="Simulated delegated fan-in count")
-    p_sim.add_argument("--json", action="store_true", default=False, help="Emit structured JSON verdict")
-    p_diff = pol_sub.add_parser("diff", help="Read-only preview of additive profile upgrade changes")
-    p_diff.add_argument("--profile", required=True, choices=("solo", "team", "enterprise"), help="Target profile to preview")
-    p_diff.add_argument("--json", action="store_true", default=False, help="Emit structured JSON preview")
-    p_app = pol_sub.add_parser("apply", help="Safely apply profile upgrade with pre-flight validation, optional backup, and rollback")
-    p_app.add_argument("--profile", required=True, choices=("solo", "team", "enterprise"), help="Target profile to apply")
-    p_app.add_argument("--dry-run", action="store_true", default=False, help="Preview changes without modifying disk")
-    p_app.add_argument("--backup", action="store_true", default=False, help="Write rig.json.bak atomically before replacing rig.json")
-    p_app.add_argument("--json", action="store_true", default=False, help="Emit structured JSON report")
-    p_mig = pol_sub.add_parser("migrate", help="Preview or apply solo-to-team RBAC migration (dry-run by default)")
-    p_mig.add_argument("--to", dest="target_profile", default="team", choices=("team", "enterprise"), help="Target profile (default: team)")
-    p_mig.add_argument("--teams", default="default", help="Comma-separated team slugs for allowed_teams")
-    p_mig.add_argument("--witness-anchor", action="store_true", default=False, dest="witness_anchor", help="Include AU-10 signed witness anchor steps in output")
-    p_mig.add_argument("--apply", action="store_true", default=False, help="Write validated rig.json changes (default is dry-run preview)")
-    p_mig.add_argument("--backup", action="store_true", default=False, help="Write rig.json.bak atomically before replacing rig.json")
-    p_mig.add_argument("--json", action="store_true", default=False, help="Emit structured JSON report")
-    p_tier = pol_sub.add_parser("tier", help="Graduate rig.json policy_tier (solo or team; enterprise deferred post-v1.0)")
-    p_tier.add_argument("tier", type=str, help="Target policy tier: solo or team")
-    p_tier.add_argument("--dry-run", action="store_true", default=False, help="Preview tier change without writing disk")
-    p_tier.add_argument("--backup", action="store_true", default=False, help="Write rig.json.bak atomically before replacing rig.json")
-    p_tier.add_argument("--json", action="store_true", default=False, help="Emit structured JSON report")
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+    """Register `stigmerig policy check|diff|apply|explain|simulate|migrate|tier` subcommands."""
+    pol_sub = subparsers.add_parser("policy", help="Validate, preview, explain, simulate, or safely apply rig.json policy profiles (exit 0 pass, 1 violation, 2 unreadable)").add_subparsers(dest="subcommand", required=True)
+    _add_pol_flags(pol_sub.add_parser("check", help="Validate rig.json policy schema and coherence (0=pass, 1=policy fail or strict warn, 2=missing/invalid file)"), (
+        ("--json", {"action": "store_true", "default": False, "help": "Emit structured JSON report"}),
+        ("--strict", {"action": "store_true", "default": False, "help": "Exit 1 on warnings as well as policy violations"}),
+    ))
+    _add_pol_flags(pol_sub.add_parser("explain", help="Explain a policy check issue code or list all codes (0=found, 1=unknown)"), (
+        ("code", {"type": str, "nargs": "?", "default": None, "help": "Policy issue code to explain"}),
+        ("--list", {"action": "store_true", "default": False, "help": "List all policy issue codes alphabetically"}),
+        ("--json", {"action": "store_true", "default": False, "help": "Emit structured JSON explanation"}),
+    ))
+    _add_pol_flags(pol_sub.add_parser("simulate", help="Read-only 3-layer dry-run across MCP RBAC, airgap/sentinels, and escalation (0=allow, 1=deny, 2=error)"), (
+        ("--role", {"default": None, "help": "Optional MCP role name"}), ("--tool", {"default": None, "help": "Optional MCP tool name"}),
+        ("--scope", {"default": None, "help": "Optional repo-relative target path or scope"}), ("--tags", {"default": None, "help": "Optional comma-separated task tags"}),
+        ("--fan-in", {"type": int, "default": 1, "help": "Simulated delegated fan-in count"}),
+        ("--json", {"action": "store_true", "default": False, "help": "Emit structured JSON verdict"}),
+    ))
+    _add_pol_flags(pol_sub.add_parser("diff", help="Read-only preview of additive profile upgrade changes"), (
+        ("--profile", {"required": True, "choices": ("solo", "team", "enterprise"), "help": "Target profile to preview"}),
+        ("--json", {"action": "store_true", "default": False, "help": "Emit structured JSON preview"}),
+    ))
+    _add_pol_flags(pol_sub.add_parser("apply", help="Safely apply profile upgrade with pre-flight validation, optional backup, and rollback"), (
+        ("--profile", {"required": True, "choices": ("solo", "team", "enterprise"), "help": "Target profile to apply"}),
+        ("--dry-run", {"action": "store_true", "default": False, "help": "Preview changes without modifying disk"}),
+        ("--backup", {"action": "store_true", "default": False, "help": "Write rig.json.bak atomically before replacing rig.json"}),
+        ("--json", {"action": "store_true", "default": False, "help": "Emit structured JSON report"}),
+    ))
+    _add_pol_flags(pol_sub.add_parser("migrate", help="Preview or apply solo-to-team RBAC migration (dry-run by default)"), (
+        ("--to", {"dest": "target_profile", "default": "team", "choices": ("team", "enterprise"), "help": "Target profile (default: team)"}),
+        ("--teams", {"default": "default", "help": "Comma-separated team slugs for allowed_teams"}),
+        ("--witness-anchor", {"action": "store_true", "default": False, "dest": "witness_anchor", "help": "Include AU-10 signed witness anchor steps in output"}),
+        ("--apply", {"action": "store_true", "default": False, "help": "Write validated rig.json changes (default is dry-run preview)"}),
+        ("--backup", {"action": "store_true", "default": False, "help": "Write rig.json.bak atomically before replacing rig.json"}),
+        ("--json", {"action": "store_true", "default": False, "help": "Emit structured JSON report"}),
+    ))
+    _add_pol_flags(pol_sub.add_parser("tier", help="Graduate rig.json policy_tier (solo or team; enterprise deferred post-v1.0)"), (
+        ("tier", {"type": str, "help": "Target policy tier: solo or team"}),
+        ("--dry-run", {"action": "store_true", "default": False, "help": "Preview tier change without writing disk"}),
+        ("--backup", {"action": "store_true", "default": False, "help": "Write rig.json.bak atomically before replacing rig.json"}),
+        ("--json", {"action": "store_true", "default": False, "help": "Emit structured JSON report"}),
+    ))
 
 
 def _run_policy_explain(args: Any) -> int:
-    as_list = bool(getattr(args, "list", False))
-    code = getattr(args, "code", None)
+    as_list, code = bool(getattr(args, "list", False)), getattr(args, "code", None)
     if as_list and code:
         raise ValueError("--list cannot be combined with a policy code")
     if not as_list and not code:
@@ -1268,8 +1207,6 @@ def _run_policy_explain(args: Any) -> int:
     result = explain_policy_code(str(code))
     print(json.dumps(result, indent=2) if getattr(args, "json", False) else format_policy_explain_text(result))
     return int(result["exit_code"])
-
-
 
 
 def _parse_migration_teams(teams: Sequence[str]) -> List[str]:
@@ -1362,19 +1299,10 @@ def _prepare_rbac_migration(
         f"Next: {next_cmd}",
     ]
     preview = {
-        "ok": not fail_issues,
-        "exit_code": 0 if not fail_issues else 1,
-        "dry_run": True,
-        "applied": False,
-        "current_profile_guess": _guess_current_profile(existing),
-        "target_profile": target,
-        "teams": team_list,
-        "additions": additions,
-        "changes": changes,
-        "policy_issues_after": issues,
-        "witness_anchor_steps": witness_steps,
-        "cowan_summary": cowan,
-        "next_command": next_cmd,
+        "ok": not fail_issues, "exit_code": 0 if not fail_issues else 1, "dry_run": True, "applied": False,
+        "current_profile_guess": _guess_current_profile(existing), "target_profile": target, "teams": team_list,
+        "additions": additions, "changes": changes, "policy_issues_after": issues,
+        "witness_anchor_steps": witness_steps, "cowan_summary": cowan, "next_command": next_cmd,
     }
     return preview, (existing, merged, had_existing, pre_sha)
 
@@ -1422,10 +1350,6 @@ def migrate_rig_rbac(
         reason = commit_res.get("error") or ("rolled_back" if commit_res.get("rolled_back") else "apply_failed")
         preview["cowan_summary"] = [f"Policy Migrate: FAIL ({reason}, exit={commit_res.get('exit_code', 1)})"]
     return preview
-
-
-
-
 
 
 def _emit_policy_tier(result: Dict[str, Any], as_json: bool) -> int:
@@ -1503,7 +1427,7 @@ def _run_policy_tier(args: Any, rig_dir: Path) -> int:
 
 def run_policy_command(args: Any, rig_dir: Path) -> int:
     """Execute `stigmerig policy check|diff|apply|explain|simulate|migrate|tier` and return exit code (0/1/2)."""
-    sub = getattr(args, "subcommand", "check")
+    sub, as_json = getattr(args, "subcommand", "check"), bool(getattr(args, "json", False))
     if sub == "tier":
         return _run_policy_tier(args, rig_dir)
     if sub == "explain":
@@ -1511,30 +1435,23 @@ def run_policy_command(args: Any, rig_dir: Path) -> int:
     if sub == "simulate":
         return _run_policy_simulate(args, rig_dir)
     if sub == "migrate":
-        teams_arg = (str(getattr(args, "teams", "default") or "default"),)
         result = migrate_rig_rbac(
-            rig_dir,
-            target_profile=getattr(args, "target_profile", "team"),
-            teams=teams_arg,
+            rig_dir, target_profile=getattr(args, "target_profile", "team"),
+            teams=(str(getattr(args, "teams", "default") or "default"),),
             include_witness_anchor=bool(getattr(args, "witness_anchor", False)),
-            apply=bool(getattr(args, "apply", False)),
-            backup=bool(getattr(args, "backup", False)),
+            apply=bool(getattr(args, "apply", False)), backup=bool(getattr(args, "backup", False)),
         )
-        print(json.dumps(result, indent=2) if getattr(args, "json", False) else format_policy_migrate_text(result))
-        return int(result["exit_code"])
-    if sub == "diff":
-        result = diff_rig_profile(rig_dir, getattr(args, "profile", ""))
-        print(json.dumps(result, indent=2) if getattr(args, "json", False) else format_policy_diff_text(result))
-        return int(result["exit_code"])
-    if sub == "apply":
+        fmt = format_policy_migrate_text
+    elif sub == "diff":
+        result, fmt = diff_rig_profile(rig_dir, getattr(args, "profile", "")), format_policy_diff_text
+    elif sub == "apply":
         result = apply_rig_profile_policy(
-            rig_dir,
-            getattr(args, "profile", ""),
-            dry_run=bool(getattr(args, "dry_run", False)),
-            backup=bool(getattr(args, "backup", False)),
+            rig_dir, getattr(args, "profile", ""),
+            dry_run=bool(getattr(args, "dry_run", False)), backup=bool(getattr(args, "backup", False)),
         )
-        print(json.dumps(result, indent=2) if getattr(args, "json", False) else format_policy_apply_text(result))
-        return int(result["exit_code"])
-    result = validate_rig_policy(rig_dir, strict=True) if getattr(args, "strict", False) else validate_rig_policy(rig_dir)
-    print(json.dumps(result, indent=2) if getattr(args, "json", False) else format_policy_text(result))
+        fmt = format_policy_apply_text
+    else:
+        result = validate_rig_policy(rig_dir, strict=True) if getattr(args, "strict", False) else validate_rig_policy(rig_dir)
+        fmt = format_policy_text
+    print(json.dumps(result, indent=2) if as_json else fmt(result))
     return int(result["exit_code"])

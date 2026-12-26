@@ -16,16 +16,11 @@ if TYPE_CHECKING:
     import argparse
 
 from stigmerig.cli_fast_parse import (
-    _BUNDLE_VALUE_FLAGS,
-    _DOCTOR_BOOL_FLAGS,
-    _consume_bundle_flag_value,
-    _consume_version_flag,
     _fast_parse_doctor,
     _fast_parse_gate,
     _fast_parse_guide,
     _fast_parse_policy,
     _fast_parse_policy_explain,
-    _fast_parse_policy_profile,
     _fast_parse_refocus,
     _fast_parse_telemetry_bundle,
     _fast_parse_traps_scan,
@@ -135,50 +130,56 @@ FAST_STATELESS_COMMANDS: frozenset[str] = frozenset({
 })
 
 
+def _add_flags_cd(p: Any, specs: Sequence[tuple[Any, ...]]) -> Any:
+    for item in specs:
+        flags = item[0] if isinstance(item[0], tuple) else (item[0],)
+        p.add_argument(*flags, **item[1])
+    return p
+
+
 def add_escalation_parser(subparsers: Any) -> None:
     """Register `stigmerig escalation` subcommands (`list`, `resolve`, `promote`, `check`, `simulate`, `export`)."""
-    p_esc = subparsers.add_parser("escalation", help="Inspect, resolve, promote, simulate, and export escalation precedents")
-    esc_sub = p_esc.add_subparsers(dest="subcommand", required=True)
-
-    p_elist = esc_sub.add_parser("list", help="List recorded escalation precedents")
-    p_elist.add_argument("--scope-glob", default=None, help="Filter by exact scope glob")
-    p_elist.add_argument("--decision-class", default=None, help="Filter by decision class")
-    p_elist.add_argument("--limit", type=int, default=100, help="Maximum precedents to list")
-    p_elist.add_argument("--json", action="store_true", default=False, help="Emit structured JSON")
-
-    p_eres = esc_sub.add_parser("resolve", help="Record an operator resolution precedent")
-    p_eres.add_argument("--task", default="PREFLIGHT", help="Task ID context (default: PREFLIGHT)")
-    p_eres.add_argument("--scope-glob", required=True, help="Target scope glob")
-    p_eres.add_argument("--decision-class", default="general", help="Decision class (default: general)")
-    p_eres.add_argument("--disposition", required=True, choices=("approve_once", "approve_and_delegate_scope", "reject_always_ask", "rollback"))
-    p_eres.add_argument("--rationale", required=True, help="Human rationale for resolution")
-    p_eres.add_argument("--principal", required=True, help="Typed principal (<kind>:<id>)")
-    p_eres.add_argument("--expires-days", type=int, default=None, help="Optional TTL days override")
-    p_eres.add_argument("--proposed-action", default="proceed", help="Proposed action label")
-    p_eres.add_argument("--json", action="store_true", default=False, help="Emit structured JSON")
-
-    p_epromo = esc_sub.add_parser("promote", help="Promote scope to delegated_auto after threshold approvals")
-    p_epromo.add_argument("--scope-glob", required=True, help="Target scope glob")
-    p_epromo.add_argument("--decision-class", default="general", help="Decision class (default: general)")
-    p_epromo.add_argument("--principal", required=True, help="Typed approver principal")
-    p_epromo.add_argument("--min-approvals", type=int, default=None, help="Minimum approvals override")
-    p_epromo.add_argument("--expires-days", type=int, default=None, help="Delegation TTL days")
-    p_epromo.add_argument("--task", default="PREFLIGHT", help="Task ID context")
-    p_epromo.add_argument("--rationale", default=None, help="Promotion rationale")
-    p_epromo.add_argument("--json", action="store_true", default=False, help="Emit structured JSON")
-
+    esc_sub = subparsers.add_parser("escalation", help="Inspect, resolve, promote, simulate, and export escalation precedents").add_subparsers(dest="subcommand", required=True)
+    _add_flags_cd(esc_sub.add_parser("list", help="List recorded escalation precedents"), (
+        ("--scope-glob", {"default": None, "help": "Filter by exact scope glob"}),
+        ("--decision-class", {"default": None, "help": "Filter by decision class"}),
+        ("--limit", {"type": int, "default": 100, "help": "Maximum precedents to list"}),
+        ("--json", {"action": "store_true", "default": False, "help": "Emit structured JSON"}),
+    ))
+    _add_flags_cd(esc_sub.add_parser("resolve", help="Record an operator resolution precedent"), (
+        ("--task", {"default": "PREFLIGHT", "help": "Task ID context (default: PREFLIGHT)"}),
+        ("--scope-glob", {"required": True, "help": "Target scope glob"}),
+        ("--decision-class", {"default": "general", "help": "Decision class (default: general)"}),
+        ("--disposition", {"required": True, "choices": ("approve_once", "approve_and_delegate_scope", "reject_always_ask", "rollback")}),
+        ("--rationale", {"required": True, "help": "Human rationale for resolution"}),
+        ("--principal", {"required": True, "help": "Typed principal (<kind>:<id>)"}),
+        ("--expires-days", {"type": int, "default": None, "help": "Optional TTL days override"}),
+        ("--proposed-action", {"default": "proceed", "help": "Proposed action label"}),
+        ("--json", {"action": "store_true", "default": False, "help": "Emit structured JSON"}),
+    ))
+    _add_flags_cd(esc_sub.add_parser("promote", help="Promote scope to delegated_auto after threshold approvals"), (
+        ("--scope-glob", {"required": True, "help": "Target scope glob"}),
+        ("--decision-class", {"default": "general", "help": "Decision class (default: general)"}),
+        ("--principal", {"required": True, "help": "Typed approver principal"}),
+        ("--min-approvals", {"type": int, "default": None, "help": "Minimum approvals override"}),
+        ("--expires-days", {"type": int, "default": None, "help": "Delegation TTL days"}),
+        ("--task", {"default": "PREFLIGHT", "help": "Task ID context"}),
+        ("--rationale", {"default": None, "help": "Promotion rationale"}),
+        ("--json", {"action": "store_true", "default": False, "help": "Emit structured JSON"}),
+    ))
     for cmd_name, help_txt in (("check", "Check escalation band for scope"), ("simulate", "Dry-run escalation band without DB writes")):
-        p_ec = esc_sub.add_parser(cmd_name, help=help_txt)
-        p_ec.add_argument("--scope", required=True, help="Repo-relative path to check")
-        p_ec.add_argument("--decision-class", default="general", help="Decision class (default: general)")
-        p_ec.add_argument("--tags", default="", help="Comma-separated task tags")
-        p_ec.add_argument("--fan-in", type=int, default=None, help="Optional explicit fan-in override")
-        p_ec.add_argument("--json", action="store_true", default=False, help="Emit structured JSON")
-
-    p_eexp = esc_sub.add_parser("export", help="Export versioned escalation precedents")
-    p_eexp.add_argument("--scope-glob", default=None, help="Filter by scope glob")
-    p_eexp.add_argument("--jsonl", action="store_true", default=False, help="Emit schema_version=1 JSONL lines")
-    p_eexp.add_argument("--json", action="store_true", default=False, help="Emit structured JSON array")
+        _add_flags_cd(esc_sub.add_parser(cmd_name, help=help_txt), (
+            ("--scope", {"required": True, "help": "Repo-relative path to check"}),
+            ("--decision-class", {"default": "general", "help": "Decision class (default: general)"}),
+            ("--tags", {"default": "", "help": "Comma-separated task tags"}),
+            ("--fan-in", {"type": int, "default": None, "help": "Optional explicit fan-in override"}),
+            ("--json", {"action": "store_true", "default": False, "help": "Emit structured JSON"}),
+        ))
+    _add_flags_cd(esc_sub.add_parser("export", help="Export versioned escalation precedents"), (
+        ("--scope-glob", {"default": None, "help": "Filter by scope glob"}),
+        ("--jsonl", {"action": "store_true", "default": False, "help": "Emit schema_version=1 JSONL lines"}),
+        ("--json", {"action": "store_true", "default": False, "help": "Emit structured JSON array"}),
+    ))
 
 
 def register_extra_subcommands(subparsers: Any) -> None:
@@ -187,31 +188,27 @@ def register_extra_subcommands(subparsers: Any) -> None:
     from stigmerig.policy import add_policy_parser
     from stigmerig.versioning import add_version_parser
 
-    add_gate_parser(subparsers)
-    add_policy_parser(subparsers)
-    add_version_parser(subparsers)
-    add_escalation_parser(subparsers)
-    p_push = subparsers.add_parser("pushback", help="Run deterministic preflight pushback tripwires")
-    push_sub = p_push.add_subparsers(dest="subcommand", required=True)
-    p_pchk = push_sub.add_parser("check", help="Evaluate pushback tripwires on target paths")
-    p_pchk.add_argument("--paths", nargs="+", required=True, help="Target relative paths to analyze")
-    p_pchk.add_argument("--task", default=None, help="Optional task ID context")
-    p_pchk.add_argument("--new-subsystem", action="store_true", default=False, help="Flag new subsystem creation")
-    p_pchk.add_argument("--json", action="store_true", default=False, help="Emit structured JSON payload")
-
-    p_press = subparsers.add_parser("press", help="Render Post, Journal, and Front Page progress digests")
-    p_press.add_argument("--scope", choices=("front_page", "journal", "post"), default="front_page", help="Digest tier")
-    p_press.add_argument("--id", default=None, help="Epic ID (journal) or Task ID (post)")
-    p_press.add_argument("--format", choices=("json", "markdown"), default="json", help="Output format")
-    p_press.add_argument("--limit", type=int, default=None, help="Cap front_page journals to top N active epics")
-    p_press.add_argument("--include-markdown", action="store_true", default=False, help="Include markdown fields in front_page JSON output")
-    p_press.add_argument("--include-posts", action="store_true", default=False, help="Include nested posts and unassigned_posts in front_page JSON output")
-    p_press.add_argument("--federate", action="append", default=None, dest="federate_rigs", help="Repeatable rig_dir for airgap-safe federated front_page digest")
-    p_press.add_argument("--strict", action="store_true", default=False, help="Fail closed (exit 1) when federated policy_status is FAIL, budget_status is halt/error, or audit chain is degraded")
-    p_press.add_argument("--snapshot", action="store_true", default=False, help="Emit versioned v1 federated snapshot envelope with canonical SHA-256 digest and Cowan <= 4 chunks (strict exit 0/1/2)")
-    p_press.add_argument("--min-repos", type=int, default=None, dest="min_repos", help="Minimum valid repos required when --snapshot --strict is set")
-    p_press.add_argument("--json", action="store_true", default=False, help="Emit structured JSON digest (alias for --format json)")
-    p_press.add_argument("--output", default=None, help="Output file path (prints to stdout if omitted)")
+    add_gate_parser(subparsers); add_policy_parser(subparsers); add_version_parser(subparsers); add_escalation_parser(subparsers)
+    _add_flags_cd(subparsers.add_parser("pushback", help="Run deterministic preflight pushback tripwires").add_subparsers(dest="subcommand", required=True).add_parser("check", help="Evaluate pushback tripwires on target paths"), (
+        ("--paths", {"nargs": "+", "required": True, "help": "Target relative paths to analyze"}),
+        ("--task", {"default": None, "help": "Optional task ID context"}),
+        ("--new-subsystem", {"action": "store_true", "default": False, "help": "Flag new subsystem creation"}),
+        ("--json", {"action": "store_true", "default": False, "help": "Emit structured JSON payload"}),
+    ))
+    _add_flags_cd(subparsers.add_parser("press", help="Render Post, Journal, and Front Page progress digests"), (
+        ("--scope", {"choices": ("front_page", "journal", "post"), "default": "front_page", "help": "Digest tier"}),
+        ("--id", {"default": None, "help": "Epic ID (journal) or Task ID (post)"}),
+        ("--format", {"choices": ("json", "markdown"), "default": "json", "help": "Output format"}),
+        ("--limit", {"type": int, "default": None, "help": "Cap front_page journals to top N active epics"}),
+        ("--include-markdown", {"action": "store_true", "default": False, "help": "Include markdown fields in front_page JSON output"}),
+        ("--include-posts", {"action": "store_true", "default": False, "help": "Include nested posts and unassigned_posts in front_page JSON output"}),
+        ("--federate", {"action": "append", "default": None, "dest": "federate_rigs", "help": "Repeatable rig_dir for airgap-safe federated front_page digest"}),
+        ("--strict", {"action": "store_true", "default": False, "help": "Fail closed (exit 1) when federated policy_status is FAIL, budget_status is halt/error, or audit chain is degraded"}),
+        ("--snapshot", {"action": "store_true", "default": False, "help": "Emit versioned v1 federated snapshot envelope with canonical SHA-256 digest and Cowan <= 4 chunks (strict exit 0/1/2)"}),
+        ("--min-repos", {"type": int, "default": None, "dest": "min_repos", "help": "Minimum valid repos required when --snapshot --strict is set"}),
+        ("--json", {"action": "store_true", "default": False, "help": "Emit structured JSON digest (alias for --format json)"}),
+        ("--output", {"default": None, "help": "Output file path (prints to stdout if omitted)"}),
+    ))
 
 
 def extract_fast_command(raw_argv: Sequence[str]) -> Optional[str]:
@@ -266,8 +263,6 @@ def _parse_rig_dir_prefix(raw_argv: Sequence[str]) -> Optional[tuple[Optional[st
     return rig_dir, rest
 
 
-
-
 def try_fast_stateless_argv(raw_argv: Sequence[str]) -> Optional[SimpleNamespace]:
     """Parse common stateless invocations without importing argparse."""
     parsed = _parse_rig_dir_prefix(raw_argv)
@@ -293,12 +288,6 @@ def try_fast_stateless_argv(raw_argv: Sequence[str]) -> Optional[SimpleNamespace
     if len(rest) >= 2 and rest[0] == "traps" and rest[1] == "scan":
         return _fast_parse_traps_scan(rig_dir, rest[2:])
     return None
-
-
-
-
-
-
 
 
 def _check_bundle_flag_conflicts(args: Any) -> None:
@@ -687,39 +676,33 @@ def run_version_command(args: Any, raw_rig: Path) -> int:
         return 2
 
 
-
-
-
-
-
-
-
-
-
-
+_STATELESS_PARSER_TABLE: dict[str, tuple[str, str]] = {
+    "guide": ("stigmerig.guide", "add_guide_parser"),
+    "plan": ("stigmerig.plan", "add_plan_parser"),
+    "traps": ("stigmerig.traps_cli", "add_traps_parser"),
+    "health": ("stigmerig.health", "add_health_parser"),
+    "secrets": ("stigmerig.leaks", "add_secrets_parser"),
+    "install": ("stigmerig.skills_installer", "add_install_parser"),
+    "gate": ("stigmerig.gate", "add_gate_parser"),
+    "ui": ("stigmerig.ui_lifecycle", "add_ui_parser"),
+    "policy": ("stigmerig.policy", "add_policy_parser"),
+    "version": ("stigmerig.versioning", "add_version_parser"),
+}
 
 
 def _register_inline_stateless_parser(cmd: str, subparsers: Any) -> bool:
     if cmd == "mcp":
         p_mcp = subparsers.add_parser("mcp", help="Run native stdio MCP server")
-        p_mcp.add_argument("--root", default=".")
-        p_mcp.add_argument("--allow-rig", action="append", default=None)
-        p_mcp.add_argument("--timeout", type=int, default=30)
-        p_mcp.add_argument("--surface", choices=("full", "compact"), default="full")
+        for flag, opts in (
+            ("--root", {"default": "."}), ("--allow-rig", {"action": "append", "default": None}),
+            ("--timeout", {"type": int, "default": 30}), ("--surface", {"choices": ("full", "compact"), "default": "full"}),
+        ):
+            p_mcp.add_argument(flag, **opts)
         return True
     if cmd == "doctor":
         p_doc = subparsers.add_parser("doctor", help="Run read-only 4-chunk Cowan health triage")
-        p_doc.add_argument("--json", action="store_true", default=False)
-        p_doc.add_argument("--compact", action="store_true", default=False)
-        p_doc.add_argument("--fix-preview", action="store_true", default=False, dest="fix_preview")
-        p_doc.add_argument("--guided", action="store_true", default=False, dest="guided")
-        p_doc.add_argument("--fix", action="store_true", default=False, dest="fix")
-        p_doc.add_argument("--dry-run", action="store_true", default=False, dest="dry_run")
-        p_doc.add_argument("--check-skills", action="store_true", default=False, dest="check_skills")
-        p_doc.add_argument("--release-check", action="store_true", default=False, dest="release_check")
-        p_doc.add_argument("--check-python-compat", action="store_true", default=False, dest="check_python_compat")
-        p_doc.add_argument("--markdown", action="store_true", default=False)
-        p_doc.add_argument("--strict", action="store_true", default=False)
+        for flag in ("--json", "--compact", "--fix-preview", "--guided", "--fix", "--dry-run", "--check-skills", "--release-check", "--check-python-compat", "--markdown", "--strict"):
+            p_doc.add_argument(flag, action="store_true", default=False)
         p_doc.add_argument("--output", default=None)
         return True
     return False
@@ -728,60 +711,20 @@ def _register_inline_stateless_parser(cmd: str, subparsers: Any) -> bool:
 def build_single_stateless_parser(cmd: str) -> Any:
     """Construct a minimal ArgumentParser loading only the requested stateless subcommand."""
     import argparse
+    import importlib
 
-    parser = argparse.ArgumentParser(
-        prog="stigmerig",
-        description="Sovereign local-first multi-agent stigmergy coordination engine",
-    )
+    parser = argparse.ArgumentParser(prog="stigmerig", description="Sovereign local-first multi-agent stigmergy coordination engine")
     parser.add_argument("--rig-dir", type=str, default=None)
     subparsers = parser.add_subparsers(dest="command", required=True)
     if _register_inline_stateless_parser(cmd, subparsers):
         return parser
-    if cmd == "guide":
-        from stigmerig.guide import add_guide_parser
-
-        add_guide_parser(subparsers)
-    elif cmd == "plan":
-        from stigmerig.plan import add_plan_parser
-
-        add_plan_parser(subparsers)
-    elif cmd == "traps":
-        from stigmerig.traps_cli import add_traps_parser
-
-        add_traps_parser(subparsers)
-    elif cmd == "health":
-        from stigmerig.health import add_health_parser
-
-        add_health_parser(subparsers)
-    elif cmd == "secrets":
-        from stigmerig.leaks import add_secrets_parser
-
-        add_secrets_parser(subparsers)
-    elif cmd == "checkpoint":
+    if cmd == "checkpoint":
         from stigmerig.gitops import add_gitops_parsers
 
         wt_sub = subparsers.add_parser("worktree").add_subparsers(dest="subcommand", required=True)
         add_gitops_parsers(subparsers, wt_sub)
-    elif cmd == "install":
-        from stigmerig.skills_installer import add_install_parser
-
-        add_install_parser(subparsers)
-    elif cmd == "gate":
-        from stigmerig.gate import add_gate_parser
-
-        add_gate_parser(subparsers)
-    elif cmd == "ui":
-        from stigmerig.ui_lifecycle import add_ui_parser
-
-        add_ui_parser(subparsers)
-    elif cmd == "policy":
-        from stigmerig.policy import add_policy_parser
-
-        add_policy_parser(subparsers)
-    elif cmd == "version":
-        from stigmerig.versioning import add_version_parser
-
-        add_version_parser(subparsers)
+    elif (spec := _STATELESS_PARSER_TABLE.get(cmd)) is not None:
+        getattr(importlib.import_module(spec[0]), spec[1])(subparsers)
     return parser
 
 
@@ -801,10 +744,11 @@ def _claim_failure_reason(rig: Any, task_id: str, agent: str) -> str:
 
 def _check_no_symlink_path(cand: Path, ws_ancs: set[Path], raw: str) -> None:
     """Reject symlinks and junctions on candidate path or its workspace ancestors."""
-    is_lnk = lambda p: p.is_symlink() or getattr(p, "is_junction", lambda: False)()
+    from stigmerig.safe_io import is_reparse_or_junction
+
     abs_cand = Path(os.path.abspath(str(cand)))
     for check_p in (cand, abs_cand):
-        if is_lnk(check_p) or any(is_lnk(anc) for anc in check_p.parents if anc not in ws_ancs):
+        if is_reparse_or_junction(check_p) or any(is_reparse_or_junction(anc) for anc in check_p.parents if anc not in ws_ancs):
             raise ValueError(f"--gate-receipt '{raw}' must not be or traverse a symlink or junction")
 
 
@@ -887,14 +831,7 @@ def _run_task_list(args: argparse.Namespace, rig: Any) -> int:
         print(json.dumps(tasks, separators=(",", ":")) if compact_json else json.dumps(tasks, indent=2))
         return 0
     compact = [
-        {
-            "id": t["id"],
-            "status": t["status"],
-            "priority": t.get("priority"),
-            "title": str(t.get("title") or "")[:72],
-            "parent_id": t.get("parent_id"),
-            "claimed_by": t.get("claimed_by"),
-        }
+        {"id": t["id"], "status": t["status"], "priority": t.get("priority"), "title": str(t.get("title") or "")[:72], "parent_id": t.get("parent_id"), "claimed_by": t.get("claimed_by")}
         for t in tasks[:35]
     ]
     print("[\n  " + ",\n  ".join(json.dumps(row) for row in compact) + "\n]" if compact else "[]")
@@ -904,14 +841,8 @@ def _run_task_list(args: argparse.Namespace, rig: Any) -> int:
 def _run_task_create_or_read(args: argparse.Namespace, rig: Any) -> int:
     if args.subcommand == "create":
         task = rig.create_task(
-            task_id=args.id,
-            title=args.title,
-            parent_id=args.parent,
-            tags=args.tags,
-            author=args.author,
-            archetype=args.archetype,
-            priority=args.priority,
-            team=getattr(args, "team", "default") or "default",
+            task_id=args.id, title=args.title, parent_id=args.parent, tags=args.tags, author=args.author,
+            archetype=args.archetype, priority=args.priority, team=getattr(args, "team", "default") or "default",
         )
         print(json.dumps(task, indent=2))
         return 0
@@ -1331,44 +1262,31 @@ def _validate_safe_json_path(raw_path: str, noun: str = "witness") -> tuple[Opti
 
 
 def _load_safe_json_object(
-    raw_path: str,
-    noun: str = "witness",
-    max_bytes: int = _MAX_WITNESS_BYTES,
+    raw_path: str, noun: str = "witness", max_bytes: int = _MAX_WITNESS_BYTES,
 ) -> tuple[Optional[dict[str, Any]], Optional[str]]:
     """Safely load a JSON object with traversal, link, O_NOFOLLOW, fstat, and bounded size guards."""
-    import errno
-    import stat
+    from stigmerig.safe_io import open_regular_nonlink
 
     abs_cand, path_err = _validate_safe_json_path(raw_path, noun=noun)
     if path_err is not None or abs_cand is None:
         return None, path_err or f"invalid_{noun}_path"
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(str(abs_cand), flags)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
+        with open_regular_nonlink(abs_cand, "rb") as fh:
+            raw_bytes = fh.read(max_bytes + 1)
+    except ValueError as exc:
+        msg = str(exc).lower()
+        if any(tok in msg for tok in ("symlink", "junction", "not a regular", "eloop")):
             return None, f"{noun}_symlink_blocked"
         return None, f"{noun}_missing_or_unreadable"
+    except OSError:
+        return None, f"{noun}_missing_or_unreadable"
+    if len(raw_bytes) > max_bytes:
+        return None, f"{noun}_file_too_large"
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
-            return None, f"{noun}_symlink_blocked"
-        if st.st_size > max_bytes:
-            return None, f"{noun}_file_too_large"
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            raw_bytes = fh.read(max_bytes + 1)
-        if len(raw_bytes) > max_bytes:
-            return None, f"{noun}_file_too_large"
         data = json.loads(raw_bytes.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         return None, f"invalid_{noun}_json"
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    if not isinstance(data, dict):
-        return None, f"invalid_{noun}_json"
-    return data, None
+    return (data, None) if isinstance(data, dict) else (None, f"invalid_{noun}_json")
 
 
 def _load_witness_receipt(raw_path: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
@@ -1594,19 +1512,9 @@ def _run_pushback_command(args: argparse.Namespace, rig: Any) -> int:
     return 0
 
 
-def _dir_has_sentinel_ci(node: Path) -> bool:
-    """Return True if node contains DO_NOT_READ_UNLESS_REQUESTED.md (case-insensitive)."""
-    if not node.is_dir():
-        return False
-    try:
-        return any(entry.name.casefold() == "do_not_read_unless_requested.md" for entry in os.scandir(node))
-    except OSError:
-        return True
-
-
 def _validate_federated_rig_path(raw_rig: str) -> tuple[Optional[Path], Optional[str]]:
     """Enforce airgap, no-traversal, no-symlink, sentinel, and DB-existence checks before SQLite open."""
-    from stigmerig.db import _is_link_or_junction
+    from stigmerig.safe_io import _dir_has_sentinel, is_reparse_or_junction
 
     cleaned = str(raw_rig or "").strip()
     if not cleaned:
@@ -1616,17 +1524,16 @@ def _validate_federated_rig_path(raw_rig: str) -> tuple[Optional[Path], Optional
         return None, "path_traversal_blocked"
     if any(seg in ("restricted", "personal") for seg in raw_parts):
         return None, "airgap_blocked_segment"
-    cand = Path(cleaned)
-    abs_cand = Path(os.path.abspath(cleaned))
+    cand, abs_cand = Path(cleaned), Path(os.path.abspath(cleaned))
     for node in (cand, *cand.parents, abs_cand, *abs_cand.parents):
-        if _is_link_or_junction(node):
+        if is_reparse_or_junction(node):
             return None, "symlink_or_junction_blocked"
-        if _dir_has_sentinel_ci(node):
+        if _dir_has_sentinel(node):
             return None, "sentinel_blocked"
     if not cand.is_dir():
         return None, "rig_dir_missing"
     qdb, adb = cand / "queue.db", cand / "audit.db"
-    if _is_link_or_junction(qdb) or _is_link_or_junction(adb):
+    if is_reparse_or_junction(qdb) or is_reparse_or_junction(adb):
         return None, "db_symlink_blocked"
     if not (qdb.is_file() and adb.is_file()):
         return None, "uninitialized_rig"

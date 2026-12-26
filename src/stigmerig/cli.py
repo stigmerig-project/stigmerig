@@ -22,13 +22,9 @@ def StigmeRigDB(*args: Any, **kwargs: Any) -> Any:
     return _StigmeRigDB(*args, **kwargs)
 
 
-from stigmerig.safe_io import atomic_write_text as _atomic_write_text
+from stigmerig.safe_io import atomic_write_text as _atomic_write_text, is_reparse_or_junction as _is_link
 
 VALID_TASK_STATUSES = frozenset({"todo", "working", "review", "done", "blocked", "cancelled", "canceled", "archived"})
-
-
-def _is_link(path: Path) -> bool:
-    return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
 
 
 def _has_ctrl(text: str, *, allow_ws: bool = False) -> bool:
@@ -474,17 +470,6 @@ def _write_output(raw_path: str | os.PathLike[str], content: Optional[str] = Non
         _atomic_write_text(target, content)
 
 
-def _claim_failure_reason(rig: Any, task_id: str, agent: str) -> str:
-    import datetime
-
-    if not (task := rig.get_task(task_id)):
-        return "task not found"
-    if (status := task.get("status")) not in ("todo", "working"):
-        return f"non-claimable status '{status}'"
-    h, lu = task.get("claimed_by"), task.get("lease_until")
-    return f"active lease held by '{h}' until {lu}" if h and h != agent and lu and lu >= datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") else "CAS version conflict"
-
-
 def _is_owned_worktree_admin(adm: Path, wt: Path, is_link_fn: Any) -> bool:
     """Return True if gitdir admin folder belongs to worktree path wt."""
     if not (adm.exists() or is_link_fn(adm)):
@@ -653,58 +638,70 @@ def _prune_worktrees(
         return {"ok": True, "dry_run": bool(dry_run), "repo_root": str(mgr.repo_root), "removed_worktrees": removed_wts, "deleted_branches": deleted_brs}
 
 
+def _add_flags(p: Any, specs: Sequence[tuple[Any, ...]]) -> Any:
+    for item in specs:
+        flags, opts = (item[0] if isinstance(item[0], tuple) else (item[0],)), item[1]
+        p.add_argument(*flags, **opts)
+    return p
+
+
 def _add_telemetry_parser(subparsers: Any) -> None:
-    """Register telemetry sequence, metrics, and bands parsers."""
-    p_telem = subparsers.add_parser("telemetry", help="Export telemetry and sequence diagrams")
-    telem_sub = p_telem.add_subparsers(dest="subcommand", required=True)
-    p_tseq = telem_sub.add_parser("sequence", help="Generate Mermaid sequence diagram")
-    p_tseq.add_argument("--task", default=None, help="Filter sequence by task ID")
-    p_tseq.add_argument("--output", default=None, help="Output file path (prints to stdout if omitted)")
-    p_tmet = telem_sub.add_parser("metrics", help="Generate task duration metrics markdown or JSON")
-    p_tmet.add_argument("--output", default=None, help="Output file path")
-    p_tmet.add_argument("--raw", action="store_true", default=False, help="Emit full per-task duration table instead of L1 summary")
-    p_tmet.add_argument("--include-durations", action="store_true", default=False, help="Include raw per-task durations list in JSON output")
-    p_tmet.add_argument("--json", action="store_true", help="Emit structured JSON metrics instead of markdown")
-    p_tband = telem_sub.add_parser("bands", help="Evaluate Western Electric statistical control bands")
-    p_tband.add_argument("--output", default=None, help="Output file path")
-    p_tband.add_argument("--json", action="store_true", help="Emit structured JSON control bands instead of markdown")
-    p_tfric = telem_sub.add_parser("friction", help="Export or archive post-ship agent friction notes")
-    p_tfric.add_argument("--limit", type=int, default=100, help="Maximum recent active entries to display (default: 100)")
-    p_tfric.add_argument("--archive", action="store_true", help="Rotate active entries to friction.archived.jsonl after export")
-    p_tfric.add_argument("--output", default=None, help="Output file path")
-    p_tfric.add_argument("--json", action="store_true", help="Emit structured JSON friction report instead of markdown")
-    p_tbud = telem_sub.add_parser("budget", help="Evaluate recorded token and USD spend against rig.json budgets")
-    p_tbud.add_argument("--json", action="store_true", help="Emit structured JSON budget verdict")
-    p_tbud.add_argument("--strict", action="store_true", default=False, help="Exit 1 on budget warning (downgrade) while preserving exit 2 on halt")
-    p_totel = telem_sub.add_parser("otel", help="Export OTLP-compatible GenAI semantic spans from task_usage")
-    p_totel.add_argument("--output", default=None, help="Output file path (prints JSON to stdout if omitted)")
-    p_totel.add_argument("--include-governance", action="store_true", default=False, help="Include stigmerig.mcp_rbac and stigmerig.audit_chain summary spans")
-    p_trbac = telem_sub.add_parser("rbac", help="Display read-only aggregate MCP RBAC allow/deny counters")
-    p_trbac.add_argument("--json", action="store_true", help="Emit structured JSON RBAC telemetry summary")
-    p_trbac.add_argument("--strict", action="store_true", default=False, help="Exit 1 when deny > 0 (for CI gates)")
-    p_tbund = telem_sub.add_parser("bundle", help="Export strictly redacted read-only governance evidence bundle")
-    p_tbund.add_argument("--output", default=None, help="Output file path (prints JSON to stdout if omitted)")
-    p_tbund.add_argument("--manifest", action="store_true", default=False, help="Emit compact deterministic integrity manifest instead of full bundle")
-    p_tbund.add_argument("--verify-manifest", default=None, dest="verify_manifest", help="Verify a governance bundle manifest JSON file against live rig state")
-    p_tbund.add_argument("--verify-bundle", default=None, dest="verify_bundle", help="Verify embedded content_sha256 of a saved governance bundle JSON file offline")
-    p_tbund.add_argument("--min-entries", type=int, default=None, dest="min_entries", help="Fail closed if audit entries are below this floor (requires --verify-bundle or --verify-manifest)")
-    p_tbund.add_argument("--json", action="store_true", help="Emit structured JSON governance bundle (default)")
+    """Register telemetry sequence, metrics, bands, friction, budget, otel, rbac, and bundle parsers."""
+    tsub = subparsers.add_parser("telemetry", help="Export telemetry and sequence diagrams").add_subparsers(dest="subcommand", required=True)
+    _add_flags(tsub.add_parser("sequence", help="Generate Mermaid sequence diagram"), (
+        ("--task", {"default": None, "help": "Filter sequence by task ID"}), ("--output", {"default": None, "help": "Output file path (prints to stdout if omitted)"}),
+    ))
+    _add_flags(tsub.add_parser("metrics", help="Generate task duration metrics markdown or JSON"), (
+        ("--output", {"default": None, "help": "Output file path"}),
+        ("--raw", {"action": "store_true", "default": False, "help": "Emit full per-task duration table instead of L1 summary"}),
+        ("--include-durations", {"action": "store_true", "default": False, "help": "Include raw per-task durations list in JSON output"}),
+        ("--json", {"action": "store_true", "help": "Emit structured JSON metrics instead of markdown"}),
+    ))
+    _add_flags(tsub.add_parser("bands", help="Evaluate Western Electric statistical control bands"), (
+        ("--output", {"default": None, "help": "Output file path"}), ("--json", {"action": "store_true", "help": "Emit structured JSON control bands instead of markdown"}),
+    ))
+    _add_flags(tsub.add_parser("friction", help="Export or archive post-ship agent friction notes"), (
+        ("--limit", {"type": int, "default": 100, "help": "Maximum recent active entries to display (default: 100)"}),
+        ("--archive", {"action": "store_true", "help": "Rotate active entries to friction.archived.jsonl after export"}),
+        ("--output", {"default": None, "help": "Output file path"}), ("--json", {"action": "store_true", "help": "Emit structured JSON friction report instead of markdown"}),
+    ))
+    _add_flags(tsub.add_parser("budget", help="Evaluate recorded token and USD spend against rig.json budgets"), (
+        ("--json", {"action": "store_true", "help": "Emit structured JSON budget verdict"}),
+        ("--strict", {"action": "store_true", "default": False, "help": "Exit 1 on budget warning (downgrade) while preserving exit 2 on halt"}),
+    ))
+    _add_flags(tsub.add_parser("otel", help="Export OTLP-compatible GenAI semantic spans from task_usage"), (
+        ("--output", {"default": None, "help": "Output file path (prints JSON to stdout if omitted)"}),
+        ("--include-governance", {"action": "store_true", "default": False, "help": "Include stigmerig.mcp_rbac and stigmerig.audit_chain summary spans"}),
+    ))
+    _add_flags(tsub.add_parser("rbac", help="Display read-only aggregate MCP RBAC allow/deny counters"), (
+        ("--json", {"action": "store_true", "help": "Emit structured JSON RBAC telemetry summary"}),
+        ("--strict", {"action": "store_true", "default": False, "help": "Exit 1 when deny > 0 (for CI gates)"}),
+    ))
+    _add_flags(tsub.add_parser("bundle", help="Export strictly redacted read-only governance evidence bundle"), (
+        ("--output", {"default": None, "help": "Output file path (prints JSON to stdout if omitted)"}),
+        ("--manifest", {"action": "store_true", "default": False, "help": "Emit compact deterministic integrity manifest instead of full bundle"}),
+        ("--verify-manifest", {"default": None, "dest": "verify_manifest", "help": "Verify a governance bundle manifest JSON file against live rig state"}),
+        ("--verify-bundle", {"default": None, "dest": "verify_bundle", "help": "Verify embedded content_sha256 of a saved governance bundle JSON file offline"}),
+        ("--min-entries", {"type": int, "default": None, "dest": "min_entries", "help": "Fail closed if audit entries are below this floor (requires --verify-bundle or --verify-manifest)"}),
+        ("--json", {"action": "store_true", "help": "Emit structured JSON governance bundle (default)"}),
+    ))
 
 
 def _add_init_parser(subparsers: Any) -> None:
     """Register `stigmerig init` subparser and optional L0 budget arguments."""
-    p_init = subparsers.add_parser("init", help="Initialize coordination state directory")
-    p_init.add_argument("--path", type=str, default=None, help="Custom directory path to initialize")
-    p_init.add_argument("--no-icm", action="store_true", help="Skip ICM scaffolding (AGENTS.md, CONTEXT.md, rig.json)")
-    p_init.add_argument("--check", action="store_true", help="Verify ICM directive digests without modifying state")
-    p_init.add_argument("--sync-icm", action="store_true", help="Synchronize bounded ICM directive block")
-    p_init.add_argument("--max-lines", type=int, default=None, help="Optional AGENTS.md max line budget when combined with --check")
-    p_init.add_argument("--max-tokens", type=int, default=None, help="Optional AGENTS.md max composite token budget when combined with --check")
-    p_init.add_argument("--skills-dir", type=str, default=None, help="Optional skills directory to check when combined with --check")
-    p_init.add_argument("--max-skill-bytes", type=int, default=None, help="Optional max SKILL.md byte budget when combined with --check")
-    p_init.add_argument("--profile", choices=("solo", "team", "enterprise"), default=None, help="Optional progressive rig.json profile (idempotent merge)")
-    p_init.add_argument("--dry-run", action="store_true", default=False, help="Preview initialization and profile graduation without writing to disk")
-    p_init.add_argument("--json", action="store_true", default=False, help="Emit structured JSON preview (requires --dry-run)")
+    _add_flags(subparsers.add_parser("init", help="Initialize coordination state directory"), (
+        ("--path", {"type": str, "default": None, "help": "Custom directory path to initialize"}),
+        ("--no-icm", {"action": "store_true", "help": "Skip ICM scaffolding (AGENTS.md, CONTEXT.md, rig.json)"}),
+        ("--check", {"action": "store_true", "help": "Verify ICM directive digests without modifying state"}),
+        ("--sync-icm", {"action": "store_true", "help": "Synchronize bounded ICM directive block"}),
+        ("--max-lines", {"type": int, "default": None, "help": "Optional AGENTS.md max line budget when combined with --check"}),
+        ("--max-tokens", {"type": int, "default": None, "help": "Optional AGENTS.md max composite token budget when combined with --check"}),
+        ("--skills-dir", {"type": str, "default": None, "help": "Optional skills directory to check when combined with --check"}),
+        ("--max-skill-bytes", {"type": int, "default": None, "help": "Optional max SKILL.md byte budget when combined with --check"}),
+        ("--profile", {"choices": ("solo", "team", "enterprise"), "default": None, "help": "Optional progressive rig.json profile (idempotent merge)"}),
+        ("--dry-run", {"action": "store_true", "default": False, "help": "Preview initialization and profile graduation without writing to disk"}),
+        ("--json", {"action": "store_true", "default": False, "help": "Emit structured JSON preview (requires --dry-run)"}),
+    ))
 
 
 def _add_extension_parsers(subparsers: Any) -> None:
@@ -769,46 +766,54 @@ def _add_usage_flags(parser: Any) -> None:
 
 def _add_task_review_and_approve_parsers(task_sub: Any) -> None:
     """Register `task review` and `task approve` subparsers including transitional health waivers."""
-    p_trev = task_sub.add_parser("review", help="Submit a working task for review")
-    p_trev.add_argument("--id", required=True, help="Task ID to submit for review")
-    p_trev.add_argument("--agent", required=True, help="Agent submitting for review")
-    p_trev.add_argument("--summary", required=True, help="Summary of changes and verification")
-    p_trev.add_argument("--verification-cmd", default=None, help="Verification command run")
-    p_trev.add_argument("--diffstat", default=None, help="Diffstat summary")
-    p_trev.add_argument("--model", default=None, help="Optional foundation model identifier (falls back to STIGMERIG_MODEL)")
-    p_trev.add_argument("--evidence", action="append", default=None, dest="evidence", help="Repeatable evidence artifact path")
-    p_trev.add_argument("--touched", action="append", default=None, dest="touched_paths", help="Repeatable modified path for friction and test-lock checks")
-    p_trev.add_argument("--check-code-health", action="store_true", default=False, help="Enforce monotonic code-health diff ratchet")
-    p_trev.add_argument("--health-waiver", default=None, help="Transitional waiver target <path:unit:metric> (loc|cc|params)")
-    p_trev.add_argument("--waiver-reason", default=None, help="Justification for transitional code-health waiver (>=20 chars)")
-    p_trev.add_argument("--waiver-payback", default=None, help="Follow-up payback title with <=90d \x40remove-when tag")
-    p_trev.add_argument("--friction", action="append", default=None, dest="friction_notes", help="Repeatable post-ship tooling or workflow friction note")
-    _add_usage_flags(p_trev)
-    _add_task_receipt_flags(p_trev, include_summary=False)
+    p_trev = _add_flags(task_sub.add_parser("review", help="Submit a working task for review"), (
+        ("--id", {"required": True, "help": "Task ID to submit for review"}),
+        ("--agent", {"required": True, "help": "Agent submitting for review"}),
+        ("--summary", {"required": True, "help": "Summary of changes and verification"}),
+        ("--verification-cmd", {"default": None, "help": "Verification command run"}),
+        ("--diffstat", {"default": None, "help": "Diffstat summary"}),
+        ("--model", {"default": None, "help": "Optional foundation model identifier (falls back to STIGMERIG_MODEL)"}),
+        ("--evidence", {"action": "append", "default": None, "dest": "evidence", "help": "Repeatable evidence artifact path"}),
+        ("--touched", {"action": "append", "default": None, "dest": "touched_paths", "help": "Repeatable modified path for friction and test-lock checks"}),
+        ("--check-code-health", {"action": "store_true", "default": False, "help": "Enforce monotonic code-health diff ratchet"}),
+        ("--health-waiver", {"default": None, "help": "Transitional waiver target <path:unit:metric> (loc|cc|params)"}),
+        ("--waiver-reason", {"default": None, "help": "Justification for transitional code-health waiver (>=20 chars)"}),
+        ("--waiver-payback", {"default": None, "help": "Follow-up payback title with <=90d \x40remove-when tag"}),
+        ("--friction", {"action": "append", "default": None, "dest": "friction_notes", "help": "Repeatable post-ship tooling or workflow friction note"}),
+    ))
+    _add_usage_flags(p_trev); _add_task_receipt_flags(p_trev, include_summary=False)
+    p_tapp = _add_flags(task_sub.add_parser("approve", help="Approve a task in review"), (
+        ("--id", {"required": True, "help": "Task ID to approve"}),
+        ("--verifier", {"required": True, "help": "Independent verifying agent"}),
+        ("--session-id", {"default": None, "help": "Optional session or run identifier"}),
+        ("--model", {"default": None, "help": "Optional foundation model identifier (falls back to STIGMERIG_MODEL)"}),
+        ("--evidence", {"action": "append", "default": None, "dest": "evidence", "help": "Repeatable evidence artifact path"}),
+        ("--touched", {"action": "append", "default": None, "dest": "touched_paths", "help": "Repeatable modified path for friction and test-lock checks"}),
+        ("--follow-up", {"action": "append", "default": None, "dest": "follow_ups", "help": "Repeatable follow-up task title to spawn on approval"}),
+        ("--check-code-health", {"action": "store_true", "default": False, "help": "Enforce monotonic code-health diff ratchet"}),
+        ("--approve-health-waiver", {"action": "store_true", "default": False, "help": "Approve pending transitional code-health waiver and spawn payback follow-up"}),
+    ))
+    _add_usage_flags(p_tapp); _add_task_receipt_flags(p_tapp, include_summary=True)
 
-    p_tapp = task_sub.add_parser("approve", help="Approve a task in review")
-    p_tapp.add_argument("--id", required=True, help="Task ID to approve")
-    p_tapp.add_argument("--verifier", required=True, help="Independent verifying agent")
-    p_tapp.add_argument("--session-id", default=None, help="Optional session or run identifier")
-    p_tapp.add_argument("--model", default=None, help="Optional foundation model identifier (falls back to STIGMERIG_MODEL)")
-    p_tapp.add_argument("--evidence", action="append", default=None, dest="evidence", help="Repeatable evidence artifact path")
-    p_tapp.add_argument("--touched", action="append", default=None, dest="touched_paths", help="Repeatable modified path for friction and test-lock checks")
-    p_tapp.add_argument("--follow-up", action="append", default=None, dest="follow_ups", help="Repeatable follow-up task title to spawn on approval")
-    p_tapp.add_argument("--check-code-health", action="store_true", default=False, help="Enforce monotonic code-health diff ratchet")
-    p_tapp.add_argument("--approve-health-waiver", action="store_true", default=False, help="Approve pending transitional code-health waiver and spawn payback follow-up")
-    _add_usage_flags(p_tapp)
-    _add_task_receipt_flags(p_tapp, include_summary=True)
+
+def _add_nist_report_flags(parser: Any) -> None:
+    for flag, opts in (
+        ("--format", {"choices": ("json", "markdown"), "default": "json", "help": "Output format"}),
+        ("--output", {"default": None, "help": "Optional output file path"}),
+        ("--require-control", {"action": "append", "default": None, "dest": "require_controls", "help": "Repeatable control ID required to have status 'met' (exit 1 if missing or unmet)"}),
+        ("--strict", {"action": "store_true", "default": False, "help": "Fail closed (exit 1) if any control in the report is not 'met'"}),
+        ("--min-entries", {"type": int, "default": None, "dest": "min_entries", "help": "Fail closed (exit 1) if verified audit entries are below this floor (anti-truncation)"}),
+        ("--witness", {"default": None, "help": "Optional witness JSON receipt to evaluate AU-10 signed-tag status"}),
+    ):
+        parser.add_argument(flag, **opts)
 
 
 def _add_audit_and_board_parsers(subparsers: Any) -> None:
-    """Register `audit` and `board` subparsers."""
-    p_audit = subparsers.add_parser("audit", help="Manage WORM hash-chain audit log")
-    audit_sub = p_audit.add_subparsers(dest="subcommand", required=True)
+    """Register `audit`, `nist`, and `board` subparsers."""
+    audit_sub = subparsers.add_parser("audit", help="Manage WORM hash-chain audit log").add_subparsers(dest="subcommand", required=True)
     p_alog = audit_sub.add_parser("log", help="Append an audit record")
-    p_alog.add_argument("--task", required=True, help="Task ID")
-    p_alog.add_argument("--action", required=True, help="Action description")
-    p_alog.add_argument("--agent", required=True, help="Acting agent")
-    p_alog.add_argument("--status", required=True, help="Verification status")
+    for flag, hlp in (("--task", "Task ID"), ("--action", "Action description"), ("--agent", "Acting agent"), ("--status", "Verification status")):
+        p_alog.add_argument(flag, required=True, help=hlp)
     p_alog.add_argument("--payload", default="", help="Optional event payload string")
     p_averify = audit_sub.add_parser("verify", help="Verify SHA-256 hash-chain integrity")
     p_averify.add_argument("--json", action="store_true", default=False, help="Emit structured JSON verification payload with Merkle root")
@@ -817,93 +822,68 @@ def _add_audit_and_board_parsers(subparsers: Any) -> None:
     p_asum = audit_sub.add_parser("summary", help="Emit compact read-only audit digest without raw payloads")
     p_asum.add_argument("--json", action="store_true", default=False, help="Emit structured JSON audit summary")
     p_asum.add_argument("--min-entries", type=int, default=None, dest="min_entries", help="Fail closed if verified audit entries are below this floor (anti-truncation)")
-    p_arep = audit_sub.add_parser("report", help="Export zero-drag NIST AI 600-1 / SP 800-218A / CAISI compliance report")
-    p_arep.add_argument("--format", choices=("json", "markdown"), default="json", help="Output format")
-    p_arep.add_argument("--output", default=None, help="Optional output file path")
-    p_arep.add_argument("--require-control", action="append", default=None, dest="require_controls", help="Repeatable control ID required to have status 'met' (exit 1 if missing or unmet)")
-    p_arep.add_argument("--strict", action="store_true", default=False, help="Fail closed (exit 1) if any control in the report is not 'met'")
-    p_arep.add_argument("--min-entries", type=int, default=None, dest="min_entries", help="Fail closed (exit 1) if verified audit entries are below this floor (anti-truncation)")
-    p_arep.add_argument("--witness", default=None, help="Optional witness JSON receipt to evaluate AU-10 signed-tag status")
-    p_nist = subparsers.add_parser("nist", help="Alias for NIST AI compliance report commands")
-    nist_sub = p_nist.add_subparsers(dest="subcommand", required=True)
-    p_nrep = nist_sub.add_parser("report", help="Export zero-drag NIST AI 600-1 / SP 800-218A / CAISI compliance report")
-    p_nrep.add_argument("--format", choices=("json", "markdown"), default="json", help="Output format")
-    p_nrep.add_argument("--output", default=None, help="Optional output file path")
-    p_nrep.add_argument("--require-control", action="append", default=None, dest="require_controls", help="Repeatable control ID required to have status 'met' (exit 1 if missing or unmet)")
-    p_nrep.add_argument("--strict", action="store_true", default=False, help="Fail closed (exit 1) if any control in the report is not 'met'")
-    p_nrep.add_argument("--min-entries", type=int, default=None, dest="min_entries", help="Fail closed (exit 1) if verified audit entries are below this floor (anti-truncation)")
-    p_nrep.add_argument("--witness", default=None, help="Optional witness JSON receipt to evaluate AU-10 signed-tag status")
+    _add_nist_report_flags(audit_sub.add_parser("report", help="Export zero-drag NIST AI 600-1 / SP 800-218A / CAISI compliance report"))
+    nist_sub = subparsers.add_parser("nist", help="Alias for NIST AI compliance report commands").add_subparsers(dest="subcommand", required=True)
+    _add_nist_report_flags(nist_sub.add_parser("report", help="Export zero-drag NIST AI 600-1 / SP 800-218A / CAISI compliance report"))
     p_awit = audit_sub.add_parser("witness", help="Export, anchor, or verify Merkle audit witness JSON")
-    p_awit.add_argument("--output", default=None, help="Optional output file path")
-    p_awit.add_argument("--anchor-git-tag", default=None, dest="anchor_git_tag", help="Create annotated git tag binding witness merkle_root")
-    p_awit.add_argument("--sign", action="store_true", default=False, help="Create cryptographically signed git tag (git tag -s; requires --anchor-git-tag)")
-    p_awit.add_argument("--verify", default=None, dest="verify_path", help="Verify an existing witness JSON file against live audit.db")
-    p_awit.add_argument("--min-entries", type=int, default=None, dest="min_entries", help="Fail closed if live audit entries are below this floor (requires --verify)")
-
-    p_board = subparsers.add_parser("board", help="Sync Task_Board.md")
-    board_sub = p_board.add_subparsers(dest="subcommand", required=True)
-    board_sub.add_parser("sync", help="Synchronize markdown board from queue.db")
+    for flag, opts in (
+        ("--output", {"default": None, "help": "Optional output file path"}),
+        ("--anchor-git-tag", {"default": None, "dest": "anchor_git_tag", "help": "Create annotated git tag binding witness merkle_root"}),
+        ("--sign", {"action": "store_true", "default": False, "help": "Create cryptographically signed git tag (git tag -s; requires --anchor-git-tag)"}),
+        ("--verify", {"default": None, "dest": "verify_path", "help": "Verify an existing witness JSON file against live audit.db"}),
+        ("--min-entries", {"type": int, "default": None, "dest": "min_entries", "help": "Fail closed if live audit entries are below this floor (requires --verify)"}),
+    ):
+        p_awit.add_argument(flag, **opts)
+    subparsers.add_parser("board", help="Sync Task_Board.md").add_subparsers(dest="subcommand", required=True).add_parser("sync", help="Synchronize markdown board from queue.db")
 
 
 def _add_task_claim_and_list_parsers(task_sub: Any) -> None:
     """Register `task list`, `task get`, and `task claim` subparsers cleanly."""
-    p_tlist = task_sub.add_parser("list", help="List active tasks (pass --all for closed history)")
-    p_tlist.add_argument("--status", default=None, help="Filter by status (todo, working, review, done, blocked)")
-    p_tlist.add_argument("--parent", default=None, help="Filter by parent ID")
-    p_tlist.add_argument("--team", default=None, help="Filter by team namespace")
-    p_tlist.add_argument(
-        "--all",
-        action="store_true",
-        default=False,
-        dest="include_all",
-        help="Include closed tasks (done, cancelled, canceled, archived)",
-    )
-    p_tlist.add_argument("--raw", action="store_true", default=False, help="Emit full indented task JSON without truncation")
-    p_tlist.add_argument("--json", action="store_true", default=False, help="Emit full indented JSON array")
-    p_tlist.add_argument("--compact", action="store_true", default=False, help="Emit single-line compact JSON (requires --json)")
-    p_tlist.add_argument("--card", action="store_true", default=False, help="Render compact 4-line Review Decision Cards")
-
-    p_tget = task_sub.add_parser("get", help="Retrieve task details")
-    p_tget.add_argument("--id", required=True, help="Task ID to inspect")
-
-    p_tclaim = task_sub.add_parser("claim", help="Claim a task with lease TTL")
-    p_tclaim.add_argument("--id", required=False, default=None, help="Task ID to claim")
-    p_tclaim.add_argument("--next", action="store_true", default=False, help="Atomically claim highest-priority unblocked todo task")
-    p_tclaim.add_argument("--parent", default=None, help="Filter candidate tasks by parent epic ID when using --next")
-    p_tclaim.add_argument("--agent", required=True, help="Agent claiming the task")
-    p_tclaim.add_argument("--ttl", type=int, default=1800, help="Lease TTL in seconds (default 1800)")
-    p_tclaim.add_argument("--force-backpressure", action="store_true", help="Override review-queue backpressure")
-    p_tclaim.add_argument("--json", action="store_true", help="Emit structured JSON claim receipt")
+    _add_flags(task_sub.add_parser("list", help="List active tasks (pass --all for closed history)"), (
+        ("--status", {"default": None, "help": "Filter by status (todo, working, review, done, blocked)"}),
+        ("--parent", {"default": None, "help": "Filter by parent ID"}), ("--team", {"default": None, "help": "Filter by team namespace"}),
+        ("--all", {"action": "store_true", "default": False, "dest": "include_all", "help": "Include closed tasks (done, cancelled, canceled, archived)"}),
+        ("--raw", {"action": "store_true", "default": False, "help": "Emit full indented task JSON without truncation"}),
+        ("--json", {"action": "store_true", "default": False, "help": "Emit full indented JSON array"}),
+        ("--compact", {"action": "store_true", "default": False, "help": "Emit single-line compact JSON (requires --json)"}),
+        ("--card", {"action": "store_true", "default": False, "help": "Render compact 4-line Review Decision Cards"}),
+    ))
+    task_sub.add_parser("get", help="Retrieve task details").add_argument("--id", required=True, help="Task ID to inspect")
+    _add_flags(task_sub.add_parser("claim", help="Claim a task with lease TTL"), (
+        ("--id", {"required": False, "default": None, "help": "Task ID to claim"}),
+        ("--next", {"action": "store_true", "default": False, "help": "Atomically claim highest-priority unblocked todo task"}),
+        ("--parent", {"default": None, "help": "Filter candidate tasks by parent epic ID when using --next"}),
+        ("--agent", {"required": True, "help": "Agent claiming the task"}),
+        ("--ttl", {"type": int, "default": 1800, "help": "Lease TTL in seconds (default 1800)"}),
+        ("--force-backpressure", {"action": "store_true", "help": "Override review-queue backpressure"}),
+        ("--json", {"action": "store_true", "help": "Emit structured JSON claim receipt"}),
+    ))
 
 
 def _add_task_done_parser(task_sub: Any) -> None:
     """Register `task done` subparser."""
     import argparse
 
-    p_tdone = task_sub.add_parser("done", help="Complete a task with anti-self-approval gate")
-    p_tdone.add_argument("--id", required=True, help="Task ID to mark done")
-    p_tdone.add_argument("--agent", required=True, help="Agent completing the task")
-    p_tdone.add_argument("--verifier", default=None, help="Independent verifying agent")
-    p_tdone.add_argument(
-        "--allow-self-approval",
-        action="store_true",
-        help="Bypass anti-self-approval enforcement",
-    )
-    p_tdone.add_argument("--session-id", default=None, help="Optional session or run identifier")
-    p_tdone.add_argument("--model", default=None, help="Optional foundation model identifier (falls back to STIGMERIG_MODEL)")
-    p_tdone.add_argument("--evidence", action="append", default=None, dest="evidence", help="Repeatable path to evidence artifact to hash-bind on completion")
-    p_tdone.add_argument("--follow-up", action="append", default=None, dest="follow_ups", help="Repeatable follow-up task title to spawn on completion")
-    p_tdone.add_argument("--diffstat", default=None, help="Optional diffstat, numstat, or key-value diff metrics summary")
-    p_tdone.add_argument("--touched", action="append", default=None, dest="touched_paths", help="Repeatable modified path for friction and test-lock checks")
-    p_tdone.add_argument("--check-code-health", action="store_true", default=False, help="Enforce monotonic code-health diff ratchet")
-    p_tdone.add_argument("--friction", action="append", default=None, dest="friction_notes", help="Repeatable post-ship tooling or workflow friction note")
-    p_tdone.add_argument("--rework-rounds", type=int, default=0, dest="rework_rounds", help="Optional non-negative count of review rework loops for rework_rate telemetry")
-    p_tdone.add_argument("--compact", action="store_true", default=False, help="Emit single-line compact JSON output")
-    p_tdone.add_argument("--health-waiver", default=None, help=argparse.SUPPRESS)
-    p_tdone.add_argument("--waiver-reason", default=None, help=argparse.SUPPRESS)
-    p_tdone.add_argument("--waiver-payback", default=None, help=argparse.SUPPRESS)
-    _add_usage_flags(p_tdone)
-    _add_task_receipt_flags(p_tdone, include_summary=True)
+    p_tdone = _add_flags(task_sub.add_parser("done", help="Complete a task with anti-self-approval gate"), (
+        ("--id", {"required": True, "help": "Task ID to mark done"}),
+        ("--agent", {"required": True, "help": "Agent completing the task"}),
+        ("--verifier", {"default": None, "help": "Independent verifying agent"}),
+        ("--allow-self-approval", {"action": "store_true", "help": "Bypass anti-self-approval enforcement"}),
+        ("--session-id", {"default": None, "help": "Optional session or run identifier"}),
+        ("--model", {"default": None, "help": "Optional foundation model identifier (falls back to STIGMERIG_MODEL)"}),
+        ("--evidence", {"action": "append", "default": None, "dest": "evidence", "help": "Repeatable path to evidence artifact to hash-bind on completion"}),
+        ("--follow-up", {"action": "append", "default": None, "dest": "follow_ups", "help": "Repeatable follow-up task title to spawn on completion"}),
+        ("--diffstat", {"default": None, "help": "Optional diffstat, numstat, or key-value diff metrics summary"}),
+        ("--touched", {"action": "append", "default": None, "dest": "touched_paths", "help": "Repeatable modified path for friction and test-lock checks"}),
+        ("--check-code-health", {"action": "store_true", "default": False, "help": "Enforce monotonic code-health diff ratchet"}),
+        ("--friction", {"action": "append", "default": None, "dest": "friction_notes", "help": "Repeatable post-ship tooling or workflow friction note"}),
+        ("--rework-rounds", {"type": int, "default": 0, "dest": "rework_rounds", "help": "Optional non-negative count of review rework loops for rework_rate telemetry"}),
+        ("--compact", {"action": "store_true", "default": False, "help": "Emit single-line compact JSON output"}),
+        ("--health-waiver", {"default": None, "help": argparse.SUPPRESS}),
+        ("--waiver-reason", {"default": None, "help": argparse.SUPPRESS}),
+        ("--waiver-payback", {"default": None, "help": argparse.SUPPRESS}),
+    ))
+    _add_usage_flags(p_tdone); _add_task_receipt_flags(p_tdone, include_summary=True)
 
 
 def _add_task_submit_parser(task_sub: Any) -> None:
@@ -927,17 +907,14 @@ _CLI_HELP_EPILOG = (
 
 def _add_task_cancel_and_defer_parsers(task_sub: Any) -> None:
     """Attach task cancel and defer subparsers."""
-    p_tcancel = task_sub.add_parser("cancel", help="Cancel a task (terminal)")
-    p_tcancel.add_argument("--id", required=True, help="Task ID")
-    p_tcancel.add_argument("--agent", required=True, help="Reporting agent")
-    p_tcancel.add_argument("--reason", required=True, help="Cancellation reason")
-    p_tcancel.add_argument("--json", action="store_true", help="Emit structured JSON output")
-
-    p_tdefer = task_sub.add_parser("defer", help="Defer a task back to todo with deferred tag")
-    p_tdefer.add_argument("--id", required=True, help="Task ID")
-    p_tdefer.add_argument("--agent", required=True, help="Reporting agent")
-    p_tdefer.add_argument("--reason", required=True, help="Deferral reason")
-    p_tdefer.add_argument("--json", action="store_true", help="Emit structured JSON output")
+    for name, title, hlp in (
+        ("cancel", "Cancel a task (terminal)", "Cancellation reason"),
+        ("defer", "Defer a task back to todo with deferred tag", "Deferral reason"),
+    ):
+        p = task_sub.add_parser(name, help=title)
+        for flag, fhlp in (("--id", "Task ID"), ("--agent", "Reporting agent"), ("--reason", hlp)):
+            p.add_argument(flag, required=True, help=fhlp)
+        p.add_argument("--json", action="store_true", help="Emit structured JSON output")
 
 
 def build_parser() -> Any:
@@ -945,55 +922,32 @@ def build_parser() -> Any:
     import argparse
 
     parser = argparse.ArgumentParser(
-        prog="stigmerig",
-        description="Sovereign local-first multi-agent stigmergy coordination engine",
-        epilog=_CLI_HELP_EPILOG,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        prog="stigmerig", description="Sovereign local-first multi-agent stigmergy coordination engine",
+        epilog=_CLI_HELP_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--rig-dir", type=str, default=None, help="Path to .stigmerig state directory (defaults to $STIGMERIG_ROOT or .stigmerig)")
-
     subparsers = parser.add_subparsers(dest="command", required=True)
     _add_init_parser(subparsers)
-
-    # task
-    p_task = subparsers.add_parser("task", help="Manage task lifecycle")
-    task_sub = p_task.add_subparsers(dest="subcommand", required=True)
-
+    task_sub = subparsers.add_parser("task", help="Manage task lifecycle").add_subparsers(dest="subcommand", required=True)
     _add_task_submit_parser(task_sub)
-
-    p_tcreate = task_sub.add_parser("create", help="Create a new task")
-    p_tcreate.add_argument("--id", required=True, help="Unique task ID (e.g. TASK-001)")
-    p_tcreate.add_argument("--title", required=True, help="Task summary title")
-    p_tcreate.add_argument("--parent", default=None, help="Parent task or epic ID")
-    p_tcreate.add_argument("--tags", default=None, help="Comma-separated tags")
-    p_tcreate.add_argument("--author", default=None, help="Author agent or operator name")
-    p_tcreate.add_argument(
-        "--archetype",
-        default="diff_synthesizer",
-        help="Agent archetype (diff_synthesizer, unit_tester, prose_auditor, topology_reader, etc.)",
-    )
-    p_tcreate.add_argument("--priority", type=int, default=100, help="Integer priority (default 100)")
-    p_tcreate.add_argument("--team", default="default", help="Tenant team namespace slug (default 'default')")
-
+    _add_flags(task_sub.add_parser("create", help="Create a new task"), (
+        ("--id", {"required": True, "help": "Unique task ID (e.g. TASK-001)"}), ("--title", {"required": True, "help": "Task summary title"}),
+        ("--parent", {"default": None, "help": "Parent task or epic ID"}), ("--tags", {"default": None, "help": "Comma-separated tags"}),
+        ("--author", {"default": None, "help": "Author agent or operator name"}),
+        ("--archetype", {"default": "diff_synthesizer", "help": "Agent archetype (diff_synthesizer, unit_tester, prose_auditor, topology_reader, etc.)"}),
+        ("--priority", {"type": int, "default": 100, "help": "Integer priority (default 100)"}),
+        ("--team", {"default": "default", "help": "Tenant team namespace slug (default 'default')"}),
+    ))
     _add_task_claim_and_list_parsers(task_sub)
     _add_task_done_parser(task_sub)
     _add_task_review_and_approve_parsers(task_sub)
-
-    p_tfail = task_sub.add_parser("fail", help="Mark a task as blocked or failed")
-    p_tfail.add_argument("--id", required=True, help="Task ID")
-    p_tfail.add_argument("--agent", required=True, help="Reporting agent")
-    p_tfail.add_argument("--reason", required=True, help="Blocker reason description")
-    p_tfail.add_argument(
-        "--friction",
-        action="append",
-        default=None,
-        dest="friction_notes",
-        help="Repeatable post-ship tooling or workflow friction note",
-    )
+    p_tfail = _add_flags(task_sub.add_parser("fail", help="Mark a task as blocked or failed"), (
+        ("--id", {"required": True, "help": "Task ID"}), ("--agent", {"required": True, "help": "Reporting agent"}),
+        ("--reason", {"required": True, "help": "Blocker reason description"}),
+        ("--friction", {"action": "append", "default": None, "dest": "friction_notes", "help": "Repeatable post-ship tooling or workflow friction note"}),
+    ))
     _add_task_receipt_flags(p_tfail, include_summary=True)
-
     _add_task_cancel_and_defer_parsers(task_sub)
-
     _add_audit_and_board_parsers(subparsers)
     _add_extension_parsers(subparsers)
     return parser
@@ -1090,20 +1044,20 @@ def _validate_stateless_cli_paths(args: argparse.Namespace) -> None:
 
 
 def _add_doctor_parser(subparsers: Any) -> Any:
-    p_doc = subparsers.add_parser("doctor", help="Run read-only 4-chunk Cowan health triage")
-    p_doc.add_argument("--json", action="store_true", default=False, help="Emit structured JSON triage report")
-    p_doc.add_argument("--compact", action="store_true", default=False, help="Emit single-line CI status summary (cannot combine with --json or --fix-preview)")
-    p_doc.add_argument("--fix-preview", action="store_true", default=False, dest="fix_preview", help="Emit ordered read-only remediation plan (cannot combine with --compact)")
-    p_doc.add_argument("--guided", action="store_true", default=False, dest="guided", help="Emit Cowan-capped plain-English repair preview with copyable fix commands (read-only)")
-    p_doc.add_argument("--fix", action="store_true", default=False, dest="fix", help="Apply safe allowlisted idempotent remediations (fail closed on unsafe states)")
-    p_doc.add_argument("--dry-run", action="store_true", default=False, dest="dry_run", help="Preview --fix actions without modifying disk")
-    p_doc.add_argument("--check-skills", action="store_true", default=False, dest="check_skills", help="Include read-only installed skill drift and version check")
-    p_doc.add_argument("--release-check", action="store_true", default=False, dest="release_check", help="Run read-only release parity, pin, lease, and gh auth checks")
-    p_doc.add_argument("--check-python-compat", action="store_true", default=False, dest="check_python_compat", help="Run offline Python >=3.10 AST check (requires --release-check)")
-    p_doc.add_argument("--markdown", action="store_true", default=False, help="Emit redacted 4-chunk GitHub/PR-ready Markdown triage report")
-    p_doc.add_argument("--strict", action="store_true", default=False, help="Exit 1 on warnings as well as critical issues")
-    p_doc.add_argument("--output", default=None, help="Output file path (prints to stdout if omitted)")
-    return p_doc
+    return _add_flags(subparsers.add_parser("doctor", help="Run read-only 4-chunk Cowan health triage"), (
+        ("--json", {"action": "store_true", "default": False, "help": "Emit structured JSON triage report"}),
+        ("--compact", {"action": "store_true", "default": False, "help": "Emit single-line CI status summary (cannot combine with --json or --fix-preview)"}),
+        ("--fix-preview", {"action": "store_true", "default": False, "dest": "fix_preview", "help": "Emit ordered read-only remediation plan (cannot combine with --compact)"}),
+        ("--guided", {"action": "store_true", "default": False, "dest": "guided", "help": "Emit Cowan-capped plain-English repair preview with copyable fix commands (read-only)"}),
+        ("--fix", {"action": "store_true", "default": False, "dest": "fix", "help": "Apply safe allowlisted idempotent remediations (fail closed on unsafe states)"}),
+        ("--dry-run", {"action": "store_true", "default": False, "dest": "dry_run", "help": "Preview --fix actions without modifying disk"}),
+        ("--check-skills", {"action": "store_true", "default": False, "dest": "check_skills", "help": "Include read-only installed skill drift and version check"}),
+        ("--release-check", {"action": "store_true", "default": False, "dest": "release_check", "help": "Run read-only release parity, pin, lease, and gh auth checks"}),
+        ("--check-python-compat", {"action": "store_true", "default": False, "dest": "check_python_compat", "help": "Run offline Python >=3.10 AST check (requires --release-check)"}),
+        ("--markdown", {"action": "store_true", "default": False, "help": "Emit redacted 4-chunk GitHub/PR-ready Markdown triage report"}),
+        ("--strict", {"action": "store_true", "default": False, "help": "Exit 1 on warnings as well as critical issues"}),
+        ("--output", {"default": None, "help": "Output file path (prints to stdout if omitted)"}),
+    ))
 
 
 def _validate_doctor_mode_flags(as_json: bool, as_compact: bool, fix_preview: bool, as_markdown: bool, *, guided: bool = False) -> None:
@@ -1220,51 +1174,34 @@ def _run_doctor_cli(args: argparse.Namespace) -> int:
 
 def _dispatch_stateless_cli(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Optional[int]:
     """Execute subcommands that run without queue or audit databases."""
-    if args.command == "traps":
-        from stigmerig.traps_cli import run_traps_command
+    import importlib
 
-        _validate_cli_args(args)
-        return run_traps_command(args, _resolve_rig_dir_light(args.rig_dir))
-    if args.command == "health":
+    cmd, sub = args.command, getattr(args, "subcommand", None)
+    if cmd == "health":
         from stigmerig.health import run_health_command, validate_health_cli_args
 
         validate_health_cli_args(args, parser)
         return run_health_command(args)
-    if args.command == "secrets" and getattr(args, "subcommand", None) == "scan":
-        from stigmerig.leaks import run_secrets_command
-
-        _validate_stateless_cli_paths(args)
-        return run_secrets_command(args)
-    if args.command == "worktree" and getattr(args, "subcommand", None) == "recover":
-        from stigmerig.gitops import run_worktree_recover_command
-
-        _validate_stateless_cli_paths(args)
-        return run_worktree_recover_command(args)
-    if args.command == "checkpoint":
-        from stigmerig.gitops import run_checkpoint_command
-
-        _validate_stateless_cli_paths(args)
-        return run_checkpoint_command(args)
-    if args.command == "plan" and getattr(args, "subcommand", None) in ("phases", "wip"):
-        from stigmerig.plan import run_plan_command
-
-        _validate_stateless_cli_paths(args)
-        return run_plan_command(args)
-    if args.command == "guide":
-        from stigmerig.guide import run_guide_command
-
-        _validate_cli_args(args)
-        return run_guide_command(args)
-    if args.command == "gate":
-        from stigmerig.gate import run_gate_command
-
-        _validate_cli_args(args)
-        return run_gate_command(args, _resolve_rig_dir_light(args.rig_dir))
-    if args.command == "doctor":
+    if cmd == "doctor":
         return _run_doctor_cli(args)
-    if args.command == "refocus":
+    if cmd == "refocus":
         return _run_refocus_stateless_cli(args)
-    return _dispatch_stateless_extra(args)
+    table = {
+        ("traps", None): ("stigmerig.traps_cli", "run_traps_command", True, True),
+        ("guide", None): ("stigmerig.guide", "run_guide_command", True, False),
+        ("gate", None): ("stigmerig.gate", "run_gate_command", True, True),
+        ("secrets", "scan"): ("stigmerig.leaks", "run_secrets_command", False, False),
+        ("worktree", "recover"): ("stigmerig.gitops", "run_worktree_recover_command", False, False),
+        ("checkpoint", None): ("stigmerig.gitops", "run_checkpoint_command", False, False),
+        ("plan", "phases"): ("stigmerig.plan", "run_plan_command", False, False),
+        ("plan", "wip"): ("stigmerig.plan", "run_plan_command", False, False),
+    }
+    if (spec := table.get((cmd, sub)) or table.get((cmd, None))) is None:
+        return _dispatch_stateless_extra(args)
+    mod_name, fn_name, full_val, pass_rig = spec
+    _validate_cli_args(args) if full_val else _validate_stateless_cli_paths(args)
+    fn = getattr(importlib.import_module(mod_name), fn_name)
+    return fn(args, _resolve_rig_dir_light(args.rig_dir)) if pass_rig else fn(args)
 
 
 def _sync_existing_rig_icm(rig: Any) -> int:
@@ -1675,35 +1612,19 @@ def _format_resource_meter_line(meter: dict[str, Any]) -> str:
 
 
 def _format_refocus_text(rig_dir: Path, view: dict[str, Any]) -> str:
-    counts = view["counts"]
-    plan_wip = view["plan_wip"]
-    plan_suffix = (
-        f" | plans={plan_wip['active_count']}/{plan_wip['max_active_plans']}"
-        if plan_wip.get("max_active_plans") is not None
-        else ""
-    )
-    lines = [
-        f"REFOCUS | rig={rig_dir.name} | working={counts['working']} review={counts['review']} "
-        f"blocked={counts['blocked']} todo={counts['todo']}{plan_suffix}"
-    ]
+    counts, plan_wip = view["counts"], view["plan_wip"]
+    plan_suffix = f" | plans={plan_wip['active_count']}/{plan_wip['max_active_plans']}" if plan_wip.get("max_active_plans") is not None else ""
+    lines = [f"REFOCUS | rig={rig_dir.name} | working={counts['working']} review={counts['review']} blocked={counts['blocked']} todo={counts['todo']}{plan_suffix}"]
     for task in view["compact_tasks"]:
-        title_snippet = str(task["title"])[:70]
         parent_suffix = f" (parent: {task['parent_id']})" if task.get("parent_id") else ""
-        lines.append(f"  [{task['status']}] {task['id']}: {title_snippet}{parent_suffix}")
+        lines.append(f"  [{task['status']}] {task['id']}: {str(task['title'])[:70]}{parent_suffix}")
     if view["total_active"] > len(view["compact_tasks"]):
         lines.append(f"  ... (+{view['total_active'] - len(view['compact_tasks'])} more active tasks)")
-    modified_files = view["modified_files"]
-    if modified_files:
-        shown = ", ".join(modified_files[:8])
-        extra = f" (+{len(modified_files) - 8} more)" if len(modified_files) > 8 else ""
-        lines.append(f"Modified ({len(modified_files)}): {shown}{extra}")
-    else:
-        lines.append("Modified (0): clean")
+    mf = view["modified_files"]
+    lines.append(f"Modified ({len(mf)}): {', '.join(mf[:8])}" + (f" (+{len(mf) - 8} more)" if len(mf) > 8 else "") if mf else "Modified (0): clean")
     lines.append(f"Next: {view['next_action']}")
     meter = view.get("resource_meter")
-    if meter is not None:
-        return "\n".join(lines[:14] + [_format_resource_meter_line(meter)])
-    return "\n".join(lines[:15])
+    return "\n".join(lines[:14] + [_format_resource_meter_line(meter)]) if meter is not None else "\n".join(lines[:15])
 
 
 def _render_refocus(args: argparse.Namespace, rig_dir: Path, active_tasks: list[dict[str, Any]]) -> int:
@@ -1712,39 +1633,18 @@ def _render_refocus(args: argparse.Namespace, rig_dir: Path, active_tasks: list[
     from stigmerig.plan import check_active_plans_wip
 
     buckets, ordered = _collect_refocus_buckets_from_tasks(active_tasks)
-    compact_tasks = [
-        {"id": t["id"], "status": t["status"], "title": t.get("title", ""), "parent_id": t.get("parent_id")}
-        for t in ordered[: args.limit]
-    ]
+    compact_tasks = [{"id": t["id"], "status": t["status"], "title": t.get("title", ""), "parent_id": t.get("parent_id")} for t in ordered[: args.limit]]
     modified_files = [] if getattr(args, "no_git", False) else _collect_refocus_modified_files(rig_dir)
     next_action = _format_refocus_next_action(buckets)
-    counts = {k: len(buckets[k]) for k in ("working", "review", "blocked", "todo")}
-    counts["total_active"] = len(ordered)
-    plan_wip = check_active_plans_wip(rig_dir)
-    resource_meter = query_resource_meter_ro(rig_dir)
+    counts = {**{k: len(buckets[k]) for k in ("working", "review", "blocked", "todo")}, "total_active": len(ordered)}
+    plan_wip, resource_meter = check_active_plans_wip(rig_dir), query_resource_meter_ro(rig_dir)
     if getattr(args, "json", False):
-        payload: dict[str, Any] = {
-            "rig_dir": str(rig_dir),
-            "counts": counts,
-            "active_tasks": compact_tasks,
-            "modified_files": modified_files,
-            "next_action": next_action,
-            "resource_meter": resource_meter,
-        }
+        payload: dict[str, Any] = {"rig_dir": str(rig_dir), "counts": counts, "active_tasks": compact_tasks, "modified_files": modified_files, "next_action": next_action, "resource_meter": resource_meter}
         if plan_wip.get("max_active_plans") is not None:
             payload["plan_wip"] = {k: plan_wip[k] for k in ("ok", "active_count", "max_active_plans", "active_plans")}
         print(json.dumps(payload, indent=2))
         return 0
-    view = {
-        "counts": counts,
-        "compact_tasks": compact_tasks,
-        "total_active": len(ordered),
-        "modified_files": modified_files,
-        "next_action": next_action,
-        "plan_wip": plan_wip,
-        "resource_meter": resource_meter,
-    }
-    print(_format_refocus_text(rig_dir, view))
+    print(_format_refocus_text(rig_dir, {"counts": counts, "compact_tasks": compact_tasks, "total_active": len(ordered), "modified_files": modified_files, "next_action": next_action, "plan_wip": plan_wip, "resource_meter": resource_meter}))
     return 0
 
 

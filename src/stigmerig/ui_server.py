@@ -28,7 +28,6 @@ from stigmerig.db_helpers import load_rig_config, resolve_rig_dir
 from stigmerig.result_types import log_suppressed_error
 from stigmerig.safe_io import has_sentinel_ancestor as _safe_has_sentinel
 from stigmerig.ui_actions import (
-    _dir_has_sentinel_ci_local,
     apply_ui_needs_you_resolve,
     apply_ui_status_transition,
     apply_ui_task_edit,

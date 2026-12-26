@@ -125,14 +125,14 @@ STARTER_TRAP_PACKS: Dict[str, Tuple[Dict[str, Any], ...]] = {
             "trap_id": "TRAP-PY-002",
             "domain": "python-hygiene",
             "title": "Unscoped Type Ignore Comment",
-            "trigger_pattern": r"#\s*type:\s*ignore(?!\s*\x5b[A-Za-z0-9_,\s-]+\x5d)",
+            "trigger_pattern": r"#\s*type:\s*ignore\s*(?:$|[^\[\s]|\[[^\]A-Za-z0-9_]*\])",
             "forbidden_claim_or_action": (
                 "Using bare \x23 type: ignore comments without scoping the specific error code in brackets."
             ),
             "remediation": (
                 "Resolve the static type mismatch or scope the suppression to an explicit code like \x23 type: ignore[attr-defined] per mypy ignore-without-code and ruff PGH003."
             ),
-            "match_mode": "line",
+            "match_mode": "multiline",
             "target_globs": ["**/*.py", "**/*.pyi", *_NON_TEST_CODE_GLOBS],
             "fixtures": {
                 "positive": "result = dynamic_dispatch(payload)  \x23 type: ignore",
@@ -308,7 +308,7 @@ STARTER_TRAP_PACKS: Dict[str, Tuple[Dict[str, Any], ...]] = {
             "title": "Unjustified Skipped Test",
             "trigger_pattern": (
                 r"@unittest\.skip\(\s*(?:['\"]\s*['\"]\s*)?\)"
-                r"|@(?:pytest\.)?mark\.skip\b(?:\(\s*(?:reason\s*=\s*['\"]\s*['\"]\s*)?\))?(?!\s*\()"
+                r"|@(?:pytest\.)?mark\.skip(?:\s*$|\s*[^\s(\w]|\(\s*(?:reason\s*=\s*['\"]\s*['\"]\s*)?\))"
                 r"|\b(?:it|test)\.skip\("
                 r"|#\[\s*ignore\s*\]"
             ),
@@ -320,7 +320,7 @@ STARTER_TRAP_PACKS: Dict[str, Tuple[Dict[str, Any], ...]] = {
                 "Fix the failing test or document a tracked reason using skip(reason=...) in Python, "
                 "eslint-plugin-jest/no-disabled-tests rules in JS/TS, or clippy::ignore_without_reason in Rust."
             ),
-            "match_mode": "line",
+            "match_mode": "multiline",
             "target_globs": [
                 "**/*.py",
                 "**/*.ts",
@@ -337,37 +337,68 @@ STARTER_TRAP_PACKS: Dict[str, Tuple[Dict[str, Any], ...]] = {
             },
         },
         {
-            "trap_id": "TRAP-VER-002",
+            "trap_id": "TRAP-VER-002A",
             "domain": "verification-hygiene",
-            "title": "Blanket Linter Suppression",
-            "trigger_pattern": (
-                r"#\s*noqa\b(?!\s*:\s*[A-Za-z0-9_-]+)"
-                r"|(?://|/\*)\s*eslint-disable(?:-next-line|-line)?(?![A-Za-z0-9_-])(?![ \t]+[A-Za-z0-9_@/])"
-                r"|//\s*nolint\b(?!\s*:\s*[A-Za-z0-9_,-]+)"
-            ),
+            "title": "Blanket Python Noqa Suppression",
+            "trigger_pattern": r"#\s*noqa\s*(?:$|[^\s\w:]|:\s*(?:$|[^\s\w-]))",
             "forbidden_claim_or_action": (
-                "Using bare \x23 noqa, bare /\x2f eslint-disable, or bare /\x2f nolint comments without scoping specific rule codes."
+                "Using bare \x23 noqa comments without scoping specific rule codes."
             ),
             "remediation": (
                 "Fix the underlying diagnostic or scope the suppression to an explicit rule code (such as \x23 noqa: E501) "
-                "per ruff PGH004, eslint-comments/no-unlimited-disable, and nolintlint."
+                "per ruff PGH004."
             ),
-            "match_mode": "line",
+            "match_mode": "multiline",
+            "target_globs": ["**/*.py", "**/*.pyi", *_NON_TEST_CODE_GLOBS],
+            "fixtures": {
+                "positive": "val = compute()  \x23 noqa",
+                "negative": "val = compute()  \x23 noqa: E501",
+            },
+        },
+        {
+            "trap_id": "TRAP-VER-002B",
+            "domain": "verification-hygiene",
+            "title": "Blanket ESLint Disable Suppression",
+            "trigger_pattern": r"(?://|/\*)\s*eslint-disable(?:-next-line|-line)?[ \t]*(?:$|[^ \t\w@/-])",
+            "forbidden_claim_or_action": (
+                "Using bare /\x2f eslint-disable or /* eslint-disable */ comments without scoping specific rule codes."
+            ),
+            "remediation": (
+                "Fix the underlying diagnostic or scope the suppression to an explicit rule code "
+                "per eslint-comments/no-unlimited-disable."
+            ),
+            "match_mode": "multiline",
             "target_globs": [
-                "**/*.py",
-                "**/*.pyi",
                 "**/*.ts",
                 "**/*.tsx",
                 "**/*.js",
                 "**/*.jsx",
                 "**/*.mjs",
                 "**/*.cjs",
-                "**/*.go",
                 *_NON_TEST_CODE_GLOBS,
             ],
             "fixtures": {
-                "positive": "val = compute()  \x23 noqa",
-                "negative": "val = compute()  \x23 noqa: E501",
+                "positive": "/\x2f eslint-disable\nconst a = 1;",
+                "negative": "// eslint-disable-next-line no-console\nconsole.log(1);",
+            },
+        },
+        {
+            "trap_id": "TRAP-VER-002C",
+            "domain": "verification-hygiene",
+            "title": "Blanket Go Nolint Suppression",
+            "trigger_pattern": r"//\s*nolint\s*(?:$|[^\s\w:]|:\s*(?:$|[^\s\w,-]))",
+            "forbidden_claim_or_action": (
+                "Using bare /\x2f nolint comments without scoping specific linter names."
+            ),
+            "remediation": (
+                "Fix the underlying diagnostic or scope the suppression to an explicit linter name "
+                "(such as /\x2f nolint:errcheck) per nolintlint."
+            ),
+            "match_mode": "multiline",
+            "target_globs": ["**/*.go", *_NON_TEST_CODE_GLOBS],
+            "fixtures": {
+                "positive": "/\x2f nolint\nfunc main() {}",
+                "negative": "// nolint:errcheck\nfunc main() {}",
             },
         },
         {

@@ -101,6 +101,7 @@ from stigmerig.safe_io import (
     _LINK_REPARSE_TAGS,
     atomic_write_text as _safe_atomic_write_text,
     is_reparse_or_junction as _is_link_or_junction,
+    open_regular_nonlink as _open_regular_nonlink,
 )
 
 from stigmerig.traps_packs import OPT_IN_TRAP_PACKS, STARTER_TRAP_PACKS, _NON_TEST_CODE_GLOBS
@@ -503,18 +504,44 @@ def _match_target_globs(
     return (not pos_globs) or any(_glob_matches(rel_posix, name, pg, is_unanchored_abs=is_unanchored_abs) for pg in pos_globs)
 
 
-def _bind_legacy_kwargs(
-    fn_name: str,
-    defaults: Mapping[str, Any],
-    args: Tuple[Any, ...],
-    kwargs: Dict[str, Any],
-) -> Dict[str, Any]:
+_LEGACY_DEFAULTS: Dict[str, Dict[str, Any]] = {
+    "is_target_applicable": {
+        "repo_root": None, "extra_pruned_dirs": (), "extra_pruned_rel_prefixes": (),
+        "sentinel_files": (), "excluded_filenames": DEFAULT_EXCLUDED_FILENAMES,
+    },
+    "collect_scannable_files": {
+        "extensions": POLYGLOT_EXTENSIONS, "extra_pruned_dirs": (), "extra_pruned_rel_prefixes": (),
+        "sentinel_files": (), "repo_root": None, "excluded_filenames": DEFAULT_EXCLUDED_FILENAMES,
+        "max_file_size": MAX_FILE_SIZE,
+    },
+    "audit_content_for_traps": {
+        "file_path": "", "repo_root": None, "extra_pruned_dirs": (), "extra_pruned_rel_prefixes": (),
+        "sentinel_files": (), "excluded_filenames": DEFAULT_EXCLUDED_FILENAMES,
+    },
+    "audit_file": {
+        "repo_root": None, "extra_pruned_dirs": (), "extra_pruned_rel_prefixes": (),
+        "sentinel_files": (), "excluded_filenames": DEFAULT_EXCLUDED_FILENAMES,
+        "max_file_size": MAX_FILE_SIZE,
+    },
+    "scan_paths": {
+        "extensions": POLYGLOT_EXTENSIONS, "extra_pruned_dirs": (), "extra_pruned_rel_prefixes": (),
+        "sentinel_files": (), "repo_root": None, "excluded_filenames": DEFAULT_EXCLUDED_FILENAMES,
+        "max_file_size": MAX_FILE_SIZE, "excluded_paths": (),
+    },
+    "promote_trap": {
+        "registry_path": None, "pattern": None, "pos_fixture": None, "neg_fixture": None,
+        "remediation": None, "target_globs": None, "match_mode": None, "domain": None,
+        "title": None, "forbidden": None, "enforce_prescriptive": True,
+    },
+}
+
+
+def _bind_opts(fn_name: str, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    defaults = _LEGACY_DEFAULTS[fn_name]
     names = tuple(defaults.keys())
     if len(args) > len(names):
         raise TypeError(f"{fn_name}() takes at most {len(names)} optional positional arguments ({len(args)} given)")
-    out = dict(defaults)
-    for k, v in zip(names, args):
-        out[k] = v
+    out = {**defaults, **dict(zip(names, args))}
     for k, v in kwargs.items():
         if k not in out:
             raise TypeError(f"{fn_name}() got an unexpected keyword argument '{k}'")
@@ -541,29 +568,13 @@ class TrapScanOptions:
 
 def is_target_applicable(file_path: Path, target_globs: Sequence[str], *args: Any, **kwargs: Any) -> bool:
     """Check whether file_path is eligible for scanning and matches target_globs."""
-    b = _bind_legacy_kwargs(
-        "is_target_applicable",
-        {
-            "repo_root": None,
-            "extra_pruned_dirs": (),
-            "extra_pruned_rel_prefixes": (),
-            "sentinel_files": (),
-            "excluded_filenames": DEFAULT_EXCLUDED_FILENAMES,
-        },
-        args,
-        kwargs,
-    )
-    repo_root = b["repo_root"]
-    extra_pruned_dirs = b["extra_pruned_dirs"]
-    extra_pruned_rel_prefixes = b["extra_pruned_rel_prefixes"]
-    sentinel_files = b["sentinel_files"]
-    excluded_filenames = b["excluded_filenames"]
+    b = _bind_opts("is_target_applicable", args, kwargs)
     f_path = Path(file_path)
-    if f_path.name in set(excluded_filenames):
+    if f_path.name in set(b["excluded_filenames"]):
         return False
-    pruned_lower = {d.lower() for d in DEFAULT_PRUNED_DIRS}
-    pruned_lower.update(d.lower() for d in extra_pruned_dirs)
-    norm_prefixes = _normalize_rel_prefixes(extra_pruned_rel_prefixes)
+    pruned_lower = {d.lower() for d in DEFAULT_PRUNED_DIRS} | {d.lower() for d in b["extra_pruned_dirs"]}
+    norm_prefixes = _normalize_rel_prefixes(b["extra_pruned_rel_prefixes"])
+    repo_root = b["repo_root"]
     effective_root: Optional[Path] = None
     if repo_root is not None:
         try:
@@ -571,9 +582,9 @@ def is_target_applicable(file_path: Path, target_globs: Sequence[str], *args: An
         except OSError:
             effective_root = Path(repo_root)
     if f_path.is_absolute():
-        rel_posix, check_parts, is_unanchored_abs, blocked = _resolve_abs_target_context(f_path, effective_root, sentinel_files)
+        rel_posix, check_parts, is_unanchored_abs, blocked = _resolve_abs_target_context(f_path, effective_root, b["sentinel_files"])
     else:
-        rel_posix, check_parts, blocked = _resolve_rel_target_context(f_path, effective_root, sentinel_files)
+        rel_posix, check_parts, blocked = _resolve_rel_target_context(f_path, effective_root, b["sentinel_files"])
         is_unanchored_abs = False
     if blocked or rel_posix is None or any(part.lower() in pruned_lower for part in check_parts):
         return False
@@ -690,35 +701,22 @@ def _walk_scannable_dir(
 
 def collect_scannable_files(target_path: Path, *args: Any, **kwargs: Any) -> List[Path]:
     """Discover polyglot source files under target_path with pruning and link safety."""
-    b = _bind_legacy_kwargs(
-        "collect_scannable_files",
-        {
-            "extensions": POLYGLOT_EXTENSIONS,
-            "extra_pruned_dirs": (),
-            "extra_pruned_rel_prefixes": (),
-            "sentinel_files": (),
-            "repo_root": None,
-            "excluded_filenames": DEFAULT_EXCLUDED_FILENAMES,
-            "max_file_size": MAX_FILE_SIZE,
-        },
-        args,
-        kwargs,
-    )
-    extensions, extra_pruned_dirs = b["extensions"], b["extra_pruned_dirs"]
-    extra_pruned_rel_prefixes, sentinel_files = b["extra_pruned_rel_prefixes"], b["sentinel_files"]
-    repo_root, excluded_filenames, max_file_size = b["repo_root"], b["excluded_filenames"], b["max_file_size"]
+    b = _bind_opts("collect_scannable_files", args, kwargs)
     target = Path(target_path)
     if not target.exists() or _is_link_or_junction(target):
         return []
-    filters = _normalize_scan_filters(extensions, extra_pruned_dirs, extra_pruned_rel_prefixes, excluded_filenames, repo_root)
+    filters = _normalize_scan_filters(
+        b["extensions"], b["extra_pruned_dirs"], b["extra_pruned_rel_prefixes"],
+        b["excluded_filenames"], b["repo_root"],
+    )
     excluded_set, norm_exts, pruned_lower, norm_prefixes, prefix_roots = filters
     if target.is_file():
-        if not _is_scannable_file_ok(target, excluded_set, norm_exts, max_file_size):
+        if not _is_scannable_file_ok(target, excluded_set, norm_exts, b["max_file_size"]):
             return []
         ok = is_target_applicable(
-            target, (), repo_root=repo_root, extra_pruned_dirs=extra_pruned_dirs,
-            extra_pruned_rel_prefixes=extra_pruned_rel_prefixes, sentinel_files=sentinel_files,
-            excluded_filenames=excluded_filenames,
+            target, (), repo_root=b["repo_root"], extra_pruned_dirs=b["extra_pruned_dirs"],
+            extra_pruned_rel_prefixes=b["extra_pruned_rel_prefixes"], sentinel_files=b["sentinel_files"],
+            excluded_filenames=b["excluded_filenames"],
         )
         return [target] if ok else []
     try:
@@ -727,11 +725,11 @@ def collect_scannable_files(target_path: Path, *args: Any, **kwargs: Any) -> Lis
             prefix_roots.append(resolved_target)
     except OSError as exc:
         log_suppressed_error("traps_engine.resolve_target", exc)
-    if _is_walk_dir_pruned(target, pruned_lower, norm_prefixes, sentinel_files, prefix_roots):
+    if _is_walk_dir_pruned(target, pruned_lower, norm_prefixes, b["sentinel_files"], prefix_roots):
         return []
-    if _has_ancestor_sentinel_between(target, repo_root, sentinel_files):
+    if _has_ancestor_sentinel_between(target, b["repo_root"], b["sentinel_files"]):
         return []
-    return _walk_scannable_dir(target, filters, sentinel_files, max_file_size)
+    return _walk_scannable_dir(target, filters, b["sentinel_files"], b["max_file_size"])
 
 
 def is_prescriptive_remediation(text: str) -> bool:
@@ -855,20 +853,84 @@ def _ast_has_nested_repeat(
     return False
 
 
+NONLINEAR_TRAP_ALLOWLIST: frozenset[str] = frozenset({"TRAP-PY-001"})
+
+
+def _load_re_parser() -> Any:
+    try:
+        import re._parser as _re_parser  # type: ignore[import-not-found]
+        return _re_parser
+    except ImportError:  # pragma: no cover
+        import sre_parse as _re_parser  # type: ignore[no-redef]
+        return _re_parser
+
+
+def _ast_has_nonlinear_construct(items: Any, parser_mod: Any) -> bool:
+    nonlinear_ops = (
+        parser_mod.ASSERT, parser_mod.ASSERT_NOT,
+        parser_mod.GROUPREF, parser_mod.GROUPREF_EXISTS,
+    )
+    for op, av in items:
+        if op in nonlinear_ops:
+            return True
+        if op in (parser_mod.MAX_REPEAT, parser_mod.MIN_REPEAT) and _ast_has_nonlinear_construct(av[2], parser_mod):
+            return True
+        if op == parser_mod.SUBPATTERN and _ast_has_nonlinear_construct(av[3], parser_mod):
+            return True
+        if op == parser_mod.BRANCH and any(_ast_has_nonlinear_construct(b, parser_mod) for b in av[1]):
+            return True
+    return False
+
+
+def has_nonlinear_regex_construct(pattern: str) -> bool:
+    """Return True if pattern uses lookarounds, numbered backrefs, or named backrefs."""
+    parser_mod = _load_re_parser()
+    try:
+        parsed = parser_mod.parse(pattern)
+    except Exception:
+        return False
+    return _ast_has_nonlinear_construct(parsed, parser_mod)
+
+
+def validate_linear_trap_pattern(
+    pattern: str,
+    *,
+    trap_id: str = "",
+    allowlist: frozenset[str] = NONLINEAR_TRAP_ALLOWLIST,
+) -> Tuple[bool, str]:
+    """Reject non-linear lookaround/backref constructs unless trap_id is allowlisted."""
+    if trap_id and trap_id in allowlist:
+        return True, "Allowlisted"
+    if has_nonlinear_regex_construct(pattern):
+        label = trap_id or "TRAP"
+        return False, f"Pattern for {label} rejected: lookaround or backreference requires linear DFA rewrite."
+    return True, "Linear"
+
+
+def _passes_py001_indent_check(orig_content: str, match_start: int, match_end: int) -> bool:
+    """Deterministic post-check ensuring TRAP-PY-001 multiline pass indents deeper than except."""
+    snippet = orig_content[match_start:match_end]
+    if "\n" not in snippet:
+        return True
+    lines = snippet.splitlines()
+    if len(lines) < 2:
+        return True
+    exc_indent = lines[0][: len(lines[0]) - len(lines[0].lstrip(" \t"))]
+    pass_indent = lines[-1][: len(lines[-1]) - len(lines[-1].lstrip(" \t"))]
+    return pass_indent.startswith(exc_indent) and len(pass_indent) > len(exc_indent)
+
+
 def _has_nested_quantifier_redos(pattern: str, *, check_branch_overlap: Optional[bool] = None) -> bool:
     """Return True if regex pattern exceeds length bounds or contains nested quantifier hazards."""
     if len(pattern) > MAX_PATTERN_LENGTH:
         return True
+    parser_mod = _load_re_parser()
     try:
-        import re._parser as _re_parser  # type: ignore[import-not-found]
-    except ImportError:  # pragma: no cover
-        import sre_parse as _re_parser  # type: ignore[no-redef]
-    try:
-        parsed = _re_parser.parse(pattern)
+        parsed = parser_mod.parse(pattern)
     except Exception:
         return False
     check_overlap = (pattern not in _BUNDLED_TRAP_PATTERNS) if check_branch_overlap is None else check_branch_overlap
-    return _ast_has_nested_repeat(parsed, False, 0, _re_parser, check_branch_overlap=check_overlap)
+    return _ast_has_nested_repeat(parsed, False, 0, parser_mod, check_branch_overlap=check_overlap)
 
 
 def _safe_compile_trap_regex(pattern: str, match_mode: str) -> Optional[re.Pattern[str]]:
@@ -887,35 +949,31 @@ def validate_trap_payload(
     pos_fixture: str,
     neg_fixture: str,
     match_mode: str = "line",
+    *,
+    trap_id: str = "",
+    strict_linear: bool = False,
 ) -> Tuple[bool, str]:
     """Validate trigger regex length, complexity, compilation, and positive/negative fixtures."""
     if match_mode not in ("line", "multiline"):
         return False, f"Invalid match_mode: '{match_mode}'. Must be 'line' or 'multiline'."
-
     if not pattern:
         return False, "Trigger pattern must not be empty."
-
     if len(pattern) > MAX_PATTERN_LENGTH:
-        return (
-            False,
-            f"Trigger pattern length ({len(pattern)}) exceeds maximum of {MAX_PATTERN_LENGTH} characters.",
-        )
-
+        return False, f"Trigger pattern length ({len(pattern)}) exceeds maximum of {MAX_PATTERN_LENGTH} characters."
     if _has_nested_quantifier_redos(pattern):
         return False, "Trigger pattern rejected: nested quantifier ReDoS complexity hazard."
-
+    if strict_linear:
+        lin_ok, lin_msg = validate_linear_trap_pattern(pattern, trap_id=trap_id)
+        if not lin_ok:
+            return False, lin_msg
     try:
-        flags = re.MULTILINE if match_mode == "multiline" else 0
-        compiled = re.compile(pattern, flags)
+        compiled = re.compile(pattern, re.MULTILINE if match_mode == "multiline" else 0)
     except re.error as exc:
         return False, f"Trigger pattern failed to compile: {exc}"
-
     if not compiled.search(pos_fixture):
         return False, f"Positive fixture failed to match trigger pattern '{pattern}'."
-
     if compiled.search(neg_fixture):
         return False, f"Negative fixture falsely matched trigger pattern '{pattern}'."
-
     return True, "Valid"
 
 
@@ -958,7 +1016,12 @@ def normalize_trap_record(trap: Mapping[str, Any]) -> Dict[str, Any]:
     return normalized
 
 
-def _verify_single_trap_entry(trap: Mapping[str, Any], require_prescriptive_on_promoted: bool) -> List[str]:
+def _verify_single_trap_entry(
+    trap: Mapping[str, Any],
+    require_prescriptive_on_promoted: bool,
+    *,
+    strict_linear: bool = False,
+) -> List[str]:
     errs: List[str] = []
     t_id = _extract_trap_id(trap) or "UNKNOWN"
     pattern = str(trap.get("trigger_pattern") or "")
@@ -971,7 +1034,10 @@ def _verify_single_trap_entry(trap: Mapping[str, Any], require_prescriptive_on_p
     elif not neg:
         errs.append(f"[{t_id}] Missing negative fixture.")
     else:
-        valid, msg = validate_trap_payload(pattern, pos, neg, match_mode=str(trap.get("match_mode") or "line"))
+        valid, msg = validate_trap_payload(
+            pattern, pos, neg, match_mode=str(trap.get("match_mode") or "line"),
+            trap_id=t_id, strict_linear=strict_linear,
+        )
         if not valid:
             errs.append(f"[{t_id}] Fixture validation failed: {msg}")
     if require_prescriptive_on_promoted and trap.get("status") == "promoted":
@@ -985,6 +1051,8 @@ def verify_trap_fixtures(
     registry_path: Path,
     include_candidates: bool = True,
     require_prescriptive_on_promoted: bool = True,
+    *,
+    strict_linear: bool = False,
 ) -> Tuple[bool, List[str], int]:
     """Verify regex patterns, fixtures, and promoted remediation rules across a registry."""
     reg_path = Path(registry_path)
@@ -1002,7 +1070,7 @@ def verify_trap_fixtures(
     traps = raw_traps if include_candidates else [t for t in raw_traps if t.get("status") == "promoted"]
     errors: List[str] = []
     for trap in traps:
-        errors.extend(_verify_single_trap_entry(trap, require_prescriptive_on_promoted))
+        errors.extend(_verify_single_trap_entry(trap, require_prescriptive_on_promoted, strict_linear=strict_linear))
     return len(errors) == 0, errors, len(traps)
 
 
@@ -1035,35 +1103,19 @@ def load_promoted_traps(
 
 
 from stigmerig.traps_lexer import (
-    _C_COMMENT_EXTS,
-    _C_COMMENT_OR_STRING_RE,
-    _HASH_COMMENT_EXTS,
-    _PY_COMMENT_OR_STRING_RE,
     _RUST_CHAR_LITERAL_RE,
-    _build_masked_trap_text,
     _cfg_predicate_targets_test,
     _find_rust_cfg_test_span_end,
-    _find_rust_item_open_or_semi,
     _is_rust_ident_char,
-    _is_rust_trap_mask_target,
-    _mask_code_comments,
-    _mask_comment_match,
     _mask_rust_cfg_test_blocks,
     _match_cfg_test_attribute,
-    _parse_cfg_paren_args,
     _parse_cfg_predicate_item,
-    _scan_balanced_braces,
-    _scan_cfg_paren_end,
     _scan_rust_quoted_string,
     _scan_rust_raw_string,
     _select_trap_scan_view,
     _skip_cfg_item_tail,
-    _skip_rust_comment,
     _skip_rust_non_code_token,
-    _skip_rust_prefixed_literal,
-    _skip_rust_raw_string_prefix,
     _skip_rust_trivia,
-    _supports_comment_masking,
     _tokenize_rust_cfg_predicate,
 )
 
@@ -1085,6 +1137,8 @@ def _collect_single_trap_hits(
             if len(violations) >= MAX_VIOLATIONS_PER_FILE:
                 break
             start = match.start()
+            if trap_id == "TRAP-PY-001" and not _passes_py001_indent_check(orig_content, start, match.end()):
+                continue
             line_no += scan_content.count("\n", last_pos, start)
             last_pos = start
             snippet = re.sub(r"\s+", " ", orig_content[start:match.end()]).strip()[:100]
@@ -1108,22 +1162,8 @@ def _collect_single_trap_hits(
 
 def audit_content_for_traps(content: str, traps: Sequence[Mapping[str, Any]], *args: Any, **kwargs: Any) -> List[Dict[str, Any]]:
     """Scan text content against active traps with segment-aware glob and multiline support."""
-    b = _bind_legacy_kwargs(
-        "audit_content_for_traps",
-        {
-            "file_path": "",
-            "repo_root": None,
-            "extra_pruned_dirs": (),
-            "extra_pruned_rel_prefixes": (),
-            "sentinel_files": (),
-            "excluded_filenames": DEFAULT_EXCLUDED_FILENAMES,
-        },
-        args,
-        kwargs,
-    )
-    file_path, repo_root = b["file_path"], b["repo_root"]
-    extra_pruned_dirs, extra_pruned_rel_prefixes = b["extra_pruned_dirs"], b["extra_pruned_rel_prefixes"]
-    sentinel_files, excluded_filenames = b["sentinel_files"], b["excluded_filenames"]
+    b = _bind_opts("audit_content_for_traps", args, kwargs)
+    file_path = b["file_path"]
     violations: List[Dict[str, Any]] = []
     lines = content.splitlines()
     f_path = Path(file_path) if file_path else None
@@ -1135,10 +1175,10 @@ def audit_content_for_traps(content: str, traps: Sequence[Mapping[str, Any]], *a
         raw_globs = trap.get("target_globs")
         target_globs: Sequence[str] = raw_globs if isinstance(raw_globs, list) else ()
         if f_path is not None and not is_target_applicable(
-            f_path, target_globs, repo_root=repo_root,
-            extra_pruned_dirs=extra_pruned_dirs,
-            extra_pruned_rel_prefixes=extra_pruned_rel_prefixes,
-            sentinel_files=sentinel_files, excluded_filenames=excluded_filenames,
+            f_path, target_globs, repo_root=b["repo_root"],
+            extra_pruned_dirs=b["extra_pruned_dirs"],
+            extra_pruned_rel_prefixes=b["extra_pruned_rel_prefixes"],
+            sentinel_files=b["sentinel_files"], excluded_filenames=b["excluded_filenames"],
         ):
             continue
         match_mode = str(trap.get("match_mode") or "line")
@@ -1146,49 +1186,27 @@ def audit_content_for_traps(content: str, traps: Sequence[Mapping[str, Any]], *a
         if compiled is None:
             continue
         scan_content, scan_lines = _select_trap_scan_view(content, lines, f_path, trap, view_cache)
-        scan_ctx = (scan_content, scan_lines, content, lines, file_path)
-        _collect_single_trap_hits(trap, compiled, match_mode, scan_ctx, violations)
+        _collect_single_trap_hits(trap, compiled, match_mode, (scan_content, scan_lines, content, lines, file_path), violations)
 
     return violations
 
 
 def audit_file(file_path: Path, traps: Sequence[Mapping[str, Any]], *args: Any, **kwargs: Any) -> List[Dict[str, Any]]:
     """Audit a single file on disk against traps."""
-    b = _bind_legacy_kwargs(
-        "audit_file",
-        {
-            "repo_root": None,
-            "extra_pruned_dirs": (),
-            "extra_pruned_rel_prefixes": (),
-            "sentinel_files": (),
-            "excluded_filenames": DEFAULT_EXCLUDED_FILENAMES,
-            "max_file_size": MAX_FILE_SIZE,
-        },
-        args,
-        kwargs,
-    )
-    repo_root, extra_pruned_dirs = b["repo_root"], b["extra_pruned_dirs"]
-    extra_pruned_rel_prefixes, sentinel_files = b["extra_pruned_rel_prefixes"], b["sentinel_files"]
-    excluded_filenames, max_file_size = b["excluded_filenames"], b["max_file_size"]
+    b = _bind_opts("audit_file", args, kwargs)
     f_path = Path(file_path)
-    if f_path.name in set(excluded_filenames) or _is_link_or_junction(f_path):
+    if f_path.name in set(b["excluded_filenames"]) or _is_link_or_junction(f_path):
         return []
     try:
-        if f_path.stat().st_size > max_file_size:
+        if f_path.stat().st_size > b["max_file_size"]:
             return []
         content = f_path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return []
-
     return audit_content_for_traps(
-        content,
-        traps,
-        str(f_path),
-        repo_root=repo_root,
-        extra_pruned_dirs=extra_pruned_dirs,
-        extra_pruned_rel_prefixes=extra_pruned_rel_prefixes,
-        sentinel_files=sentinel_files,
-        excluded_filenames=excluded_filenames,
+        content, traps, str(f_path), repo_root=b["repo_root"],
+        extra_pruned_dirs=b["extra_pruned_dirs"], extra_pruned_rel_prefixes=b["extra_pruned_rel_prefixes"],
+        sentinel_files=b["sentinel_files"], excluded_filenames=b["excluded_filenames"],
     )
 
 
@@ -1268,71 +1286,19 @@ def scan_paths_with_cache(
 
 def scan_paths(paths: Sequence[Path | str], traps: Sequence[Mapping[str, Any]], *args: Any, **kwargs: Any) -> Tuple[int, List[Dict[str, Any]]]:
     """Scan a sequence of files or directories and return (scanned_count, violations)."""
-    b = _bind_legacy_kwargs(
-        "scan_paths",
-        {
-            "extensions": POLYGLOT_EXTENSIONS,
-            "extra_pruned_dirs": (),
-            "extra_pruned_rel_prefixes": (),
-            "sentinel_files": (),
-            "repo_root": None,
-            "excluded_filenames": DEFAULT_EXCLUDED_FILENAMES,
-            "max_file_size": MAX_FILE_SIZE,
-            "excluded_paths": (),
-        },
-        args,
-        kwargs,
-    )
-    extensions, extra_pruned_dirs = b["extensions"], b["extra_pruned_dirs"]
-    extra_pruned_rel_prefixes, sentinel_files = b["extra_pruned_rel_prefixes"], b["sentinel_files"]
-    repo_root, excluded_filenames = b["repo_root"], b["excluded_filenames"]
-    max_file_size, excluded_paths = b["max_file_size"], b["excluded_paths"]
-    return scan_paths_with_cache(
-        paths,
-        traps,
-        {
-            "extensions": extensions,
-            "extra_pruned_dirs": extra_pruned_dirs,
-            "extra_pruned_rel_prefixes": extra_pruned_rel_prefixes,
-            "sentinel_files": sentinel_files,
-            "repo_root": repo_root,
-            "excluded_filenames": excluded_filenames,
-            "max_file_size": max_file_size,
-            "excluded_paths": excluded_paths,
-        },
-    )
+    return scan_paths_with_cache(paths, traps, _bind_opts("scan_paths", args, kwargs))
 
 
 def _read_registry_bytes_nonlink(target_path: Path) -> Optional[bytes]:
-    import errno
-    import stat
-
     safe_ancs = _safe_ancestor_roots(target_path.parent)
     if _is_link_or_junction(target_path) or any(
         _is_link_or_junction(anc) for anc in target_path.parents if anc not in safe_ancs
     ):
         raise ValueError(f"Refusing symlink or junction trap registry: {target_path}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(str(target_path), flags)
-    except OSError as exc:
-        if exc.errno == errno.ENOENT:
-            return None
-        if exc.errno == errno.ELOOP:
-            raise ValueError(f"Refusing symlink or junction trap registry: {target_path}") from exc
-        raise ValueError(f"Unable to open trap registry {target_path}: {exc}") from exc
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
-            raise ValueError(f"Trap registry {target_path} is not a regular file.")
-        if st.st_size > MAX_FILE_SIZE:
-            raise ValueError(f"Trap registry {target_path} exceeds maximum size ({MAX_FILE_SIZE} bytes).")
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            raw_bytes = fh.read(MAX_FILE_SIZE + 1)
-    finally:
-        if fd >= 0:
-            os.close(fd)
+    if not target_path.exists() and not _is_link_or_junction(target_path):
+        return None
+    with _open_regular_nonlink(target_path, "rb") as fh:
+        raw_bytes = fh.read(MAX_FILE_SIZE + 1)
     if len(raw_bytes) > MAX_FILE_SIZE:
         raise ValueError(f"Trap registry {target_path} exceeds maximum size ({MAX_FILE_SIZE} bytes).")
     return raw_bytes
@@ -1427,24 +1393,14 @@ def _apply_remediation_in_place(entry: Dict[str, Any], remediation_val: str, *, 
 
 import inspect as _inspect
 
-
+_P = _inspect.Parameter.POSITIONAL_OR_KEYWORD
 _REGISTER_TRAP_SIG = _inspect.Signature(
     parameters=[
-        _inspect.Parameter("domain", _inspect.Parameter.POSITIONAL_OR_KEYWORD),
-        _inspect.Parameter("title", _inspect.Parameter.POSITIONAL_OR_KEYWORD),
-        _inspect.Parameter("pattern", _inspect.Parameter.POSITIONAL_OR_KEYWORD),
-        _inspect.Parameter("forbidden", _inspect.Parameter.POSITIONAL_OR_KEYWORD),
-        _inspect.Parameter("source_trace", _inspect.Parameter.POSITIONAL_OR_KEYWORD),
-        _inspect.Parameter("pos_fixture", _inspect.Parameter.POSITIONAL_OR_KEYWORD),
-        _inspect.Parameter("neg_fixture", _inspect.Parameter.POSITIONAL_OR_KEYWORD),
-        _inspect.Parameter("remediation", _inspect.Parameter.POSITIONAL_OR_KEYWORD, default=""),
-        _inspect.Parameter("status", _inspect.Parameter.POSITIONAL_OR_KEYWORD, default="candidate"),
-        _inspect.Parameter("target_globs", _inspect.Parameter.POSITIONAL_OR_KEYWORD, default=None),
-        _inspect.Parameter("match_mode", _inspect.Parameter.POSITIONAL_OR_KEYWORD, default="line"),
-        _inspect.Parameter("trap_id", _inspect.Parameter.POSITIONAL_OR_KEYWORD, default=None),
-        _inspect.Parameter("registry_path", _inspect.Parameter.POSITIONAL_OR_KEYWORD, default=None),
-        _inspect.Parameter("enforce_prescriptive_remediation", _inspect.Parameter.POSITIONAL_OR_KEYWORD, default=False),
-        _inspect.Parameter("ignore_comments", _inspect.Parameter.POSITIONAL_OR_KEYWORD, default=False),
+        *(_inspect.Parameter(n, _P) for n in ("domain", "title", "pattern", "forbidden", "source_trace", "pos_fixture", "neg_fixture")),
+        *(_inspect.Parameter(n, _P, default=d) for n, d in (
+            ("remediation", ""), ("status", "candidate"), ("target_globs", None), ("match_mode", "line"),
+            ("trap_id", None), ("registry_path", None), ("enforce_prescriptive_remediation", False), ("ignore_comments", False),
+        )),
     ]
 )
 
@@ -1625,44 +1581,19 @@ def _apply_promoted_fields(
 
 def promote_trap(trap_id: str, *args: Any, **kwargs: Any) -> bool:
     """Promote a candidate trap invariant in-place while preserving provenance traces."""
-    b = _bind_legacy_kwargs(
-        "promote_trap",
-        {
-            "registry_path": None,
-            "pattern": None,
-            "pos_fixture": None,
-            "neg_fixture": None,
-            "remediation": None,
-            "target_globs": None,
-            "match_mode": None,
-            "domain": None,
-            "title": None,
-            "forbidden": None,
-            "enforce_prescriptive": True,
-        },
-        args,
-        kwargs,
-    )
-    registry_path, pattern = b["registry_path"], b["pattern"]
-    pos_fixture, neg_fixture, remediation = b["pos_fixture"], b["neg_fixture"], b["remediation"]
-    target_globs, match_mode, domain = b["target_globs"], b["match_mode"], b["domain"]
-    title, forbidden, enforce_prescriptive = b["title"], b["forbidden"], b["enforce_prescriptive"]
-    target_path = resolve_traps_registry_path(registry_path)
+    b = _bind_opts("promote_trap", args, kwargs)
+    target_path = resolve_traps_registry_path(b["registry_path"])
     if not target_path.exists():
         raise FileNotFoundError(f"Registry not found: {target_path}")
     clean_id = trap_id.strip()
-    overrides = {
-        "pattern": pattern, "pos_fixture": pos_fixture, "neg_fixture": neg_fixture,
-        "remediation": remediation, "target_globs": target_globs, "match_mode": match_mode,
-        "domain": domain, "title": title, "forbidden": forbidden,
-    }
+    overrides = {k: b[k] for k in ("pattern", "pos_fixture", "neg_fixture", "remediation", "target_globs", "match_mode", "domain", "title", "forbidden")}
     with trap_file_lock(target_path):
         data = _read_registry_unlocked(target_path)
         existing_traps: List[Dict[str, Any]] = [t for t in data["traps"] if isinstance(t, dict)]
         matched = next((e for e in existing_traps if _extract_trap_id(e) == clean_id), None)
         if matched is None:
             return False
-        resolved = _resolve_promotion_inputs(clean_id, matched, overrides, enforce_prescriptive)
+        resolved = _resolve_promotion_inputs(clean_id, matched, overrides, b["enforce_prescriptive"])
         tier_a = _is_tier_a_registry(target_path, existing_traps)
         _apply_promoted_fields(matched, resolved, overrides, tier_a, datetime.date.today().isoformat())
         data["traps"] = existing_traps
@@ -1921,6 +1852,7 @@ __all__ = [
     "DEFAULT_PRUNED_DIRS",
     "MAX_FILE_SIZE",
     "MAX_PATTERN_LENGTH",
+    "NONLINEAR_TRAP_ALLOWLIST",
     "OPT_IN_TRAP_PACKS",
     "POLYGLOT_EXTENSIONS",
     "STARTER_TRAP_PACKS",
@@ -1929,6 +1861,7 @@ __all__ = [
     "collect_scannable_files",
     "compile_glob_regex",
     "dismiss_trap",
+    "has_nonlinear_regex_construct",
     "is_prescriptive_remediation",
     "is_target_applicable",
     "load_promoted_traps",
@@ -1939,6 +1872,7 @@ __all__ = [
     "scan_paths",
     "seed_starter_traps",
     "trap_file_lock",
+    "validate_linear_trap_pattern",
     "validate_trap_payload",
     "verify_trap_fixtures",
 ]

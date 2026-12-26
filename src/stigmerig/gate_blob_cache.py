@@ -15,7 +15,9 @@ from typing import Any
 from stigmerig.result_types import log_suppressed_error
 from stigmerig.safe_io import (
     has_ancestor_reparse_link,
+    has_sentinel_ancestor,
     is_reparse_or_junction,
+    open_regular_nonlink,
     read_regular_nonlink_json,
 )
 
@@ -107,14 +109,7 @@ def _has_reparse_in_relative_chain(target: Path, ws_root: Path) -> bool:
 
 def _has_sentinel_in_ancestors(target: Path, ws_root: Path) -> bool:
     """Return True if any directory from target.parent up to ws_root contains the sentinel file."""
-    current = target.parent
-    while True:
-        if os.path.lexists(current / _SENTINEL_FILENAME):
-            return True
-        if current == ws_root or current.parent == current:
-            break
-        current = current.parent
-    return False
+    return has_sentinel_ancestor(target.parent, stop_root=ws_root)
 
 
 def is_path_cache_eligible(rel_path: str, ws_root: Path) -> bool:
@@ -141,23 +136,11 @@ def _read_regular_file_bytes(path: Path) -> bytes | None:
     """Read a regular non-symlink file safely, returning None on missing or unsafe targets."""
     if is_reparse_or_junction(path) or has_ancestor_reparse_link(path):
         return None
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(str(path), flags)
-    except OSError:
-        return None
-    try:
-        st_f = os.fstat(fd)
-        if not stat.S_ISREG(st_f.st_mode) or stat.S_ISLNK(st_f.st_mode):
-            return None
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
+        with open_regular_nonlink(path, "rb") as fh:
             return fh.read()
-    except OSError:
+    except (OSError, ValueError):
         return None
-    finally:
-        if fd >= 0:
-            os.close(fd)
 
 
 def _update_hasher_file(hasher: Any, section: str, path: Path) -> None:
