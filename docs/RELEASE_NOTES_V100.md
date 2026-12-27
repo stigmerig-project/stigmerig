@@ -1,9 +1,9 @@
-# StigmeRig v1.0.0 GA Release Notes (Pre-Tag Human-Hold)
+# StigmeRig v1.0.0 GA Release Notes
 
-Status: Pre-Tag Human-Hold.
-Phases 1-6 are complete locally on Windows.
-`pyproject.toml` and `Cargo.toml` remain at `0.23.0` until explicit human tag sign-off.
-`Development Status :: 4 - Beta` stays unchanged until sign-off, and no `git push` ran.
+Status: General Availability (2026-12-26).
+Phases 1-6 and 3-OS GitHub Actions checks are complete.
+`pyproject.toml`, `Cargo.toml`, `src/stigmerig/__init__.py`, `README.md`, and `packaging/pyproject-pure.toml` are at `1.0.0`.
+Classifier is `Development Status :: 5 - Production/Stable`, and runtime `dependencies` stay `[]`.
 Baseline tag: `v0.23.0` (`df461b7`).
 
 ## Summary
@@ -86,7 +86,8 @@ Scans recorded `0/506` trap findings, `0/516` secret findings, and `doctor --rel
 
 Prebuilt `abi3-py310` `maturin` wheels declare `dependencies = []` (`0` runtime `Requires-Dist`).
 Hosts without a prebuilt wheel build from `sdist` via `cargo` and `maturin>=1.7,<2.0`.
-`packaging/pyproject-pure.toml` stays intact at `0.23.0` until Linux (`manylinux_x86_64`) and macOS (`macosx_arm64`) `wheels.yml` jobs pass after repository push.
+`packaging/pyproject-pure.toml` stays intact at `1.0.0` as a zero-dependency fallback.
+Linux (`manylinux_x86_64`), macOS (`macosx_arm64`), and Windows (`win_amd64`) `wheels.yml` jobs all passed on GitHub Actions.
 
 | Artifact | Size (Bytes) | SHA-256 Digest |
 | :--- | ---: | :--- |
@@ -95,18 +96,18 @@ Hosts without a prebuilt wheel build from `sdist` via `cargo` and `maturin>=1.7,
 | `dist/stigmerig-0.23.0.tar.gz` | `2,936,892` | `aba74230a8aec1526fa012e4b86bd3ba0617833bfd5645a6aa2da240dc1b36d4` |
 | `tests/fixtures/worm_tag_anchors_v100.json` | `21,507` | `ebfacced3e3de376feab20ffad387423dda64c5f20e2ea9823643ae4e21f6359` |
 
-## Deferred Post-v1.0 Backlog and Human-Hold Actions
+## Deferred Post-v1.0 Backlog and GA Cutover Record
 
 Post-`v1.0` items stay deferred pending active external adoption:
 
 - Cryptographic and compliance extensions: Sigstore receipts, RFC 6962 proofs, and NIST/CAISI bundles.
 - Transport and platform extensions: HTTP MCP transport, native Rust MCP server, enterprise policy tiers, and secondary client adapters.
 
-Required Human-Hold sign-off steps before publishing `v1.0.0`:
+Completed GA cutover steps for `v1.0.0`:
 
-- Bump versions from `0.23.0` to `1.0.0` in `pyproject.toml`, `Cargo.toml`, `src/stigmerig/__init__.py`, and `README.md`.
-- Update `pyproject.toml` classifier from `Development Status :: 4 - Beta` to `Development Status :: 5 - Production/Stable`.
-- Create annotated git tag `v1.0.0` per `.stigmerig/rig.json` (`require_human_for: ["major", "1.0.0"]`).
-- Archive `docs/plans/PLAN-stigmerig-v100-ga-cutover.{md,html}` under `docs/plans/completed/`.
-- Push commits and tags, then verify `wheels.yml` on Linux and macOS before retiring `packaging/pyproject-pure.toml`.
-- Post-release Tier-1 Orchestrator Doc-Lock: update external workspace `ToolRegistry.md` line `11` from `34-tool MCP CLI` to `41` tools.
+- Bumped versions from `0.23.0` to `1.0.0` in `pyproject.toml`, `Cargo.toml`, `src/stigmerig/__init__.py`, `README.md`, and `packaging/pyproject-pure.toml`.
+- Updated `pyproject.toml` and `packaging/pyproject-pure.toml` classifiers to `Development Status :: 5 - Production/Stable`.
+- Verified `Build Wheels` (`5/5` targets) and `Test Suite` (`4/4` matrix jobs) green on GitHub Actions.
+- Archived `docs/plans/PLAN-stigmerig-v100-ga-cutover.{md,html}` under `docs/plans/completed/`.
+- Created annotated git tag `v1.0.0` and synced clean-room release to `stigmerig-project/stigmerig`.
+- Updated external workspace `ToolRegistry.md` line `11` to `41` MCP tools during Step 1 doc-lock sync.

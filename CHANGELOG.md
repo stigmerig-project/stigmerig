@@ -3,7 +3,7 @@
 All notable public changes to StigmeRig are documented in this file.
 This project uses Semantic Versioning and keeps zero runtime dependencies (`dependencies = []`).
 
-## [1.0.0] - Unreleased (Pre-Tag Human-Hold)
+## [1.0.0] - 2026-12-26
 
 ### Added
 
@@ -16,7 +16,7 @@ This project uses Semantic Versioning and keeps zero runtime dependencies (`depe
 ### Changed
 
 - **Rust Default Dispatch Cutover (`engine_router.py`, `conformance.py`):** Flipped default `STIGMERIG_ENGINE` to `rust` with instant `python` rollback. Setting `STIGMERIG_ENGINE=shadow` now returns `INVALID_ENGINE` (exit `2`). Retained `dispatch_rust_or_shadow` alias, solo `--help` Python fallback warning, and `RUST_BIN_MISSING` exit-`2` remediation. Slimmed `conformance.py` (`safe_io`) to `7` black-box cases plus golden vectors.
-- **Packaging & Human-Hold Boundary:** Kept `pyproject.toml`, `Cargo.toml`, `src/stigmerig/__init__.py`, `README.md`, and `packaging/pyproject-pure.toml` at `0.23.0` (`Development Status :: 4 - Beta`, `dependencies = []`) awaiting explicit human sign-off for the `v1.0.0` bump, tag, plan archive, and post-push Linux/macOS `wheels.yml` run.
+- **Packaging & 3-OS CI Verification:** Bumped `pyproject.toml`, `Cargo.toml`, `src/stigmerig/__init__.py`, `README.md`, and `packaging/pyproject-pure.toml` to `1.0.0` (`Development Status :: 5 - Production/Stable`, `dependencies = []`). Verified `Build Wheels` (`win_amd64`, `manylinux_x86_64`, `macosx_arm64`, `sdist`, `py3-none-any`) and `Test Suite` (Ubuntu Python 3.10/3.11/3.12 and Windows Python 3.12) green on GitHub Actions.
 
 ### Removed
 
