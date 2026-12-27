@@ -551,7 +551,7 @@ class StigmeRigUIHandler(http.server.SimpleHTTPRequestHandler):
             if not ok:
                 self._send_json(403, {"error": msg})
                 return
-            code, payload = build_review_card(conn, rig_dir, task_id)
+            code, payload = build_review_card(conn, rig_dir, task_id, task_filter=hooks.task_filter)
         self._send_json(code, payload)
 
     def _check_sse_token(self, parsed: urllib.parse.ParseResult) -> bool:

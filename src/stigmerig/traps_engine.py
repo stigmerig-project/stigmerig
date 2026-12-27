@@ -1095,7 +1095,11 @@ def load_promoted_traps(
 
     raw_traps = [t for t in data["traps"] if isinstance(t, dict)]
     selected = [
-        t for t in (raw_traps if include_candidates else [t for t in raw_traps if t.get("status") == "promoted"])
+        t for t in (
+            [r for r in raw_traps if str(r.get("status") or "").strip().lower() != "dismissed"]
+            if include_candidates
+            else [r for r in raw_traps if r.get("status") == "promoted"]
+        )
         if not _has_nested_quantifier_redos(str(t.get("trigger_pattern") or ""))
     ]
 
