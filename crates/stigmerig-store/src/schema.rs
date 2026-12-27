@@ -62,55 +62,99 @@ pub fn verify_audit_schema_v2(conn: &Connection, schema_prefix: &str) -> Result<
     Ok(())
 }
 
-/// Create `tasks` and `task_events` base tables matching `db_schema.py` (used by tests/init helpers).
+/// Queue schema DDL creating all 5 tables and 7 indexes matching `src/stigmerig/db_schema.py`.
+pub const QUEUE_SCHEMA_SQL: &str = "\
+CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'todo',
+    priority INTEGER DEFAULT 100,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    claimed_by TEXT,
+    lease_until TEXT,
+    version INTEGER DEFAULT 0,
+    context_path TEXT,
+    parent_id TEXT,
+    tags TEXT,
+    author TEXT,
+    archetype TEXT DEFAULT 'diff_synthesizer',
+    team TEXT NOT NULL DEFAULT 'default',
+    rework_rounds INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS task_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    payload TEXT,
+    timestamp TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_events (
+    id TEXT PRIMARY KEY,
+    author_id TEXT NOT NULL,
+    recipient_id TEXT,
+    task_id TEXT,
+    kind INTEGER NOT NULL DEFAULT 1,
+    topic TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'acked',
+    claimed_by TEXT,
+    lease_until TEXT,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    acked_at TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS task_usage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    model TEXT,
+    tokens_in INTEGER NOT NULL DEFAULT 0,
+    tokens_out INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL,
+    duration_ms INTEGER,
+    agent TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS escalation_precedents (
+    id TEXT PRIMARY KEY,
+    schema_version INTEGER NOT NULL DEFAULT 1,
+    task_id TEXT NOT NULL,
+    scope_glob TEXT NOT NULL,
+    decision_class TEXT NOT NULL,
+    proposed_action TEXT NOT NULL,
+    disposition TEXT NOT NULL,
+    rationale TEXT NOT NULL,
+    principal TEXT NOT NULL,
+    required_approver_group TEXT,
+    policy_sha256 TEXT,
+    expires_at TEXT,
+    created_at TEXT NOT NULL,
+    audit_hash TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_status_priority_created_id
+    ON tasks(status, priority, created_at, id);
+CREATE INDEX IF NOT EXISTS idx_tasks_parent_status
+    ON tasks(parent_id, status);
+CREATE INDEX IF NOT EXISTS idx_tasks_team_status
+    ON tasks(team, status);
+CREATE INDEX IF NOT EXISTS idx_task_events_task_id
+    ON task_events(task_id, id);
+CREATE INDEX IF NOT EXISTS idx_task_events_type_task_id
+    ON task_events(event_type, task_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_task_usage_task_id
+    ON task_usage(task_id);
+CREATE INDEX IF NOT EXISTS idx_escalation_scope_created
+    ON escalation_precedents(scope_glob, decision_class, created_at DESC);";
+
+/// Create all 5 queue tables and 7 queue indexes matching `src/stigmerig/db_schema.py`.
 ///
 /// # Errors
 /// Returns `StigmerigError::Storage` on SQLite failure.
 pub fn init_queue_schema(conn: &Connection) -> Result<(), StigmerigError> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS tasks (
-            id TEXT PRIMARY KEY,
-            title TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'todo',
-            priority INTEGER DEFAULT 100,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            claimed_by TEXT,
-            lease_until TEXT,
-            version INTEGER DEFAULT 0,
-            context_path TEXT,
-            parent_id TEXT,
-            tags TEXT,
-            author TEXT,
-            archetype TEXT DEFAULT 'diff_synthesizer',
-            team TEXT NOT NULL DEFAULT 'default',
-            rework_rounds INTEGER NOT NULL DEFAULT 0
-        );
-        CREATE TABLE IF NOT EXISTS task_events (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            task_id TEXT NOT NULL,
-            event_type TEXT NOT NULL,
-            agent TEXT NOT NULL,
-            payload TEXT,
-            timestamp TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS agent_events (
-            id TEXT PRIMARY KEY,
-            author_id TEXT NOT NULL,
-            recipient_id TEXT,
-            task_id TEXT,
-            kind INTEGER NOT NULL DEFAULT 1,
-            topic TEXT NOT NULL,
-            payload TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'acked',
-            claimed_by TEXT,
-            lease_until TEXT,
-            retry_count INTEGER NOT NULL DEFAULT 0,
-            acked_at TEXT,
-            created_at TEXT NOT NULL
-        );",
-    )
-    .map_err(|e| StigmerigError::Storage(format!("init queue schema failed: {e}")))
+    conn.execute_batch(QUEUE_SCHEMA_SQL)
+        .map_err(|e| StigmerigError::Storage(format!("init queue schema failed: {e}")))
 }
 
 /// Create `audit_log` v2 table and install all 4 WORM triggers matching `db_schema.py:223-258`.

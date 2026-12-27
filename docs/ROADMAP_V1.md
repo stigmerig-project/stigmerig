@@ -23,7 +23,10 @@ The compiled core separates pure business logic from I/O using four acyclic Rust
 2. **Application Layer (`crates/stigmerig-store` and `crates/stigmerig-scan`):** Imperative Shell (`IS`) adapters run `rusqlite` bundled WAL transactions and `ATTACH DATABASE` rollback. They also run parallel AST health checks, linear-time Thompson DFA trap regexes, and Shannon-entropy DLP.
 3. **Perimeter Layer (`crates/stigmerig-cli` and thin Python SDK shim):** Parses `CapabilitySpec` IR into a native `maturin` CLI binary, JSON-RPC 2.0 MCP tools (`full` 41 tools, `compact` 4 routers), SEP-1865 UI companion bindings, and active client adapters. Python ships only as a typed SDK shim so CLI startup avoids CPython floor latency.
 
-No reverse dependency arrow is permitted. Python shrinks from `36,624` LOC across `49` modules to under `3,500` LOC of typed SDK shims at `v1.0.0`.
+No reverse dependency arrow is permitted.
+`v1.0.0` ships a Hybrid Rust-Core and Python-SDK architecture.
+Python retains `65` modules (`41,949` raw / `36,996` non-blank LOC) with `15` live Python subsystems.
+Rust spans `39` files (`8,848` LOC) across four acyclic crates.
 
 ## Seven Non-Negotiable Invariants
 
@@ -43,17 +46,17 @@ Windows baseline measurements reflect 5-run medians from live `v0.15.0` verifica
 
 | Multiplier | `v0.15.0` Measured Baseline | Midpoint Gate (`v0.20.0`) | `v1.0.0` Exit Gate | Gain |
 | :--- | :--- | :--- | :--- | :--- |
-| **1. Speed (`--help`)** | `166.9 ms` (`152.7..225.5 ms`) | `<= 20 ms` | `<= 12 ms` | `13.9x` |
-| **1. Speed (`guide --tier L1`)** | `190.6 ms` (`158.1..261.0 ms`) | `<= 25 ms` | `<= 15 ms` | `12.7x` |
+| **1. Speed (`--help`)** | `166.9 ms` (`152.7..225.5 ms`) | `<= 20 ms` | `<= 20 ms` p50 (D4 Opt 1; `16.017 ms` measured, `16.184 ms` OS spawn floor, `0.057 ms` parse) | `10.4x` |
+| **1. Speed (`guide --tier L1`)** | `190.6 ms` (`158.1..261.0 ms`) | `<= 25 ms` | `<= 20 ms` p50 (D4 Opt 1; `15.858 ms` measured, `16.184 ms` OS spawn floor, `0.057 ms` parse) | `12.0x` |
 | **1. Speed (`refocus --no-git`)** | `408.0 ms` (`355.3..668.6 ms`) | `<= 40 ms` | `<= 25 ms` | `16.3x` |
 | **1. Speed (`task list --json`)** | `568.4 ms` (`451.5..803.2 ms`) | `<= 45 ms` | `<= 25 ms` | `22.7x` |
 | **1. Speed (`gate --changed`)** | `435.4 ms` (`315.8..572.0 ms`) | `<= 45 ms` (warm) | `<= 35 ms` (warm) | `12.4x` |
 | **1. Speed (persistent MCP)** | `~420 ms` per subprocess spawn | `<= 5 ms` (Python at `v0.18.0`) | `<= 2 ms` | `>200x` |
 | **2. Reliability** | Untyped catches, `<25` crash cases, `editable_version_parity` fail | `Result` kernel, `2,500` fault cases | `0` silent catches, `>= 10,000` `SIGKILL`/property transitions, `<1 ms` domain tests | `>400x` |
-| **3. Cross-Harness** | `1-2` manual skill targets | Active operator clients + MCP (`v0.17.0`) | `Claude Code`, `Gemini/Antigravity`, `Hermes`, `Cursor`, generic MCP via `stigmerig install` | `>=4x` |
+| **3. Cross-Client** | `1-2` manual skill targets | Active operator clients + MCP (`v0.17.0`) | `Claude Code`, `Gemini/Antigravity`, `Hermes`, `Cursor`, generic MCP via `stigmerig install` | `>=4x` |
 | **4. Security** | Python `safe_io`, backtracking `re`, `~15` exploit vectors | DFA regex, `O_NOFOLLOW`, Windows reparse checks | Full 6-class AppSec, Ed25519 receipts, `>= 150` exploit vectors (Sigstore/RFC 6962 post-`v1.0` on external adoption) | `10x` |
 | **5. Solo-to-Enterprise** | `20+` upfront `rig.json` keys | `0` required solo knobs (`<= 3` chunks) | `solo -> team` tiers (enterprise tiers & NIST/CAISI bundles post-`v1.0` on external adoption) | `>=5x` |
-| **6. Maintainability** | `36,624` Py LOC, `12` files `>1,100` LOC, `max_fan_in=137`, `gini=0.5039` | `max_fan_in <= 45`, `>= -11,500` net Py LOC | `<3,500` Py LOC, `0` files `>400` LOC, `max_fan_in <= 13`, `gini <= 0.30` | `10.5x` |
+| **6. Maintainability** | `36,624` Py LOC, `12` files `>1,100` LOC, `max_fan_in=137`, `gini=0.5039` | `max_fan_in <= 45`, `>= -11,500` net Py LOC | Decision 1 Opt 1: `~41,949` raw Py LOC Hybrid, `0` cycles, `max_fan_in=36`, `component_balance_gini=0.0` | `Hybrid` |
 | **7. Feature Velocity** | `4-6` files (`~200` boilerplate LOC) per command or tool | `1` `CapabilitySpec` module | `1` `CapabilitySpec` module (`<= 20` boilerplate LOC), auto-derived CLI/MCP/RBAC/docs | `10x` |
 | **8. Pattern Alignment** | `traps scan <pos>` vs `--root`, omitted `high_friction_globs`, mixed `db.py` | Uniform CLI verbs, `FC/IS` boundary | Canonical Hexagonal `FC/IS`, CQRS, JSON-RPC 2.0, `<= 1%` zero-shot LLM flag errors | `>12x` |
 
@@ -82,7 +85,7 @@ Every third release is a mandatory **Subtractive Debt and Ergonomics Hardening**
 | **`v0.21.0`** | `2027-05` | **Subtractive Hardening II** | **Completed locally on Windows (`2026-12-26`, `v0.21.0` tagged; Linux/macOS CI pending push).** Fixed two Rust `traps.rs` bugs (dual `id`/`trap_id` serde and comment masking). Migrated `15` linear DFA traps (`TRAP-PY-001` allowlisted with indent post-check). Slimmed `traps_engine`, `leaks`, `gate`, `cli`, `cli_dispatch`, `db_helpers`, `db_tasks`, `telemetry` (Mermaid kept live), and `policy`. Split `ui_mutations.py` (`66` files, `0` cycles) and tightened 4-chunk UI density with mobile 2-row header fix. Remaining `-10,623` deletion debt carried to `v1.0.0` GA cutover | **Local Windows PASSED:** `-586` raw / `-501` non-blank Python LOC (`git diff` `-558`), `max_fan_in = 35`, `gini = 0.3919`, `0` cycles, `0` expired `@remove-when`, `2,085` pytest passing, `43/43` Rust tests, `7/7` + `12/12` conformance, Playwright `0` errors |
 | **`v0.22.0`** | `2027-06` | AppSec Kernel | **Completed locally on Windows (`2026-12-26`, `v0.22.0` tagged; Linux/macOS CI pending push).** Added `O_CLOEXEC`, Windows `FILE_FLAG_OPEN_REPARSE_POINT`, hardlink write refusal, and Python `lstat`/`fstat` checks. Unified escape and Unicode sanitizers with two-pass percent-decode sentinel redaction. Added 5-role 36-tool MCP RBAC with fail-closed `readonly` default, actor binding, `resources/*` checks, and ancestor sentinel caching. Shipped Option `1b` Ed25519 receipts (`ed25519-dalek` sign, stdlib RFC 8032 verify, `receipts.trusted_public_keys`). Sigstore, RFC 6962, and NIST/CAISI bundles stay deferred post-`v1.0`. Python fallback remains intact through `v0.23.0` | **Local Windows PASSED:** `150` manifest adversarial vectors (`184` pass, `2` symlink skips), `41` RBAC tests, `2,300` pytest (`0` failed), `52` Rust tests, `7/7` + `12/12` conformance, `0` cycles, `0` runtime deps |
 | **`v0.23.0`** | `2027-07` | Chaos Proof and Persistent MCP | **Completed locally on Windows (`2026-12-26`, `v0.23.0` tagged; Linux/macOS CI pending push).** Proved `10,050` property transitions and `105` live hard kills (`73` `IN_TX`, `69.5%`, `0` undetected torn states in `122.36 s`). Enforced `TORN_COUPLED_TX` policy (`audit.db` authoritative). Added `worktree prune`/`recover` dry-run defaults and dirty quarantine. Tuned persistent stdio MCP (`<= 2 ms`). Deferred HTTP MCP and native Rust MCP past `v1.0` GA per Decision 1 Option 1. Hardened federated Press airgap guards. Python fallback stays intact through `v0.23.0` | **Local Windows PASSED:** `10,050` transitions + `105` kills (`122.36 s`, `0` undetected torn states). Persistent stdio MCP `p50=0.510 ms` / `p95=0.923 ms` (`STIGMERIG_MCP_P95_MS=2.0`, `200` samples). Federated Press airgap verified. `2,325` pytest (`0` failed), `52/52` Rust tests, `clippy` `0` warnings. `7/7` + `12/12` conformance, `0` cycles, `max_fan_in=39`, `0` runtime deps |
-| **`v1.0.0`** | `2027-08` | **Subtractive Cutover and GA** | Remove legacy Python dispatch shims leaving `<3,500` Python SDK LOC. Lock SemVer `1.0` SQLite, JSON-RPC 2.0, CLI, and wheel/sdist policy. Certify unbroken historical WORM chains (`v0.6.0-v0.15.0`). Human-hold GA tag sign-off | All scorecard gates green, `0` modules `>400` LOC, `max_fan_in <= 13` |
+| **`v1.0.0`** | `2027-08` | **Subtractive Cutover and GA** | **Phases 1-6 complete locally on Windows; awaiting Human-Hold tag sign-off and post-push Linux/macOS CI.** Deleted `engine_shadow.py`, `rust_maint.py`, and retired shadow tests. Flipped default `STIGMERIG_ENGINE=rust` with `python` rollback. Froze `docs/CONTRACTS_V1.md`, wired `Cargo.toml` version parity, and retained `packaging/pyproject-pure.toml` (Decision 2 Option B). Certified live `.stigmerig/audit.db` (`2026-11-13` through HEAD, `1,257` certified rows at P4-T4, `1,267` intact rows at P5, `20` real tag anchors, root `audit.db` excluded) | **Local Windows PASSED (Pre-Tag Human-Hold):** `55/55` Rust tests, `2,326` pytest passed (`0` failed), MCP `p50=0.489 ms` / `p95=0.682 ms`, chaos `10,050` transitions + `105` kills (`0` torn), `7/7` Rust + `7/7` Python conformance, `0` cycles, `0` traps, `0` secrets, `0` runtime deps |
 
 ## WORM Ledger Continuity and Cutover Contract
 
@@ -98,5 +101,5 @@ Existing `.stigmerig/queue.db` and `.stigmerig/audit.db` ledgers never require d
 
 - Every release runs `doctor --release-check --json`, `health scan`, `health topology --fail-on-cycles`, `traps scan --root . --json`, and `audit verify --json`.
 - Tagging `v1.0.0` requires explicit human approval per `.stigmerig/rig.json` (`require_human_for: ["major", "1.0.0"]`).
-- Log `maintenance_minutes` weekly under the `rust-maint` tag and evaluate on a 4-week rolling window starting at `v0.18.0`. Auto-DEFER extraction if the 4-week average exceeds `60 min/wk`, any single week exceeds `120 min`, or differential parity drops below `100%`. Measure cold-CLI share vs persistent MCP (`p50 = 2.216 ms`) before authorizing `v0.20.0` Rust Core II.
+- Weekly `rust-maint` logging retired at `v1.0.0` GA prep (`rust_maint.py` deleted). Pre-GA extraction tracking ended after `v0.23.0` local closure.
 - Post-`v1.0` Backlog (External-User Triggered): Sigstore receipts, RFC 6962 proofs, NIST/CAISI bundles, and enterprise tiers wait for active external users. Secondary client adapters also wait for external demand.

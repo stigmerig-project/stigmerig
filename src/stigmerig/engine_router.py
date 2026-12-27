@@ -1,9 +1,7 @@
-"""STIGMERIG_ENGINE router defaulting safely to pure Python with live shadow support."""
+"""STIGMERIG_ENGINE router defaulting to native Rust with pure-Python fallback."""
 
 from __future__ import annotations
 
-import contextlib
-import io
 import json
 import os
 from pathlib import Path
@@ -11,7 +9,6 @@ import shlex
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from typing import Any, Callable, Sequence
 
@@ -22,10 +19,11 @@ __all__ = [
     "resolve_rust_binary",
     "is_native_slice_argv",
     "is_scan_slice_argv",
+    "dispatch_rust_or_python",
     "dispatch_rust_or_shadow",
 ]
 
-_VALID_MODES: frozenset[str] = frozenset({"python", "rust", "shadow"})
+_VALID_MODES: frozenset[str] = frozenset({"python", "rust"})
 NATIVE_SLICE_TASK_SUBCMDS: frozenset[str] = frozenset({"list", "get", "claim", "review"})
 FALLBACK_EXIT_CODES: frozenset[str] = frozenset({
     "TRAP_NONLINEAR_PATTERN",
@@ -35,15 +33,35 @@ _MISSING_BIN_PAYLOAD: dict[str, Any] = {
     "ok": False,
     "code": "RUST_BIN_MISSING",
     "violated_invariant": "engine_binary_present",
-    "remediation": "Set STIGMERIG_ENGINE=python or install a platform wheel",
+    "remediation": "Set STIGMERIG_ENGINE=python, install a platform wheel, or build from sdist with cargo/maturin",
 }
+
+_TRAPS_SCAN_BOOL: frozenset[str] = frozenset({"--json", "--strict-dfa"})
+_TRAPS_SCAN_VAL: frozenset[str] = frozenset({"--root"})
+_SECRETS_SCAN_BOOL: frozenset[str] = frozenset({"--entropy", "--allow-large-root", "--json"})
+_SECRETS_SCAN_VAL: frozenset[str] = frozenset({"--root", "--max-files"})
+_SECRETS_SCAN_MULTI: frozenset[str] = frozenset({"--paths"})
+_HEALTH_SCAN_BOOL: frozenset[str] = frozenset({"--json"})
+_HEALTH_SCAN_VAL: frozenset[str] = frozenset({"--root", "--max-loc", "--max-cc", "--max-params", "--min-clone-stmts"})
+_HEALTH_TOPO_BOOL: frozenset[str] = frozenset({"--include-lazy-imports", "--fail-on-cycles", "--json"})
+_HEALTH_TOPO_VAL: frozenset[str] = frozenset({"--root", "--max-fan-in"})
+_GATE_BOOL: frozenset[str] = frozenset({"--changed", "--no-cache", "--entropy", "--strict-dfa", "--json"})
+_GATE_VAL: frozenset[str] = frozenset({"--task-id"})
+_GUIDE_BOOL: frozenset[str] = frozenset({"--json"})
+_GUIDE_VAL: frozenset[str] = frozenset({"--tier"})
+_REFOCUS_BOOL: frozenset[str] = frozenset({"--no-git", "--json"})
+_TASK_LIST_BOOL: frozenset[str] = frozenset({"--all", "--json", "--raw", "--compact"})
+_TASK_LIST_VAL: frozenset[str] = frozenset({"--status", "--parent", "--team"})
+_TASK_CLAIM_BOOL: frozenset[str] = frozenset({"--force-backpressure", "--json"})
+_TASK_CLAIM_VAL: frozenset[str] = frozenset({"--id", "--agent", "--ttl"})
+_TASK_REVIEW_VAL: frozenset[str] = frozenset({"--id", "--agent", "--summary"})
 
 
 def resolve_engine_mode() -> str:
-    """Read STIGMERIG_ENGINE with safe pure-Python default."""
+    """Read STIGMERIG_ENGINE defaulting to native Rust when unset or empty."""
     raw = os.environ.get("STIGMERIG_ENGINE", "").strip().lower()
     if not raw:
-        return "python"
+        return "rust"
     return raw
 
 
@@ -91,48 +109,114 @@ def _extract_rig_and_rest(raw_argv: Sequence[str]) -> tuple[Path, list[str]]:
     return rig_dir, rest
 
 
-def is_scan_slice_argv(raw_argv: Sequence[str]) -> bool:
-    """Return True only for the five native v0.20.0 scan subcommands."""
-    _, rest = _extract_rig_and_rest(raw_argv)
+def _consume_multi_values(args: Sequence[str], start: int) -> int:
+    idx = start
+    while idx < len(args) and not args[idx].startswith("-"):
+        idx += 1
+    return idx
+
+
+def _parse_allowed_flags(
+    args: Sequence[str],
+    bool_flags: frozenset[str],
+    value_flags: frozenset[str] = frozenset(),
+    multi_flags: frozenset[str] = frozenset(),
+) -> tuple[set[str], dict[str, str]] | None:
+    """Validate argv tokens against strict flag allowlists; return None on mismatch."""
+    seen: set[str] = set()
+    values: dict[str, str] = {}
+    all_val_flags = value_flags | multi_flags
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok in bool_flags:
+            seen.add(tok)
+            idx += 1
+            continue
+        if tok in value_flags:
+            if tok in seen or idx + 1 >= len(args):
+                return None
+            seen.add(tok)
+            values[tok] = args[idx + 1]
+            idx += 2
+            continue
+        if tok in multi_flags:
+            end = _consume_multi_values(args, idx + 1)
+            if end == idx + 1:
+                return None
+            seen.add(tok)
+            idx = end
+            continue
+        flag, sep, val = tok.partition("=")
+        if not sep or flag not in all_val_flags or (flag in value_flags and flag in seen):
+            return None
+        seen.add(flag)
+        values[flag] = val
+        idx += 1
+    return seen, values
+
+
+def _is_scan_slice_rest(rest: Sequence[str]) -> bool:
     if not rest:
         return False
     first = rest[0]
     second = rest[1] if len(rest) >= 2 else ""
-    if first == "traps":
-        return second == "scan"
-    if first == "secrets":
-        if second != "scan":
-            return False
-        blocked = any(
-            a == "--git-history" or a.startswith("--git-history=") or a == "--staged"
-            for a in rest[2:]
-        )
-        return not blocked
-    if first == "health":
-        return second in ("scan", "topology")
+    if first == "traps" and second == "scan":
+        parsed = _parse_allowed_flags(rest[2:], _TRAPS_SCAN_BOOL, _TRAPS_SCAN_VAL)
+        return parsed is not None and "--json" in parsed[0]
+    if first == "secrets" and second == "scan":
+        return _parse_allowed_flags(rest[2:], _SECRETS_SCAN_BOOL, _SECRETS_SCAN_VAL, _SECRETS_SCAN_MULTI) is not None
+    if first == "health" and second == "scan":
+        return _parse_allowed_flags(rest[2:], _HEALTH_SCAN_BOOL, _HEALTH_SCAN_VAL) is not None
+    if first == "health" and second == "topology":
+        return _parse_allowed_flags(rest[2:], _HEALTH_TOPO_BOOL, _HEALTH_TOPO_VAL) is not None
     if first == "gate":
-        has_changed = "--changed" in rest[1:]
-        has_unsupported = any(a in ("--full", "--staged", "--policy-check") for a in rest[1:])
-        return has_changed and not has_unsupported
+        parsed = _parse_allowed_flags(rest[1:], _GATE_BOOL, _GATE_VAL)
+        return parsed is not None and "--changed" in parsed[0]
+    return False
+
+
+def is_scan_slice_argv(raw_argv: Sequence[str]) -> bool:
+    """Return True only for native scan subcommands with Rust-supported flags."""
+    _, rest = _extract_rig_and_rest(raw_argv)
+    return _is_scan_slice_rest(rest)
+
+
+def _is_native_task_argv(sub: str, tail: Sequence[str]) -> bool:
+    if sub == "list":
+        parsed = _parse_allowed_flags(tail, _TASK_LIST_BOOL, _TASK_LIST_VAL)
+        return parsed is not None and parsed[1].get("--status") != "waiting_human"
+    if sub == "get":
+        parsed = _parse_allowed_flags(tail, frozenset(), frozenset({"--id"}))
+        return parsed is not None and parsed[0] == {"--id"} and len(tail) in (1, 2)
+    if sub == "claim":
+        parsed = _parse_allowed_flags(tail, _TASK_CLAIM_BOOL, _TASK_CLAIM_VAL)
+        return parsed is not None and {"--id", "--agent"}.issubset(parsed[0])
+    if sub == "review":
+        return _parse_allowed_flags(tail, frozenset(), _TASK_REVIEW_VAL) is not None
     return False
 
 
 def is_native_slice_argv(raw_argv: Sequence[str]) -> bool:
-    """Return True for commands implemented in the v0.19.0 or v0.20.0 native Rust slice."""
-    if is_scan_slice_argv(raw_argv):
-        return True
+    """Return True only for commands and flag subsets implemented in the native Rust slice."""
     _, rest = _extract_rig_and_rest(raw_argv)
+    if _is_scan_slice_rest(rest):
+        return True
     if not rest:
         return False
     first = rest[0]
     if first in ("--help", "-h"):
         return len(rest) == 1
-    if first in ("guide", "refocus"):
-        return True
+    if first == "guide":
+        parsed = _parse_allowed_flags(rest[1:], _GUIDE_BOOL, _GUIDE_VAL)
+        return parsed is not None and parsed[1].get("--tier", "L1") == "L1"
+    if first == "refocus":
+        parsed = _parse_allowed_flags(rest[1:], _REFOCUS_BOOL)
+        return parsed is not None and "--no-git" in parsed[0]
     if first == "task" and len(rest) >= 2:
-        return rest[1] in NATIVE_SLICE_TASK_SUBCMDS
-    if first == "audit" and len(rest) >= 2:
-        return rest[1] == "verify"
+        return _is_native_task_argv(rest[1], rest[2:])
+    if first == "audit" and len(rest) >= 2 and rest[1] == "verify":
+        return len(rest) == 2 or (len(rest) == 3 and rest[2] == "--json")
     return False
 
 
@@ -200,112 +284,11 @@ def _run_rust_direct(
     return int(proc.returncode)
 
 
-def _record_shadow_entry(rig_dir: Path, entry: dict[str, Any]) -> None:
-    try:
-        from stigmerig.safe_io import is_reparse_or_junction
-
-        log_path = rig_dir / "engine_shadow.jsonl"
-        if is_reparse_or_junction(rig_dir) or is_reparse_or_junction(log_path):
-            return
-        with log_path.open("a", encoding="utf-8", newline="\n") as fh:
-            fh.write(json.dumps(entry, separators=(",", ":")) + "\n")
-    except (OSError, ValueError) as exc:
-        from stigmerig.result_types import log_suppressed_error
-
-        log_suppressed_error("engine_router.shadow_log", exc)
-
-
-def _run_python_captured(python_runner: Callable[[], int]) -> tuple[int, str]:
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        py_rc = int(python_runner())
-    out = buf.getvalue()
-    if out:
-        sys.stdout.write(out)
-    return py_rc, out
-
-
-def _run_scan_shadow(
-    bin_cmd: Sequence[str],
-    raw_argv: Sequence[str],
-    rig_dir: Path,
-    python_runner: Callable[[], int],
-) -> int:
-    from stigmerig.engine_shadow import compare_command_outputs
-
-    _, rest = _extract_rig_and_rest(raw_argv)
-    py_rc, py_out = _run_python_captured(python_runner)
-    rust_res = subprocess.run(
-        [*bin_cmd, *raw_argv],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=30,
-        check=False,
-    )
-    if rust_res.returncode == 2:
-        code = _parse_fallback_code(rust_res.stdout or "")
-        if code is not None:
-            _record_shadow_entry(rig_dir, {"argv": list(rest), "status": "fallback", "code": code})
-            return py_rc
-    py_res = subprocess.CompletedProcess(
-        [sys.executable, "-m", "stigmerig", *raw_argv],
-        py_rc,
-        stdout=py_out,
-        stderr="",
-    )
-    diff = compare_command_outputs(py_res, rust_res)
-    if not diff.get("match"):
-        _record_shadow_entry(rig_dir, {"argv": list(rest), "status": "mismatch", "diffs": diff.get("diffs", [])})
-    return py_rc
-
-
-def _run_shadow_mode(
-    bin_cmd: Sequence[str] | None,
-    raw_argv: Sequence[str],
-    rig_dir: Path,
-    python_runner: Callable[[], int],
-) -> int:
-    if bin_cmd is None:
-        return int(python_runner())
-    if is_scan_slice_argv(raw_argv):
-        return _run_scan_shadow(bin_cmd, raw_argv, rig_dir, python_runner)
-    if not (rig_dir / "queue.db").is_file():
-        return int(python_runner())
-    from stigmerig.engine_shadow import clone_rig_snapshot, compare_command_outputs
-
-    _, rest = _extract_rig_and_rest(raw_argv)
-    with tempfile.TemporaryDirectory(prefix="stigmerig-live-shadow-") as tmp:
-        snap_rig = clone_rig_snapshot(rig_dir, Path(tmp) / ".stigmerig")
-        py_rc, py_out = _run_python_captured(python_runner)
-        rust_res = subprocess.run(
-            [*bin_cmd, "--rig-dir", str(snap_rig), *rest],
-            cwd=str(snap_rig.parent),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-            check=False,
-        )
-        py_res = subprocess.CompletedProcess(
-            [sys.executable, "-m", "stigmerig", *raw_argv],
-            py_rc,
-            stdout=py_out,
-            stderr="",
-        )
-        diff = compare_command_outputs(py_res, rust_res, py_rig_path=str(rig_dir), rust_rig_path=str(snap_rig))
-        if not diff.get("match"):
-            _record_shadow_entry(rig_dir, {"argv": list(rest), "status": "mismatch", "diffs": diff.get("diffs", [])})
-        return py_rc
-
-
-def dispatch_rust_or_shadow(
+def dispatch_rust_or_python(
     raw_argv: Sequence[str],
     python_runner: Callable[[], int],
 ) -> int | None:
-    """Dispatch supported v0.19.0/v0.20.0 slice commands per STIGMERIG_ENGINE."""
+    """Dispatch supported native-slice commands to Rust, or return None for Python."""
     mode = resolve_engine_mode()
     if mode == "python":
         return None
@@ -315,11 +298,20 @@ def dispatch_rust_or_shadow(
         return 2
     if not is_native_slice_argv(raw_argv):
         return None
-    rig_dir, _ = _extract_rig_and_rest(raw_argv)
+    rig_dir, rest = _extract_rig_and_rest(raw_argv)
     bin_cmd = resolve_rust_binary()
-    if mode == "shadow":
-        return _run_shadow_mode(bin_cmd, raw_argv, rig_dir, python_runner)
     if bin_cmd is None:
+        if rest in (["--help"], ["-h"]):
+            sys.stderr.write("[stigmerig] native binary missing; falling back to Python --help\n")
+            return int(python_runner())
         sys.stdout.write(json.dumps(_MISSING_BIN_PAYLOAD) + "\n")
         return 2
     return _run_rust_direct(bin_cmd, raw_argv, rig_dir, python_runner)
+
+
+def dispatch_rust_or_shadow(
+    raw_argv: Sequence[str],
+    python_runner: Callable[[], int],
+) -> int | None:
+    """Compatibility alias forwarding to dispatch_rust_or_python."""
+    return dispatch_rust_or_python(raw_argv, python_runner)

@@ -216,3 +216,83 @@ fn reparse_or_symlink_guard_rejects_links() {
         ));
     }
 }
+
+fn query_names(conn: &Connection, sql: &str) -> Vec<String> {
+    let Ok(mut stmt) = conn.prepare(sql) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
+        return Vec::new();
+    };
+    rows.filter_map(Result::ok).collect()
+}
+
+fn table_columns(conn: &Connection, table: &str) -> Vec<String> {
+    let sql = format!("PRAGMA table_info({table})");
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) else {
+        return Vec::new();
+    };
+    rows.filter_map(Result::ok).collect()
+}
+
+#[test]
+fn queue_schema_matches_python_tables_columns_and_indexes() {
+    let rig = TempRig::new("schema-parity");
+    rig.seed();
+    let q_res = Connection::open(rig.path().join("queue.db"));
+    assert!(q_res.is_ok());
+    if let Ok(q_conn) = q_res {
+        let tables = query_names(
+            &q_conn,
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        );
+        assert_eq!(
+            tables,
+            ["agent_events", "escalation_precedents", "task_events", "task_usage", "tasks"]
+        );
+        assert_eq!(
+            table_columns(&q_conn, "task_usage"),
+            ["id", "task_id", "stage", "model", "tokens_in", "tokens_out", "cost_usd", "duration_ms", "agent", "created_at"]
+        );
+        assert_eq!(
+            table_columns(&q_conn, "escalation_precedents"),
+            [
+                "id", "schema_version", "task_id", "scope_glob", "decision_class", "proposed_action",
+                "disposition", "rationale", "principal", "required_approver_group", "policy_sha256",
+                "expires_at", "created_at", "audit_hash",
+            ]
+        );
+        let indexes = query_names(
+            &q_conn,
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        );
+        assert_eq!(
+            indexes,
+            [
+                "idx_escalation_scope_created", "idx_task_events_task_id", "idx_task_events_type_task_id",
+                "idx_task_usage_task_id", "idx_tasks_parent_status", "idx_tasks_status_priority_created_id",
+                "idx_tasks_team_status",
+            ]
+        );
+        let q_ver: Result<i64, _> = q_conn.query_row("PRAGMA user_version", [], |r| r.get(0));
+        assert_eq!(q_ver.ok(), Some(0));
+    }
+
+    let a_res = Connection::open(rig.path().join("audit.db"));
+    assert!(a_res.is_ok());
+    if let Ok(a_conn) = a_res {
+        let a_ver: Result<i64, _> = a_conn.query_row("PRAGMA user_version", [], |r| r.get(0));
+        assert_eq!(a_ver.ok(), Some(0));
+        let triggers = query_names(
+            &a_conn,
+            "SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name",
+        );
+        assert_eq!(
+            triggers,
+            ["enforce_contiguous_audit_id", "prevent_audit_delete", "prevent_audit_update", "verify_hash_chain"]
+        );
+    }
+}

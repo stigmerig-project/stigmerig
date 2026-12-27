@@ -41,6 +41,21 @@ def _clone_rig_template(self_db: db_mod.StigmeRigDB, tmpl_root: Path, scaffold_i
 
 
 @pytest.fixture(scope="session", autouse=True)
+def _default_python_engine_for_unit_tests() -> Iterator[None]:
+    """Keep unit tests on pure Python unless a test clears or overrides STIGMERIG_ENGINE."""
+    previous = os.environ.get("STIGMERIG_ENGINE")
+    if previous is None:
+        os.environ["STIGMERIG_ENGINE"] = "python"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("STIGMERIG_ENGINE", None)
+        else:
+            os.environ["STIGMERIG_ENGINE"] = previous
+
+
+@pytest.fixture(scope="session", autouse=True)
 def _fast_git_test_env() -> Iterator[None]:
     """Skip host/system git config scans and optional locks during tests."""
     updates = {

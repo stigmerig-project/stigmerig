@@ -334,6 +334,8 @@ def test_canonical_five_role_presets_enforce_boundaries(
 def test_live_repo_rig_json_roles_match_auditor_and_readonly() -> None:
     """Live .stigmerig/rig.json preserves auditor (10 tools) and readonly (5 tools)."""
     repo_root = Path(__file__).resolve().parents[1]
+    if not (repo_root / ".stigmerig" / "rig.json").is_file():
+        pytest.skip(".stigmerig/rig.json not present in clean-room checkout")
     cfg = load_guard_config(repo_root)
     assert len(cfg.role_tool_allowlists["readonly"]) == 5
     assert len(cfg.role_tool_allowlists["builder"]) == 8

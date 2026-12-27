@@ -52,6 +52,7 @@ def test_doctor_absent_versioning_keeps_v07_behavior_and_single_read(
         "expired_leases",
         "gh_auth",
         "skill_stamp_drift",
+        "cargo_version_parity",
     ]
 
 
@@ -104,4 +105,5 @@ def test_doctor_polyglot_versioning_delegates_without_git(
         "expired_leases",
         "gh_auth",
         "skill_stamp_drift",
+        "cargo_version_parity",
     ]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import tomllib
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -45,3 +46,17 @@ def test_pure_fallback_pyproject_preserves_setuptools_and_version() -> None:
     assert pure["project"]["dependencies"] == []
     assert pure["project"]["scripts"] == primary["project"]["scripts"]
     assert pure["tool"]["setuptools"]["packages"]["find"]["where"] == ["src"]
+
+
+def test_cargo_version_and_wheels_sdist_smoke() -> None:
+    pyproj = _load_toml("pyproject.toml")
+    cargo = _load_toml("Cargo.toml")
+    assert cargo["workspace"]["package"]["version"] == pyproj["project"]["version"]
+
+    wheels_text = (REPO_ROOT / ".github" / "workflows" / "wheels.yml").read_text(encoding="utf-8")
+    assert "pure-wheel:" in wheels_text
+    assert "stigmerig-cli --help" in wheels_text
+
+    sdist_match = re.search(r"(?ms)^  sdist:\n(.*?)(?=^  \S|\Z)", wheels_text)
+    assert sdist_match is not None
+    assert "cargo check --workspace" in sdist_match.group(1)

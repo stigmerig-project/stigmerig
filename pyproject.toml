@@ -14,6 +14,7 @@ authors = [
 ]
 keywords = ["stigmergy", "multi-agent", "coordination", "swarm", "worktree"]
 classifiers = [
+    # Update to "Development Status :: 5 - Production/Stable" at v1.0.0 Human-Hold tag bump.
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",

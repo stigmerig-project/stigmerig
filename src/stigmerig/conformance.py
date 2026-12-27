@@ -19,15 +19,44 @@ __all__ = [
     "GENESIS_HASH",
     "normalize_volatile_fields",
     "run_conformance",
-    "run_shadow_conformance",
     "main",
 ]
 
 GENESIS_HASH: str = "0" * 64
 
-from stigmerig.engine_shadow import compare_command_outputs, normalize_volatile_fields
-
 _SHA256_RE: re.Pattern[str] = re.compile(r"^[0-9a-f]{64}$")
+_VOLATILE_KEYS: frozenset[str] = frozenset({
+    "created_at",
+    "updated_at",
+    "lease_until",
+    "elapsed_ms",
+})
+_ULID_RE: re.Pattern[str] = re.compile(r"\b[0-9A-HJKMNP-TV-Z]{26}\b")
+_AUDIT_HASH_FIELDS: tuple[str, ...] = (
+    "timestamp",
+    "task_id",
+    "action",
+    "agent",
+    "verification_status",
+    "payload_hash",
+    "previous_hash",
+)
+
+
+def normalize_volatile_fields(obj: Any) -> Any:
+    """Recursively normalize volatile timestamps, durations, and ULID tokens."""
+    if isinstance(obj, Mapping):
+        return {
+            str(k): ("<VOLATILE>" if str(k) in _VOLATILE_KEYS else normalize_volatile_fields(v))
+            for k, v in obj.items()
+        }
+    if isinstance(obj, list):
+        return [normalize_volatile_fields(item) for item in obj]
+    if isinstance(obj, tuple):
+        return [normalize_volatile_fields(item) for item in obj]
+    if isinstance(obj, str):
+        return _ULID_RE.sub("<ULID>", obj)
+    return obj
 
 
 def _resolve_bin_cmd(bin_cmd: Sequence[str] | str | None = None) -> list[str]:
@@ -245,8 +274,200 @@ def _verify_audit_db_rows(audit_db: Path) -> str | None:
     return None
 
 
+def _verify_anchor_row_hash(label: str, row: Any) -> str | None:
+    """Verify a single WORM anchor row contains hash fields and matches SHA-256."""
+    if not isinstance(row, Mapping):
+        return f"{label}: anchor row must be an object"
+    for field in _AUDIT_HASH_FIELDS:
+        if not isinstance(row.get(field), str):
+            return f"{label}: missing string field {field}"
+    expected_hash = row.get("entry_hash")
+    if not isinstance(expected_hash, str) or not _SHA256_RE.fullmatch(expected_hash):
+        return f"{label}: invalid entry_hash"
+    if _compute_entry_hash(row) != expected_hash:
+        return f"{label}: entry_hash mismatch"
+    return None
+
+
+def _verify_golden_vector(golden: Any) -> str | None:
+    """Verify golden_vector payload hash and canonical entry hash."""
+    if not isinstance(golden, Mapping):
+        return "fixture missing golden_vector object"
+    payload = golden.get("payload")
+    if not isinstance(payload, str):
+        return "golden_vector missing string payload"
+    payload_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    if golden.get("payload_hash") != payload_hash:
+        return "golden_vector payload_hash mismatch"
+    for field in _AUDIT_HASH_FIELDS:
+        if not isinstance(golden.get(field), str):
+            return f"golden_vector missing string field {field}"
+    if _compute_entry_hash(golden) != golden.get("expected_entry_hash"):
+        return "golden_vector expected_entry_hash mismatch"
+    return None
+
+
+def _verify_anchor_row_list(label: str, rows: Any, unwrap_tag: bool = False) -> str | None:
+    """Verify a non-empty list of anchor rows or tag_anchor entries."""
+    if not isinstance(rows, list) or not rows:
+        return f"fixture missing non-empty {label} list"
+    for idx, item in enumerate(rows):
+        if unwrap_tag:
+            if not isinstance(item, Mapping):
+                return f"{label}[{idx}] must be an object"
+            item_label = f"{label}[{item.get('tag', idx)}]"
+            row = item.get("anchor_row")
+        else:
+            item_label = f"{label}[{idx}]"
+            row = item
+        err = _verify_anchor_row_hash(item_label, row)
+        if err is not None:
+            return err
+    return None
+
+
+def _verify_worm_fixture_hashes(fixture: Mapping[str, Any]) -> str | None:
+    """Verify golden vector, genesis row, version_bumped rows, and tag anchors in fixture."""
+    gold_err = _verify_golden_vector(fixture.get("golden_vector"))
+    if gold_err is not None:
+        return gold_err
+    genesis = fixture.get("genesis_row")
+    if genesis is not None:
+        gen_err = _verify_anchor_row_hash("genesis_row", genesis)
+        if gen_err is not None:
+            return gen_err
+    bumped_err = _verify_anchor_row_list("version_bumped_rows", fixture.get("version_bumped_rows"))
+    if bumped_err is not None:
+        return bumped_err
+    return _verify_anchor_row_list("tag_anchors", fixture.get("tag_anchors"), unwrap_tag=True)
+
+
+def _collect_expected_anchor_rows(fixture: Mapping[str, Any]) -> list[tuple[str, Mapping[str, Any]]]:
+    """Collect labeled expected audit_log rows from fixture."""
+    items: list[tuple[str, Mapping[str, Any]]] = []
+    if isinstance(fixture.get("genesis_row"), Mapping):
+        items.append(("genesis_row", fixture["genesis_row"]))
+    for idx, row in enumerate(fixture.get("version_bumped_rows", [])):
+        if isinstance(row, Mapping):
+            items.append((f"version_bumped_rows[{idx}]", row))
+    for idx, entry in enumerate(fixture.get("tag_anchors", [])):
+        if isinstance(entry, Mapping) and isinstance(entry.get("anchor_row"), Mapping):
+            items.append((f"tag_anchors[{entry.get('tag', idx)}]", entry["anchor_row"]))
+    return items
+
+
+def _verify_live_anchor_rows(repo_audit_db: Path, fixture: Mapping[str, Any]) -> str | None:
+    """Verify fixture anchor rows exist verbatim in the live repo audit_log (read-only)."""
+    expected_items = _collect_expected_anchor_rows(fixture)
+    row_ids = sorted({item[1].get("id") for item in expected_items if isinstance(item[1].get("id"), int)})
+    if not row_ids:
+        return "fixture contains no integer anchor row ids"
+    placeholders = ",".join("?" for _ in row_ids)
+    sql = (
+        "SELECT id, timestamp, task_id, action, agent, verification_status, "
+        f"payload_hash, previous_hash, entry_hash FROM audit_log WHERE id IN ({placeholders})"
+    )
+    conn = sqlite3.connect(f"{repo_audit_db.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        live_by_id = {int(r["id"]): dict(r) for r in conn.execute(sql, row_ids).fetchall()}
+    except sqlite3.Error as exc:
+        return f"live audit.db read failed: {exc}"
+    finally:
+        conn.close()
+    for label, expected in expected_items:
+        row_id = expected.get("id")
+        if not isinstance(row_id, int) or row_id not in live_by_id:
+            return f"{label}: id={row_id!r} missing from live audit_log"
+        live = live_by_id[row_id]
+        for key, val in expected.items():
+            if live.get(key) != val:
+                return f"{label}: id={row_id} field {key} mismatch"
+    return None
+
+
+def _find_native_cli(repo_root: Path) -> Path | None:
+    """Locate bundled or release-built native stigmerig-cli executable."""
+    exe_name = "stigmerig-cli.exe" if os.name == "nt" else "stigmerig-cli"
+    candidates = (
+        repo_root / "src" / "stigmerig" / "_bin" / exe_name,
+        repo_root / "target" / "release" / exe_name,
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _run_audit_verify_root(
+    cmd: Sequence[str],
+    repo_root: Path,
+    env: Mapping[str, str],
+    label: str,
+) -> tuple[str | None, str | None]:
+    """Run audit verify --json and return (merkle_root, error)."""
+    proc = _run_cli(cmd, ["audit", "verify", "--json"], repo_root, env)
+    if proc.returncode != 0:
+        return None, f"{label} live audit verify exited {proc.returncode}: {proc.stderr.strip()[:200]}"
+    data, err = _parse_json_stdout(proc)
+    if err is not None or not isinstance(data, dict) or data.get("ok") is not True:
+        return None, err or f"{label} live audit verify ok={data!r}"
+    root = data.get("merkle_root")
+    if not isinstance(root, str) or not root:
+        return None, f"{label} live audit verify missing merkle_root"
+    return root, None
+
+
+def _verify_cross_engine_audit(repo_root: Path) -> str | None:
+    """Compare Python and native Rust audit verify --json merkle_root on live repo DB."""
+    py_env = _build_clean_env()
+    py_env.pop("STIGMERIG_BIN", None)
+    py_env["STIGMERIG_ENGINE"] = "python"
+    py_root, py_err = _run_audit_verify_root([sys.executable, "-m", "stigmerig"], repo_root, py_env, "python")
+    if py_err is not None:
+        return py_err
+    native_bin = _find_native_cli(repo_root)
+    if native_bin is None:
+        return None
+    rs_env = _build_clean_env()
+    rs_env.pop("STIGMERIG_BIN", None)
+    rs_env.pop("STIGMERIG_ENGINE", None)
+    rs_root, rs_err = _run_audit_verify_root([str(native_bin)], repo_root, rs_env, "rust")
+    if rs_err is not None:
+        return rs_err
+    if py_root != rs_root:
+        return f"cross-engine merkle_root mismatch py={py_root!r} rs={rs_root!r}"
+    return None
+
+
+def _verify_worm_tag_anchors() -> str | None:
+    """Verify v1.0.0 WORM tag anchors fixture and live repo ledger when present."""
+    repo_root = Path(__file__).resolve().parents[2]
+    fixture_path = repo_root / "tests" / "fixtures" / "worm_tag_anchors_v100.json"
+    if not fixture_path.is_file():
+        return None
+    try:
+        from stigmerig.safe_io import read_regular_nonlink_json
+
+        fixture = read_regular_nonlink_json(fixture_path)
+    except (OSError, ValueError) as exc:
+        return f"failed to read worm_tag_anchors_v100.json: {exc}"
+    if not isinstance(fixture, Mapping):
+        return "worm_tag_anchors_v100.json root must be an object"
+    hash_err = _verify_worm_fixture_hashes(fixture)
+    if hash_err is not None:
+        return hash_err
+    repo_audit_db = repo_root / ".stigmerig" / "audit.db"
+    if not repo_audit_db.is_file():
+        return None
+    live_err = _verify_live_anchor_rows(repo_audit_db, fixture)
+    if live_err is not None:
+        return live_err
+    return _verify_cross_engine_audit(repo_root)
+
+
 def _check_audit_hash_golden_vectors(cwd: Path) -> str | None:
-    """Case 7: verify fixed golden vector formula and real temp-rig audit.db rows."""
+    """Case 7: verify golden vector formula, temp-rig audit.db, and v1.0.0 tag anchors."""
     payload = "{}"
     payload_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()
     vector = {
@@ -268,7 +489,10 @@ def _check_audit_hash_golden_vectors(cwd: Path) -> str | None:
     )
     if first != hashlib.sha256(raw_expected.encode("utf-8")).hexdigest():
         return "golden vector canonical preimage mismatch"
-    return _verify_audit_db_rows(cwd / ".stigmerig" / "audit.db")
+    temp_err = _verify_audit_db_rows(cwd / ".stigmerig" / "audit.db")
+    if temp_err is not None:
+        return temp_err
+    return _verify_worm_tag_anchors()
 
 
 def run_conformance(bin_cmd: Sequence[str] | None = None) -> dict[str, Any]:
@@ -301,229 +525,12 @@ def run_conformance(bin_cmd: Sequence[str] | None = None) -> dict[str, Any]:
     return {"ok": len(failures) == 0, "cases_passed": passed, "failures": failures}
 
 
-def _compare_help_pair(py_cmd: Sequence[str], target_cmd: Sequence[str], cwd: Path, env: Mapping[str, str]) -> str | None:
-    py_proc = _run_cli(py_cmd, ["--help"], cwd, env)
-    tg_proc = _run_cli(target_cmd, ["--help"], cwd, env)
-    if py_proc.returncode != 0 or tg_proc.returncode != 0:
-        return f"--help rc mismatch py={py_proc.returncode} target={tg_proc.returncode}"
-    for label, text in (("python", py_proc.stdout or ""), ("target", tg_proc.stdout or "")):
-        low = text.lower()
-        if "task" not in low or "audit" not in low:
-            return f"{label} --help missing 'task' or 'audit'"
-    return None
-
-
-def _compare_audit_verify_step(
-    py_proc: subprocess.CompletedProcess[str],
-    tg_proc: subprocess.CompletedProcess[str],
-) -> str | None:
-    py_data, py_err = _parse_json_stdout(py_proc)
-    tg_data, tg_err = _parse_json_stdout(tg_proc)
-    if py_err or tg_err or not isinstance(py_data, dict) or not isinstance(tg_data, dict):
-        return py_err or tg_err or "audit verify JSON must be object"
-    if py_data.get("ok") != tg_data.get("ok") or py_data.get("entries") != tg_data.get("entries"):
-        return f"audit verify mismatch py={py_data} target={tg_data}"
-    if py_data.get("message") != tg_data.get("message"):
-        return f"audit verify message mismatch py={py_data.get('message')!r} target={tg_data.get('message')!r}"
-    return None
-
-
-def _compare_guide_step(
-    py_proc: subprocess.CompletedProcess[str],
-    tg_proc: subprocess.CompletedProcess[str],
-) -> str | None:
-    py_data, py_err = _parse_json_stdout(py_proc)
-    tg_data, tg_err = _parse_json_stdout(tg_proc)
-    if py_err or tg_err or not isinstance(py_data, dict) or not isinstance(tg_data, dict):
-        return py_err or tg_err or "guide JSON must be object"
-    if py_data.get("ok") != tg_data.get("ok") or py_data.get("tier") != tg_data.get("tier"):
-        return f"guide ok/tier mismatch py={py_data.get('tier')!r} target={tg_data.get('tier')!r}"
-    policy = tg_data.get("policy")
-    if not isinstance(policy, dict) or not isinstance(policy.get("high_friction_globs"), list):
-        return "target guide missing policy.high_friction_globs list"
-    if policy.get("capabilities") != py_data.get("policy", {}).get("capabilities"):
-        return "guide policy.capabilities mismatch"
-    return None
-
-
-def _compare_slice_step(
-    label: str,
-    args: Sequence[str],
-    pair: tuple[Sequence[str], Sequence[str]],
-    rigs: tuple[Path, Path],
-    env: Mapping[str, str],
-) -> str | None:
-    py_cmd, tg_cmd = pair
-    py_rig, tg_rig = rigs
-    py_proc = _run_cli(py_cmd, ["--rig-dir", str(py_rig), *args], py_rig.parent, env)
-    tg_proc = _run_cli(tg_cmd, ["--rig-dir", str(tg_rig), *args], tg_rig.parent, env)
-    if py_proc.returncode != tg_proc.returncode:
-        return f"{label} rc mismatch py={py_proc.returncode} target={tg_proc.returncode}"
-    if label == "audit_verify_json":
-        return _compare_audit_verify_step(py_proc, tg_proc)
-    if label == "guide_json":
-        return _compare_guide_step(py_proc, tg_proc)
-    diff = compare_command_outputs(py_proc, tg_proc, py_rig_path=str(py_rig), rust_rig_path=str(tg_rig))
-    return None if diff["match"] else f"{label} output mismatch: {diff['diffs'][:3]}"
-
-
-def _seed_shadow_scan_fixtures(seed_dir: Path, env: Mapping[str, str]) -> str | None:
-    """Seed linear-only traps, dummy secret file, clean Python, and Go-only edit subtree."""
-    traps_payload = {
-        "schema_version": 1,
-        "traps": [{
-            "id": "TRAP-LIN-001",
-            "title": "Forbid legacy bad call",
-            "domain": "go",
-            "forbidden": "LEGACY_BAD_CALL",
-            "remediation": "Replace LEGACY_BAD_CALL with safe_call helper",
-            "trigger_pattern": r"\bLEGACY_BAD_CALL\b",
-            "target_globs": ["*.go"],
-            "match_mode": "line",
-            "status": "promoted",
-        }],
-    }
-    (seed_dir / ".stigmerig" / "traps.json").write_text(json.dumps(traps_payload), encoding="utf-8")
-    (seed_dir / "clean.py").write_text("def ok_fn(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
-    go_dir = seed_dir / "go_pkg"
-    go_dir.mkdir(exist_ok=True)
-    go_file = go_dir / "sample.go"
-    go_file.write_text("package go_pkg\n\nfunc Ok(a int) int {\n\tif a > 0 {\n\t\treturn a\n\t}\n\treturn 0\n}\n", encoding="utf-8")
-    sec_dir = seed_dir / "secrets_fix"
-    sec_dir.mkdir(exist_ok=True)
-    (sec_dir / "note.txt").write_text("token = 'dummy_placeholder_not_a_real_secret'\n", encoding="utf-8")
-    for git_args in (
-        ["init", "-q"],
-        ["config", "user.email", "shadow@stigmerig.local"],
-        ["config", "user.name", "Shadow Runner"],
-        ["add", "clean.py", "go_pkg/sample.go", "secrets_fix/note.txt"],
-        ["commit", "-q", "-m", "seed"],
-    ):
-        proc = subprocess.run(["git", *git_args], cwd=str(seed_dir), env=env, capture_output=True, text=True, check=False)
-        if proc.returncode != 0:
-            return f"git {git_args[0]} failed: {proc.stderr.strip()[:160]}"
-    return None
-
-
-def _copy_scan_fixtures_to_clone(seed_dir: Path, clone_root: Path) -> None:
-    """Copy seeded git repo and linear traps.json into an isolated shadow clone."""
-    import shutil
-
-    for name in (".git", "clean.py", "go_pkg", "secrets_fix"):
-        src = seed_dir / name
-        dst = clone_root / name
-        if src.is_dir():
-            shutil.copytree(src, dst)
-        elif src.is_file():
-            shutil.copy2(src, dst)
-    traps_src = seed_dir / ".stigmerig" / "traps.json"
-    if traps_src.is_file():
-        shutil.copy2(traps_src, clone_root / ".stigmerig" / "traps.json")
-
-
-def _compare_scan_slice_step(
-    label: str,
-    args: Sequence[str],
-    pair: tuple[Sequence[str], Sequence[str]],
-    rigs: tuple[Path, Path],
-    env: Mapping[str, str],
-) -> str | None:
-    py_cmd, tg_cmd = pair
-    py_rig, tg_rig = rigs
-    py_proc = _run_cli(py_cmd, ["--rig-dir", str(py_rig), *args], py_rig.parent, env)
-    tg_proc = _run_cli(tg_cmd, ["--rig-dir", str(tg_rig), *args], tg_rig.parent, env)
-    if py_proc.returncode != tg_proc.returncode:
-        return f"{label} rc mismatch py={py_proc.returncode} target={tg_proc.returncode}"
-    diff = compare_command_outputs(py_proc, tg_proc, py_rig_path=str(py_rig.parent), rust_rig_path=str(tg_rig.parent))
-    if diff["match"]:
-        return None
-    if label == "traps_scan_json":
-        try:
-            py_j = json.loads(py_proc.stdout or "{}")
-            tg_j = json.loads(tg_proc.stdout or "{}")
-            keys = ("ok", "active_traps", "scanned_files", "violations")
-            if all(py_j.get(k) == tg_j.get(k) for k in keys):
-                return None
-        except json.JSONDecodeError as exc:
-            return f"{label} invalid JSON: {exc}"
-    return f"{label} output mismatch: {diff['diffs'][:3]}"
-
-
-def _dirty_go_files_for_gate(py_rig: Path, tg_rig: Path) -> None:
-    for clone_root in (py_rig.parent, tg_rig.parent):
-        go_f = clone_root / "go_pkg" / "sample.go"
-        go_f.write_text(go_f.read_text(encoding="utf-8") + "// modified for gate changed\n", encoding="utf-8")
-
-
-def run_shadow_conformance(bin_cmd: Sequence[str] | str | None = None) -> dict[str, Any]:
-    """Run v0.19.0 + v0.20.0 native slice parity checks against isolated snapshot clones."""
-    from stigmerig.engine_shadow import clone_rig_snapshot
-
-    py_cmd = [sys.executable, "-m", "stigmerig"]
-    tg_cmd = _resolve_bin_cmd(bin_cmd)
-    env = _build_clean_env()
-    env.pop("STIGMERIG_ENGINE", None)
-    failures: list[dict[str, str]] = []
-    passed = 0
-    with tempfile.TemporaryDirectory(prefix="stigmerig-shadow-conf-") as tmp:
-        root = Path(tmp)
-        seed_dir = root / "seed"
-        seed_dir.mkdir()
-        init_err = _run_ok_steps(
-            py_cmd,
-            seed_dir,
-            env,
-            [
-                ("seed_init", ["init"]),
-                ("seed_task", ["task", "create", "--id", "TSK-SHD-001", "--title", "Shadow parity task"]),
-            ],
-        )
-        if init_err is not None:
-            return {"ok": False, "cases_passed": 0, "failures": [{"case": "seed", "reason": init_err}]}
-        fixture_err = _seed_shadow_scan_fixtures(seed_dir, env)
-        if fixture_err is not None:
-            return {"ok": False, "cases_passed": 0, "failures": [{"case": "seed_scan", "reason": fixture_err}]}
-        py_rig = clone_rig_snapshot(seed_dir / ".stigmerig", root / "py" / ".stigmerig")
-        tg_rig = clone_rig_snapshot(seed_dir / ".stigmerig", root / "tg" / ".stigmerig")
-        _copy_scan_fixtures_to_clone(seed_dir, py_rig.parent)
-        _copy_scan_fixtures_to_clone(seed_dir, tg_rig.parent)
-        cases: list[tuple[str, Sequence[str] | None, bool]] = [
-            ("help", None, False),
-            ("guide_json", ["guide", "--json"], False),
-            ("refocus_no_git", ["refocus", "--no-git"], False),
-            ("task_list_json", ["task", "list", "--json"], False),
-            ("task_get", ["task", "get", "--id", "TSK-SHD-001"], False),
-            ("task_claim_json", ["task", "claim", "--id", "TSK-SHD-001", "--agent", "builder/agent-a", "--json"], False),
-            ("task_review", ["task", "review", "--id", "TSK-SHD-001", "--agent", "builder/agent-a", "--summary", "Ready"], False),
-            ("audit_verify_json", ["audit", "verify", "--json"], False),
-            ("traps_scan_json", ["traps", "scan", "--root", "go_pkg", "--json"], True),
-            ("secrets_scan_entropy_json", ["secrets", "scan", "--paths", "secrets_fix/note.txt", "--entropy", "--json"], True),
-            ("health_scan_json", ["health", "scan", "--root", "go_pkg", "--json"], True),
-            ("gate_changed_json", ["gate", "--changed", "--json"], True),
-        ]
-        for name, argv, is_scan in cases:
-            if name == "gate_changed_json":
-                _dirty_go_files_for_gate(py_rig, tg_rig)
-            if argv is None:
-                err = _compare_help_pair(py_cmd, tg_cmd, py_rig.parent, env)
-            elif is_scan:
-                err = _compare_scan_slice_step(name, argv, (py_cmd, tg_cmd), (py_rig, tg_rig), env)
-            else:
-                err = _compare_slice_step(name, argv, (py_cmd, tg_cmd), (py_rig, tg_rig), env)
-            if err is None:
-                passed += 1
-            else:
-                failures.append({"case": name, "reason": err})
-    return {"ok": len(failures) == 0, "cases_passed": passed, "failures": failures}
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint emitting conformance JSON and exit code 0 iff ok."""
     parser = argparse.ArgumentParser(description="StigmeRig black-box CLI conformance runner")
     parser.add_argument("--bin", dest="bin_cmd", default=None, help="Target stigmerig binary or command")
-    parser.add_argument("--shadow", action="store_true", help="Run isolated v0.19.0 native slice shadow parity")
     args = parser.parse_args(argv)
-    result = run_shadow_conformance(bin_cmd=args.bin_cmd) if args.shadow else run_conformance(bin_cmd=args.bin_cmd)
+    result = run_conformance(bin_cmd=args.bin_cmd)
     sys.stdout.write(json.dumps(result, indent=2) + "\n")
     return 0 if result["ok"] else 1
 

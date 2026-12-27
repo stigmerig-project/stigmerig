@@ -114,6 +114,25 @@ fn parse_usize_flag(iter: &mut std::vec::IntoIter<String>, flag: &str) -> Result
         .map_err(|_| format!("invalid {flag}: {raw}"))
 }
 
+fn validate_rig_dir_str(flag: &str, raw: &str) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() || raw.chars().any(char::is_control) {
+        return Err(format!(
+            "{flag} must not be empty, whitespace, or contain control characters"
+        ));
+    }
+    Ok(PathBuf::from(raw))
+}
+
+fn resolve_env_rig_dir() -> Result<PathBuf, String> {
+    match std::env::var("STIGMERIG_ROOT") {
+        Ok(val) => validate_rig_dir_str("STIGMERIG_ROOT", &val),
+        Err(std::env::VarError::NotPresent) => Ok(PathBuf::from(".stigmerig")),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("STIGMERIG_ROOT contains invalid UTF-8".to_string())
+        }
+    }
+}
+
 /// Parse command-line arguments from an iterator of strings (excluding argv[0]).
 ///
 /// # Errors
@@ -122,21 +141,25 @@ pub fn parse_args<I>(args: I) -> Result<ParsedArgs, String>
 where
     I: IntoIterator<Item = String>,
 {
-    let mut rig_dir = std::env::var_os("STIGMERIG_ROOT")
-        .filter(|v| !v.is_empty())
-        .map_or_else(|| PathBuf::from(".stigmerig"), PathBuf::from);
+    let mut explicit_rig: Option<PathBuf> = None;
     let mut rest = Vec::new();
     let mut it = args.into_iter().collect::<Vec<_>>().into_iter();
     while let Some(arg) = it.next() {
         if arg == "--rig-dir" {
-            rig_dir = PathBuf::from(next_val(&mut it, "--rig-dir")?);
+            let val = next_val(&mut it, "--rig-dir")?;
+            explicit_rig = Some(validate_rig_dir_str("--rig-dir", &val)?);
         } else if let Some(val) = arg.strip_prefix("--rig-dir=") {
-            rig_dir = PathBuf::from(val);
+            explicit_rig = Some(validate_rig_dir_str("--rig-dir", val)?);
         } else {
             rest.push(arg);
         }
     }
     let command = parse_command(rest)?;
+    let rig_dir = match explicit_rig {
+        Some(path) => path,
+        None if matches!(command, Command::Help) => PathBuf::from(".stigmerig"),
+        None => resolve_env_rig_dir()?,
+    };
     Ok(ParsedArgs { rig_dir, command })
 }
 
@@ -362,4 +385,19 @@ fn parse_gate(args: Vec<String>) -> Result<Command, String> {
         return Err("native gate requires --changed".to_string());
     }
     Ok(Command::GateChanged(opts))
+}
+
+#[cfg(test)]
+mod env_tests {
+    use super::{parse_args, validate_rig_dir_str};
+
+    #[test]
+    fn rejects_empty_whitespace_and_control_rig_dirs() {
+        for bad in ["", " \t\n ", "a\0b", "bad\npath"] {
+            assert!(validate_rig_dir_str("STIGMERIG_ROOT", bad).is_err());
+            let parsed = parse_args(["--rig-dir".to_string(), bad.to_string(), "task".to_string(), "list".to_string()]);
+            assert!(parsed.is_err());
+        }
+        assert!(validate_rig_dir_str("STIGMERIG_ROOT", ".stigmerig").is_ok());
+    }
 }

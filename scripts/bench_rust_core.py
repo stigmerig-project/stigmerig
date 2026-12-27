@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import shlex
+import shutil
 import statistics
 import subprocess
 import sys
@@ -15,10 +16,12 @@ import tempfile
 import time
 from typing import Any, Sequence
 
-TASK_LIST_P50_LIMIT_MS = 45.0
+TASK_LIST_P50_LIMIT_MS = 25.0
 TASK_LIST_P95_LIMIT_MS = 60.0
 HELP_P50_LIMIT_MS = 20.0
-GATE_P50_LIMIT_MS = 45.0
+GUIDE_P50_LIMIT_MS = 20.0
+REFOCUS_P50_LIMIT_MS = 25.0
+GATE_P50_LIMIT_MS = 35.0
 GATE_P95_LIMIT_MS = 60.0
 REDOS_LIMIT_MS = 5.0
 
@@ -56,32 +59,45 @@ def summarize_samples(values: Sequence[float]) -> dict[str, float]:
     }
 
 
+def _p95_within(summary: dict[str, float], limit_ms: float) -> bool:
+    return (
+        summary["p95_nearest_ms"] <= limit_ms
+        and summary["p95_linear_ms"] <= limit_ms
+    )
+
+
 def evaluate_hard_gate(
     wall_summary: dict[str, float],
     help_summary: dict[str, float],
     gate_summary: dict[str, float] | None = None,
     redos_timings_ms: dict[str, float] | None = None,
+    guide_summary: dict[str, float] | None = None,
+    refocus_summary: dict[str, float] | None = None,
 ) -> dict[str, bool]:
-    """Evaluate v0.19.0 and v0.20.0 release latency thresholds."""
+    """Evaluate v1.0.0 GA release latency thresholds and legacy keys."""
     p50_ok = wall_summary["p50_ms"] <= TASK_LIST_P50_LIMIT_MS
-    p95_ok = (
-        wall_summary["p95_nearest_ms"] <= TASK_LIST_P95_LIMIT_MS
-        and wall_summary["p95_linear_ms"] <= TASK_LIST_P95_LIMIT_MS
-    )
+    p95_ok = _p95_within(wall_summary, TASK_LIST_P95_LIMIT_MS)
     help_ok = help_summary["p50_ms"] <= HELP_P50_LIMIT_MS
     out: dict[str, bool] = {
-        "task_list_p50_le_45ms": p50_ok,
+        "task_list_p50_le_25ms": p50_ok,
+        "task_list_p50_le_45ms": wall_summary["p50_ms"] <= 45.0,
         "task_list_p95_le_60ms": p95_ok,
         "help_p50_le_20ms": help_ok,
     }
     overall = p50_ok and p95_ok and help_ok
+    if guide_summary is not None:
+        guide_ok = guide_summary["p50_ms"] <= GUIDE_P50_LIMIT_MS
+        out["guide_p50_le_20ms"] = guide_ok
+        overall = overall and guide_ok
+    if refocus_summary is not None:
+        refocus_ok = refocus_summary["p50_ms"] <= REFOCUS_P50_LIMIT_MS
+        out["refocus_p50_le_25ms"] = refocus_ok
+        overall = overall and refocus_ok
     if gate_summary is not None:
         g_p50 = gate_summary["p50_ms"] <= GATE_P50_LIMIT_MS
-        g_p95 = (
-            gate_summary["p95_nearest_ms"] <= GATE_P95_LIMIT_MS
-            and gate_summary["p95_linear_ms"] <= GATE_P95_LIMIT_MS
-        )
-        out["gate_changed_p50_le_45ms"] = g_p50
+        g_p95 = _p95_within(gate_summary, GATE_P95_LIMIT_MS)
+        out["gate_changed_p50_le_35ms"] = g_p50
+        out["gate_changed_p50_le_45ms"] = gate_summary["p50_ms"] <= 45.0
         out["gate_changed_p95_le_60ms"] = g_p95
         overall = overall and g_p50 and g_p95
     if redos_timings_ms is not None:
@@ -154,6 +170,26 @@ def _measure_redos_fixtures(bin_cmd: Sequence[str], base_env: dict[str, str]) ->
     return timings
 
 
+def _resolve_default_bin() -> list[str]:
+    """Auto-resolve stigmerig-cli from release, wheel, STIGMERIG_BIN, or PATH."""
+    repo_root = Path(__file__).resolve().parents[1]
+    exe_names = ("stigmerig-cli.exe", "stigmerig-cli") if os.name == "nt" else ("stigmerig-cli", "stigmerig-cli.exe")
+    candidates: list[Path] = [
+        *(repo_root / "target" / "release" / name for name in exe_names),
+        *(repo_root / "src" / "stigmerig" / "_bin" / name for name in exe_names),
+    ]
+    env_bin = os.environ.get("STIGMERIG_BIN", "").strip()
+    if env_bin:
+        candidates.append(Path(env_bin))
+    for candidate in candidates:
+        if candidate.is_file():
+            return [str(candidate)]
+    found = shutil.which("stigmerig-cli")
+    if found:
+        return [found]
+    raise FileNotFoundError("Could not locate stigmerig-cli; pass --bin or set STIGMERIG_BIN")
+
+
 def _resolve_cmd(raw: str) -> list[str]:
     text = raw.strip()
     if Path(text).is_file():
@@ -209,13 +245,27 @@ def _summarize_phases(wall_ms: Sequence[float], timings: Sequence[dict[str, floa
     return out
 
 
+def _build_spawn_decomposition(phases: dict[str, Any]) -> dict[str, Any]:
+    """Log OS spawn overhead and in-process startup parse separately."""
+    out: dict[str, Any] = {}
+    if "os_spawn_overhead" in phases:
+        out["os_spawn_overhead"] = phases["os_spawn_overhead"]
+    if "startup_parse" in phases:
+        out["in_process_parse"] = phases["startup_parse"]
+    return out
+
+
 def _run_benchmark(bin_cmd: Sequence[str], rig_dir: Path, runs: int, warmup: int) -> dict[str, Any]:
     base_env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "STIGMERIG_TIMING")}
     list_env = dict(base_env, STIGMERIG_TIMING="1")
-    list_cmd = [*bin_cmd, "--rig-dir", str(rig_dir), "task", "list", "--json"]
     help_cmd = [*bin_cmd, "--help"]
-    wall_ms, timings = _measure_cmd(list_cmd, runs, warmup, list_env)
+    guide_cmd = [*bin_cmd, "--rig-dir", str(rig_dir), "guide", "--tier", "L1"]
+    refocus_cmd = [*bin_cmd, "--rig-dir", str(rig_dir), "refocus", "--no-git"]
+    list_cmd = [*bin_cmd, "--rig-dir", str(rig_dir), "task", "list", "--json"]
     help_ms, _ = _measure_cmd(help_cmd, runs, warmup, base_env)
+    guide_ms, _ = _measure_cmd(guide_cmd, runs, warmup, base_env)
+    refocus_ms, _ = _measure_cmd(refocus_cmd, runs, warmup, base_env)
+    wall_ms, timings = _measure_cmd(list_cmd, runs, warmup, list_env)
     with tempfile.TemporaryDirectory(prefix="stigmerig-gate-bench-") as gate_tmp:
         gate_rig = _seed_gate_fixture_repo(Path(gate_tmp))
         gate_cmd = [*bin_cmd, "--rig-dir", str(gate_rig), "gate", "--changed", "--json"]
@@ -223,8 +273,18 @@ def _run_benchmark(bin_cmd: Sequence[str], rig_dir: Path, runs: int, warmup: int
     redos_ms = _measure_redos_fixtures(bin_cmd, base_env)
     wall_summary = summarize_samples(wall_ms)
     help_summary = summarize_samples(help_ms)
+    guide_summary = summarize_samples(guide_ms)
+    refocus_summary = summarize_samples(refocus_ms)
     gate_summary = summarize_samples(gate_ms)
-    gate = evaluate_hard_gate(wall_summary, help_summary, gate_summary, redos_ms)
+    phases = _summarize_phases(wall_ms, timings)
+    gate = evaluate_hard_gate(
+        wall_summary,
+        help_summary,
+        gate_summary,
+        redos_ms,
+        guide_summary,
+        refocus_summary,
+    )
     return {
         "evaluated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "runs": runs,
@@ -232,22 +292,25 @@ def _run_benchmark(bin_cmd: Sequence[str], rig_dir: Path, runs: int, warmup: int
         "hard_gate": gate,
         "task_list_wall": wall_summary,
         "help_wall": help_summary,
+        "guide_wall": guide_summary,
+        "refocus_wall": refocus_summary,
         "gate_changed_warm_wall": gate_summary,
         "redos_fixture_ms": redos_ms,
-        "phases": _summarize_phases(wall_ms, timings),
+        "phases": phases,
+        "spawn_decomposition": _build_spawn_decomposition(phases),
     }
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for cold-process Rust CLI latency benchmarks."""
     parser = argparse.ArgumentParser(description="StigmeRig Rust core latency benchmark harness")
-    parser.add_argument("--bin", dest="bin_path", required=True, help="Path or command for stigmerig-cli")
+    parser.add_argument("--bin", dest="bin_path", default=None, help="Optional path or command for stigmerig-cli")
     parser.add_argument("--rig-dir", dest="rig_dir", default=None, help="Optional existing WAL .stigmerig directory")
     parser.add_argument("--runs", type=int, default=30, help="Measured cold-process runs (default 30)")
     parser.add_argument("--warmup", type=int, default=3, help="Discarded warmup runs (default 3)")
     parser.add_argument("--out-json", dest="out_json", default=None, help="Optional output JSON report path")
     args = parser.parse_args(argv)
-    bin_cmd = _resolve_cmd(args.bin_path)
+    bin_cmd = _resolve_cmd(args.bin_path) if args.bin_path else _resolve_default_bin()
     if args.rig_dir:
         report = _run_benchmark(bin_cmd, Path(args.rig_dir), args.runs, args.warmup)
     else:
@@ -257,7 +320,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             report = _run_benchmark(bin_cmd, rig_dir, args.runs, args.warmup)
     text = json.dumps(report, indent=2) + "\n"
     if args.out_json:
-        Path(args.out_json).write_text(text, encoding="utf-8")
+        out_path = Path(args.out_json)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(text, encoding="utf-8")
     sys.stdout.write(text)
     return 0 if report["hard_gate"]["overall_pass"] else 1
 

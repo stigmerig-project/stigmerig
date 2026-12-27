@@ -3,6 +3,34 @@
 All notable public changes to StigmeRig are documented in this file.
 This project uses Semantic Versioning and keeps zero runtime dependencies (`dependencies = []`).
 
+## [1.0.0] - Unreleased (Pre-Tag Human-Hold)
+
+### Added
+
+- **Frozen SemVer 1.0 Contracts (`docs/CONTRACTS_V1.md`):** Locked SQLite WAL storage (six tables, seven queue indexes, four WORM triggers, `PRAGMA user_version = 0`), stdio JSON-RPC 2.0 MCP (`41` full tools, `4` compact routers), `24` CLI commands, exit codes, and `sdist`/`cargo` source-build policy.
+- **Rust Queue Schema Parity (`crates/stigmerig-store/src/schema.rs`):** Added `task_usage`, `escalation_precedents`, and all seven queue indexes to match Python schema DDL exactly.
+- **Cargo Version Parity Check (`versioning.py`, `doctor.py`):** Added `Cargo.toml` workspace version validation and `cargo_version_parity` reporting under `doctor --release-check`.
+- **Bounded Live WORM Certification (`evidence/v100/WORM_CERTIFICATION_V100.md`, `tests/fixtures/worm_tag_anchors_v100.json`):** Certified live `.stigmerig/audit.db` from `2026-11-13T20:06:17Z` (`EPC-DOGFOOD-01`) through HEAD (`1,257` certified rows at P4-T4, Merkle `bd4e7053...`; `1,267` intact rows at P5, Merkle `ee1b9551...`) with `20` real release tag anchors (`12` `version_bumped`, `8` nearest preceding rows), golden vector `TSK-GOLD-001`, and parent workspace `.stigmerig/audit.db` excluded.
+- **Calibrated GA Latency Gates & Pre-Tag Notes (`scripts/bench_rust_core.py`, `docs/RELEASE_NOTES_V100.md`):** Added Decision 4 Option 1 five-command gates (`--help` and `guide --tier L1` `<= 20 ms` p50 with separate `os_spawn_overhead` and `in_process_parse` logging) and updated [docs/ROADMAP_V1.md](docs/ROADMAP_V1.md).
+
+### Changed
+
+- **Rust Default Dispatch Cutover (`engine_router.py`, `conformance.py`):** Flipped default `STIGMERIG_ENGINE` to `rust` with instant `python` rollback. Setting `STIGMERIG_ENGINE=shadow` now returns `INVALID_ENGINE` (exit `2`). Retained `dispatch_rust_or_shadow` alias, solo `--help` Python fallback warning, and `RUST_BIN_MISSING` exit-`2` remediation. Slimmed `conformance.py` (`safe_io`) to `7` black-box cases plus golden vectors.
+- **Packaging & Human-Hold Boundary:** Kept `pyproject.toml`, `Cargo.toml`, `src/stigmerig/__init__.py`, `README.md`, and `packaging/pyproject-pure.toml` at `0.23.0` (`Development Status :: 4 - Beta`, `dependencies = []`) awaiting explicit human sign-off for the `v1.0.0` bump, tag, plan archive, and post-push Linux/macOS `wheels.yml` run.
+
+### Removed
+
+- **Retired Transition Shims (`-510` deleted LOC, `-441` net LOC in `29592c3`):** Deleted `src/stigmerig/engine_shadow.py` (`195` LOC), `src/stigmerig/rust_maint.py` (`110` LOC), and four retired test files (`tests/test_engine_shadow.py`, `tests/test_conformance_shadow.py`, `tests/test_conformance_scan_shadow.py`, `tests/test_rust_maint.py`; `205` LOC) with whole-file retirement waivers recorded in `evidence/v100/`.
+
+### Fixed
+
+- **Non-Git `gate.rs` Parity (`crates/stigmerig-scan/src/gate.rs`):** Returned a clean empty report when running `gate --changed` outside a git repository.
+- **`STIGMERIG_ROOT` Validation (`crates/stigmerig-cli/src/args.rs`):** Rejected empty, whitespace-only, control-character, and invalid UTF-8 `STIGMERIG_ROOT` and `--rig-dir` values while allowing `--help` without env failure.
+
+### Verification
+
+- **Phase 5 Windows Exit Gates (`evidence/v100/GA_SCORECARD_CHECKLIST_V100.md`):** `55/55` Rust release tests (`clippy` `0` warnings), `2,326` pytest passed (`11` skipped, `0` failed; after `1` `0.0222 ms` jitter rerun), chaos `10,050` transitions + `105` kills (`0` undetected torn, `122.36 s`), `7/7` Rust + `7/7` Python conformance, MCP `p50=0.489 ms` / `p95=0.682 ms`, `--help` `16.017 ms`, `guide` `15.858 ms`, `refocus` `22.340 ms`, `task list` `21.741 ms`, warm `gate --changed` `28.527 ms` (`16.184 ms` OS spawn floor, `0.057 ms` parse), `0` cycles / traps / secrets, `0` runtime `Requires-Dist`, and `doctor --release-check` `ok: true`.
+
 ## [0.23.0] - 2026-12-26
 
 ### Added

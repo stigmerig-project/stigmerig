@@ -64,6 +64,7 @@ def test_release_check_reads_pyproject_once_and_overlaps_gh_devnull(
         "expired_leases",
         "gh_auth",
         "skill_stamp_drift",
+        "cargo_version_parity",
     ]
     assert pyproject_reads == 1, f"Expected 1 pyproject.toml read, got {pyproject_reads}"
     assert local_saw_gh_started is True

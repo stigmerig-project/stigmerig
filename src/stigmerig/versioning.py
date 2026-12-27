@@ -483,8 +483,13 @@ def _update_multiline_quote(body: str, active: Optional[str]) -> Optional[str]:
     return active
 
 
+def _normalize_toml_table(name: str) -> str:
+    return ".".join(part.strip() for part in name.split("."))
+
+
 def _scan_toml_matches(lines: Sequence[str], table: str, key: str) -> tuple[list[tuple[int, re.Match[str], str]], Optional[str]]:
     in_table, seen_table, ml_quote = False, 0, None
+    target_table = _normalize_toml_table(table)
     hits: list[tuple[int, re.Match[str], str]] = []
     key_re = re.compile(rf'^(\s*{re.escape(key)}\s*=\s*)(["\'])([^"\']+)\2(.*)$')
     for idx, raw_line in enumerate(lines):
@@ -495,7 +500,7 @@ def _scan_toml_matches(lines: Sequence[str], table: str, key: str) -> tuple[list
         hm = _TOML_HEADER_RE.match(body)
         if hm:
             is_array = body.lstrip().startswith("[[")
-            in_table = (not is_array) and (hm.group(1).strip() == table)
+            in_table = (not is_array) and (_normalize_toml_table(hm.group(1)) == target_table)
             if in_table:
                 seen_table += 1
             continue
@@ -637,7 +642,11 @@ def _autodetect_targets(ws_root: Path) -> tuple[list[VersionTarget], list[str]]:
     cargo = ws_root / "Cargo.toml"
     if cargo.is_file():
         _, ctext = _read_safe_text(ws_root, "Cargo.toml")
-        if re.search(r"(?m)^\s*version\.workspace\s*=\s*true\b", ctext):
+        ws_target = VersionTarget("Cargo.toml", "toml", table="workspace.package", key="version")
+        _, ws_err = _extract_toml(ctext, ws_target)
+        if ws_err is None:
+            targets.append(ws_target)
+        elif re.search(r"(?m)^\s*version\.workspace\s*=\s*true\b", ctext):
             warnings.append("Skipped Cargo.toml: version.workspace = true")
         else:
             targets.append(VersionTarget("Cargo.toml", "toml", table="package", key="version"))

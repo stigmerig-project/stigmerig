@@ -1330,6 +1330,40 @@ def _check_release_readme_pin(repo_root: Path, pyproj_txt: Any = _RELEASE_UNSET)
     return {"id": "readme_pin_parity", "status": "ok", "detail": f"pins={pins or ['none']}"}
 
 
+def _extract_toml_key_safe(text: Optional[str], path: str, table: str, key: str = "version") -> str:
+    from stigmerig.versioning import VersionTarget, _extract_toml
+
+    if not text:
+        return ""
+    vals, err = _extract_toml(text, VersionTarget(path, "toml", table=table, key=key))
+    if err is None and vals:
+        return vals[0]
+    return ""
+
+
+def _check_release_cargo_version(repo_root: Path, pyproj_txt: Any = _RELEASE_UNSET) -> Dict[str, str]:
+    import re
+
+    cargo_txt = _read_release_text_safe(repo_root / "Cargo.toml")
+    if cargo_txt is None:
+        return {"id": "cargo_version_parity", "status": "warn", "detail": "Cargo.toml absent or unsafe"}
+    cargo_ver = (
+        _extract_toml_key_safe(cargo_txt, "Cargo.toml", "workspace.package")
+        or _extract_toml_key_safe(cargo_txt, "Cargo.toml", "package")
+    )
+    if not cargo_ver:
+        if re.search(r"(?m)^\s*version\.workspace\s*=\s*true\b", cargo_txt):
+            return {"id": "cargo_version_parity", "status": "warn", "detail": "Cargo.toml uses version.workspace = true"}
+        return {"id": "cargo_version_parity", "status": "warn", "detail": "Cargo.toml version not found"}
+    raw_pyproj = _read_release_text_safe(repo_root / "pyproject.toml") if pyproj_txt is _RELEASE_UNSET else pyproj_txt
+    expected = _extract_toml_key_safe(raw_pyproj, "pyproject.toml", "project")
+    if not expected:
+        return {"id": "cargo_version_parity", "status": "ok", "detail": f"cargo={cargo_ver} (no pyproject.toml)"}
+    if cargo_ver == expected:
+        return {"id": "cargo_version_parity", "status": "ok", "detail": f"version={cargo_ver}"}
+    return {"id": "cargo_version_parity", "status": "fail", "detail": f"Cargo.toml={cargo_ver} != pyproject={expected}"}
+
+
 def _check_release_expired_leases(rig_dir: Path) -> Dict[str, str]:
     import contextlib
     from datetime import datetime, timezone
@@ -1404,6 +1438,7 @@ def run_doctor_release_check(rig_dir: Path, *, check_python_compat: bool = False
         readme_chk = _check_release_versioning_delegate(rig_dir, repo_root)
         if readme_chk is None:
             readme_chk = _check_release_readme_pin(repo_root, pyproj_txt)
+        cargo_chk = _check_release_cargo_version(repo_root, pyproj_txt)
         lease_chk = _check_release_expired_leases(rig_dir)
         from stigmerig.skills_installer import check_installed_skills
 
@@ -1414,7 +1449,7 @@ def run_doctor_release_check(rig_dir: Path, *, check_python_compat: bool = False
         except Exception as exc:
             skill_chk = {"id": "skill_stamp_drift", "status": "warn", "detail": f"skipped: {type(exc).__name__}"}
         gh_chk = gh_fut.result()
-    checks = [editable_chk, readme_chk, lease_chk, gh_chk, skill_chk]
+    checks = [editable_chk, readme_chk, lease_chk, gh_chk, skill_chk, cargo_chk]
     if check_python_compat:
         checks.append(_check_release_python_compat(repo_root))
     ok = not any(c["status"] == "fail" for c in checks)

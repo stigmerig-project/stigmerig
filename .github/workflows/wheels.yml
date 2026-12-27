@@ -54,12 +54,18 @@ jobs:
       - name: Verify zero runtime Requires-Dist
         run: |
           python -c "import glob, zipfile; w = glob.glob('dist/*.whl')[0]; z = zipfile.ZipFile(w); m = [n for n in z.namelist() if n.endswith('.dist-info/METADATA')][0]; txt = z.read(m).decode(); rt = [l for l in txt.splitlines() if l.startswith('Requires-Dist:') and 'extra ==' not in l]; assert not rt, rt; print('OK ZERO_RUNTIME_DEPS:', w)"
-      - name: Offline install and smoke import on Python 3.14
+      - name: Offline install, smoke import, and stigmerig-cli --help on Python 3.14
         shell: bash
         run: |
           python -m venv .venv-smoke
-          .venv-smoke/bin/python -m pip install --no-index --no-deps dist/*.whl 2>/dev/null || .venv-smoke/Scripts/python.exe -m pip install --no-index --no-deps dist/*.whl
-          (.venv-smoke/bin/python -c "import stigmerig._stigmerig_rust as r; assert r.ping() == 'pong'; print('SQLITE:', r.sqlite_version())" 2>/dev/null || .venv-smoke/Scripts/python.exe -c "import stigmerig._stigmerig_rust as r; assert r.ping() == 'pong'; print('SQLITE:', r.sqlite_version())")
+          VENV_PY=".venv-smoke/bin/python"
+          if [ ! -x "$VENV_PY" ]; then
+            VENV_PY=".venv-smoke/Scripts/python.exe"
+          fi
+          "$VENV_PY" -m pip install --no-index --no-deps dist/*.whl
+          "$VENV_PY" -c "import stigmerig._stigmerig_rust as r; assert r.ping() == 'pong'; print('SQLITE:', r.sqlite_version())"
+          # Run bundled stigmerig-cli --help from the installed wheel
+          "$VENV_PY" -c "import pathlib, subprocess, stigmerig; b = pathlib.Path(stigmerig.__file__).resolve().parent / '_bin' / '${{ matrix.bin_name }}'; assert b.is_file(), f'missing {b}'; subprocess.run([str(b), '--help'], check=True)"
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-${{ matrix.target_label }}
@@ -70,10 +76,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - uses: dtolnay/rust-toolchain@1.101.0
       - uses: PyO3/maturin-action@v1
         with:
           command: sdist
           args: --out dist
+      - name: Extract sdist and run cargo check --workspace
+        shell: bash
+        run: |
+          TMP_SDIST=$(mktemp -d)
+          tar -xzf dist/*.tar.gz -C "$TMP_SDIST"
+          SDIST_DIR=$(find "$TMP_SDIST" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+          (cd "$SDIST_DIR" && cargo check --workspace)
+          rm -rf "$TMP_SDIST"
       - uses: actions/upload-artifact@v4
         with:
           name: sdist

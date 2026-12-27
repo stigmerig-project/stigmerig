@@ -31,6 +31,12 @@ _SYNTH_AWS_SECRET = "AKIA" + "1234567890ABCDEF"
 _SYNTH_AWS_ALT = "AKIA" + "0000000000000001"
 
 
+@pytest.fixture(autouse=True)
+def _clear_ci_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ensure CI=true on GitHub Actions does not bypass gate blob cache assertions."""
+    monkeypatch.delenv("CI", raising=False)
+
+
 def _write_trap_registry(rig_dir: Path, traps: List[Dict[str, Any]]) -> Path:
     reg_path = rig_dir / "traps.json"
     reg_path.write_text(json.dumps({"version": 1, "traps": traps}, indent=2) + "\n", encoding="utf-8")

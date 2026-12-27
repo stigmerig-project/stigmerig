@@ -1993,13 +1993,13 @@ def _run_python_main_inner(raw_argv: Sequence[str], argv: Optional[Sequence[str]
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    """CLI main execution routine with zero-overhead opt-in STIGMERIG_ENGINE dispatch."""
+    """CLI main execution routine with STIGMERIG_ENGINE dispatch (Rust default)."""
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     engine_env = os.environ.get("STIGMERIG_ENGINE", "").strip().lower()
-    if engine_env and engine_env != "python":
-        from stigmerig.engine_router import dispatch_rust_or_shadow
+    if engine_env != "python":
+        from stigmerig.engine_router import dispatch_rust_or_python
 
-        routed = dispatch_rust_or_shadow(raw_argv, lambda: _run_python_main_inner(raw_argv, argv))
+        routed = dispatch_rust_or_python(raw_argv, lambda: _run_python_main_inner(raw_argv, argv))
         if routed is not None:
             return routed
     return _run_python_main_inner(raw_argv, argv)

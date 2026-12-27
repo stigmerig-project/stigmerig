@@ -114,7 +114,14 @@ fn run_git_clean(root: &Path, args: &[&str]) -> Result<String, ScanError> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+fn has_git_marker(root: &Path) -> bool {
+    root.ancestors().any(|dir| dir.join(".git").exists())
+}
+
 fn collect_changed_paths(root: &Path) -> Result<Vec<String>, ScanError> {
+    if !has_git_marker(root) {
+        return Ok(Vec::new());
+    }
     let mut set = BTreeSet::new();
     let diff_out = run_git_clean(root, &["diff", "--name-only", "HEAD"])?;
     for line in diff_out.lines() {
@@ -572,4 +579,28 @@ pub fn run_gate_changed(
         lock_viols,
         friction,
     ))
+}
+
+#[cfg(test)]
+mod non_git_tests {
+    use super::{run_gate_changed, GateOptions};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn non_git_directory_returns_clean_empty_report() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!("stigmerig-nongit-gate-{nanos}"));
+        let rig = root.join(".stigmerig");
+        assert!(std::fs::create_dir_all(&rig).is_ok());
+        assert!(std::fs::write(rig.join("traps.json"), "{\"traps\":[]}").is_ok());
+        let res = run_gate_changed(&root, &rig, None, &GateOptions::default());
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(res.is_ok());
+        if let Ok(report) = res {
+            assert!(report.ok);
+            assert_eq!(report.scanned_files, 0);
+        }
+    }
 }

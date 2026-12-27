@@ -35,6 +35,18 @@ uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v0.23.0"
 stigmerig --help
 ```
 
+### Building from Source (sdist / Cargo)
+
+Prebuilt `abi3-py310` wheels target `win_amd64`, `manylinux_x86_64`, and `macosx_arm64` with `dependencies = []`.
+Unsupported hosts build from `sdist` using `cargo` (`rustc 1.101.0`) and `maturin`:
+
+```bash
+maturin build --release --features python
+```
+
+The pure-Python fallback wheel (`packaging/pyproject-pure.toml`) stays retained until Linux and macOS CI runs pass after push.
+Default `STIGMERIG_ENGINE` is `rust`; set `STIGMERIG_ENGINE=python` for instant rollback.
+
 ## Design Context
 
 StigmeRig applies biological stigmergy (Grasse, 1959) so agents coordinate via SQLite state instead of long prompt chains.

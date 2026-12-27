@@ -37,7 +37,7 @@ def test_stigmerig_root_and_flag_guards(rig_dir: Path, tmp_path: Path, monkeypat
     reg_file.write_text("keep", encoding="utf-8")
     _link_dir(dangling, tmp_path / "vanished_root", dangling=True)
     for bad_env in ("", " \t\n ", "a\x00b", str(reg_file), str(dangling)):
-        monkeypatch.setattr("stigmerig.cli.os.environ", {"STIGMERIG_ROOT": bad_env})
+        monkeypatch.setattr("stigmerig.cli.os.environ", {"STIGMERIG_ROOT": bad_env, "STIGMERIG_ENGINE": "python"})
         assert _err(capsys, ["init", "--no-icm"]) and _err(capsys, ["task", "list"]) and cli.main(["--rig-dir", str(rig_dir), "task", "list"]) == 0
     monkeypatch.setenv("STIGMERIG_ROOT", str(reg_file))
     assert cli.main(["init", "--path", str(tmp_path / "explicit_init"), "--no-icm"]) == 0 and reg_file.read_text(encoding="utf-8") == "keep"

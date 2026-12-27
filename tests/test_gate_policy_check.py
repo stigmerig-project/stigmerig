@@ -33,6 +33,12 @@ _EXPECTED_DEFAULT_KEYS = frozenset(
 _EXPECTED_DEFAULT_GATES = frozenset({"secrets", "traps", "health_diff", "test_lock", "high_friction"})
 
 
+@pytest.fixture(autouse=True)
+def _clear_ci_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ensure CI=true on GitHub Actions does not bypass gate blob cache assertions."""
+    monkeypatch.delenv("CI", raising=False)
+
+
 def _setup_workspace(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

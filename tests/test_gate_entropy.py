@@ -25,6 +25,12 @@ _HIGH_ENTROPY_SECRET = "k9Qm2vL8pR5wZ1nB4cY7jF3xT6hD0gA"
 _SHA256_HEX_DIGEST = "0123456789abcdef" * 4
 
 
+@pytest.fixture(autouse=True)
+def _clear_ci_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ensure CI=true on GitHub Actions does not bypass gate blob cache assertions."""
+    monkeypatch.delenv("CI", raising=False)
+
+
 def _setup_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Tuple[Path, Path]:
     ws_root = tmp_path / "repo"
     rig_dir = ws_root / ".stigmerig"
