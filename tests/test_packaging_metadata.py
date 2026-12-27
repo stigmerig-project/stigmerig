@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
-import tomllib
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ModuleNotFoundError:  # Python 3.10 (pytest provides tomli)
+    import tomli as tomllib  # type: ignore[import-not-found,no-redef]
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 

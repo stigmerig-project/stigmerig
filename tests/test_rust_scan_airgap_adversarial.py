@@ -461,11 +461,15 @@ def _run_adv_toctou_case(case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPa
     f = tmp_path / "target.txt"
     f.write_text("ok", encoding="utf-8")
     if case in ("lstat_fstat_dev_mismatch", "lstat_fstat_ino_mismatch"):
+        target_st = os.lstat(f)
         real_fstat = os.fstat
         def fake_fstat(fd: int) -> Any:
             st = real_fstat(fd)
+            if (st.st_dev, st.st_ino) != (target_st.st_dev, target_st.st_ino):
+                return st
             return SimpleNamespace(
                 st_mode=st.st_mode, st_reparse_tag=0, st_file_attributes=0,
+                st_size=st.st_size, st_nlink=st.st_nlink,
                 st_dev=(st.st_dev + 1) if "dev" in case else st.st_dev,
                 st_ino=(st.st_ino + 1) if "ino" in case else st.st_ino,
             )

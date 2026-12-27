@@ -50,6 +50,8 @@ jobs:
 
       - name: Set up Rust 1.101.0
         uses: dtolnay/rust-toolchain@1.101.0
+        with:
+          components: clippy, rustfmt
 
       - name: Install dependencies
         run: |

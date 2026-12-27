@@ -120,7 +120,7 @@ def _resolve_contained(
     _check_blocked_parts(rel_parts, config.blocked_dirs, raw_path)
     _check_no_reparse_components(anchor, rel_parts, raw_path)
 
-    candidate = anchor / cleaned
+    candidate = anchor / cleaned.replace("\\", "/")
     resolved = candidate.resolve(strict=False)
     if not resolved.is_relative_to(config.root):
         raise AirgapViolation(f"{label} escapes containment root: {raw_path}")
