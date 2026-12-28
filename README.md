@@ -17,7 +17,7 @@ Engineering leaders gain tamper-evident verification receipts and measurable gov
 
 ## In Plain English: How StigmeRig Works
 
-StigmeRig runs locally on the Python 3.10+ standard library so multiple AI coding agents can share one repository without overwriting files or bloating chat prompts:
+StigmeRig runs locally with zero runtime Python dependencies (`dependencies = []`) using a compiled Rust core (`STIGMERIG_ENGINE=rust` default, pure-Python rollback available) so multiple AI coding agents can share one repository without overwriting files or bloating chat prompts:
 
 1. **Initialize once (`stigmerig init`)**: Creates `.stigmerig/`, `AGENTS.md`, and `CONTEXT.md` in your repository.
 2. **Install AI skills (`stigmerig install --pack all --apply`)**: Installs `stigmerig`, `stigmerig-plan-review`, `stigmerig-sprint-batch`, `stigmerig-retro`, and `stigmerig-pushback` for agent clients.
@@ -91,7 +91,7 @@ StigmeRig coordinates cooperative local agents inside a shared repository. It is
 - **Local Process Isolation**: Git worktrees, resolved path containment, and atomic SQLite leases isolate concurrent branch edits and block path escapes.
 - **Cooperative Identity Boundaries**: CLI flags (`--agent`, `--verifier`) enforce workflow separation and anti-self-approval rails across cooperative processes rather than adversarial OS boundaries.
 - **Optional External Sandboxes**: Pair StigmeRig with external containers (Docker, Podman, Firecracker), proxies, or model gateways for untrusted code or network isolation.
-- **Target Scale (`1-5` Engineers)**: Built on the Python standard library (`dependencies = []`) for under `50` active tasks. CLI workflows run with zero required daemons, and `stigmerig ui` adds an optional loopback board.
+- **Target Scale (`1-5` Engineers)**: Ships prebuilt `abi3-py310` Rust wheels (`dependencies = []`) plus a pure-Python rollback for under `50` active tasks. CLI workflows run with zero required daemons, and `stigmerig ui` adds an optional loopback board.
 - **Excluded Overhead**: Per-task file allowlists (`--allowed-globs`), local HMAC key rotation, lockfile re-hashing, issue-polling mirrors, and embedded vector stores stay external to protect velocity.
 
 ## Security and Concurrency Invariants (v0.3.0)
@@ -106,6 +106,17 @@ StigmeRig enforces operational security and concurrency invariants across all wo
 - **Forensic Worktree Retention**: When an action raises an exception, StigmeRig marks the task `blocked`. The runner retains the isolated worktree on disk for inspection.
 - **Coupled Queue-Audit Transactions**: Single-connection `ATTACH DATABASE` writes roll back `queue.db` and `audit.db` together on runtime exceptions. SQLite WAL mode keeps multi-file commits atomic per file during `SIGKILL` crashes or power loss.
 - **Cooperative Trust Boundary**: CLI flags such as `--agent` and `--verifier` enforce workflow separation across cooperative local agents.
+
+## v1.0.0 GA Highlights
+
+`v1.0.0` promotes StigmeRig to `Production/Stable` with frozen SemVer `1.0` contracts and zero runtime Python dependencies (`dependencies = []`). See [docs/RELEASE_NOTES_V100.md](docs/RELEASE_NOTES_V100.md) and [CHANGELOG.md](CHANGELOG.md):
+
+- **Rust-Default Core & Parallel Scan Engine**: Routes hot-path CLI and scan commands through four acyclic crates (`stigmerig-domain`, `stigmerig-store`, `stigmerig-scan`, `stigmerig-cli`). Default `STIGMERIG_ENGINE=rust` keeps instant rollback via `STIGMERIG_ENGINE=python`. See [docs/RUST_CORE_GUIDE.md](docs/RUST_CORE_GUIDE.md) and [docs/RUST_SCAN_GUIDE.md](docs/RUST_SCAN_GUIDE.md).
+- **Linear-Time Thompson DFA Traps (`--strict-dfa`)**: Compiles active trap rules into non-backtracking `O(n)` automata (`3.4-4.0 ms` on 100 KB pathological inputs). Non-linear traps fall back explicitly to Python unless `--strict-dfa` is passed.
+- **Detached Ed25519 Receipts & 5-Role MCP RBAC**: Signs audit entries with pure-Rust `ed25519-dalek` (`audit receipt`, `audit verify --receipt`) and verifies via a pure-stdlib RFC 8032 verifier against `receipts.trusted_public_keys`. Unset `mcp.roles` fails closed to `readonly` across all `41` full MCP tools (`36` core + `5` companion) and `4` compact routers.
+- **Sub-Millisecond Persistent Stdio MCP**: Serves warm tool calls at `p50=0.489 ms` / `p95=0.682 ms` (`STIGMERIG_MCP_P95_MS=2.0`) with synchronous WORM deny logging and buffered telemetry stats.
+- **10k Chaos Proof & Torn-Commit Reconciliation**: Verified across `10,050` randomized transitions and `105` live hard kills (`0` undetected torn states). Enforces `audit.db`-authoritative `TORN_COUPLED_TX` diagnostics, preview-first `worktree prune/recover --dry-run`, and airgap-enforced `press --federate`.
+- **Frozen Contracts & Roadmap**: Normative SQLite WAL, JSON-RPC `2.0`, CLI, and wheel/`sdist` specs live in [docs/CONTRACTS_V1.md](docs/CONTRACTS_V1.md) and [docs/ROADMAP_V1.md](docs/ROADMAP_V1.md).
 
 ## v0.8.0 Release Notes
 
@@ -214,11 +225,11 @@ StigmeRig `v0.3.1` hardens traps, gates, SQLite transactions, MCP stdio/guard ch
 - **Diff-Scoped Vacuous Test Guard**: Flags net-new tautological test assertions across worktree diffs and records vacuous_test_warn audit entries.
 - **Rust Never-Crash Trap Pack**: Enforces `TRAP-RS-003` and `TRAP-RS-004` on production Rust code with lazy inline `#[cfg(test)]` masking.
 - **Normalized Blocker Trap Harvesting**: Deduplicates recurring failure signatures in `.stigmerig/traps.json` and promotes persistent traps at three occurrences.
-- **On-Demand Capability Discovery (`stigmerig guide`)**: Renders token-bounded L1 overviews (`<= 300` tokens) and L2/L3 topic references from live `rig.json` policy across 21 command groups.
+- **On-Demand Capability Discovery (`stigmerig guide`)**: Renders token-bounded L1 overviews (`<= 300` tokens) and L2/L3 topic references from live `rig.json` policy across 24 command groups.
 - **Bundled Workflow Skills & Client Installer (`stigmerig install`)**: Installs SHA-256 stamped clean-room skills for Antigravity and Claude with `.stigmerig/overlays/<skill>.md` customization hooks.
 - **Stateless ICM Sync (`init --sync-icm`)**: Updates bounded `AGENTS.md` markers on existing `.stigmerig/` setups without opening legacy `audit.db` files or creating new tables.
 - **Staged & Sentinel Secret Scanning (`stigmerig secrets scan`)**: Scans working trees, `--staged` changes, and git history while honoring `rig.json` exclusions and sentinel markers.
-- **Zero Runtime Cloud Dependencies**: Built purely on the Python 3.10+ standard library (`sqlite3`, `argparse`, `hashlib`, `subprocess`).
+- **Zero Runtime Package Dependencies**: Ships compiled `abi3-py310` Rust wheels and `sdist` builds with `dependencies = []` plus pure-Python stdlib fallback.
 
 ## Quick Start: The Coordination Cycle
 
@@ -483,9 +494,14 @@ Pass `--rig-dir <path>` before any subcommand to target an isolated `.stigmerig`
 | `stigmerig task done` | Close a task after independent verification, spawn follow-ups, record friction or diff metrics, and compute next rail step. | `--id`, `--agent`, `--verifier`, `--session-id`, `--evidence`, `--touched`, `--model`, `--diffstat`, `--summary`, `--tradeoff`, `--closure-reason`, `--gate-receipt`, `--allow-self-approval`, `--follow-up`, `--friction`, `--check-code-health` |
 | `stigmerig task fail` | Mark a task blocked and deduplicate its blocker signature in `traps.json`. | `--id`, `--agent`, `--reason`, `--summary`, `--tradeoff`, `--closure-reason`, `--gate-receipt`, `--friction` |
 | `stigmerig audit log` | Append a custom SHA-256 hash-chained entry to `audit.db`. | `--task`, `--action`, `--agent`, `--status`, `--payload` |
-| `stigmerig audit verify` | Validate genesis continuity, SHA-256 digests, Merkle root, entry floor, and witness receipt. | `--json`, `--witness <path>`, `--min-entries <n>` |
+| `stigmerig audit verify` | Validate genesis continuity, SHA-256 digests, Merkle root, entry floor, witness receipt, or detached Ed25519 receipt. | `--json`, `--witness <path>`, `--receipt <path>`, `--public-key <b64>`, `--min-entries <n>` |
+| `stigmerig audit receipt` | Emit a detached Ed25519-signed receipt JSON for an `audit.db` entry (requires native Rust extension). | `--entry-id <n>`, `--out <file>` |
 | `stigmerig audit witness` | Export, git-tag anchor (optionally signed), or verify a redacted Merkle audit witness receipt. | `--output <file>`, `--anchor-git-tag <tag>`, `--sign`, `--verify <path>`, `--min-entries <n>` |
 | `stigmerig audit report` | Export local NIST/CAISI report, verify signed witnesses, and assert required controls in CI. | `--format`, `--witness <path>`, `--require-control <id>`, `--strict`, `--output <file>` |
+| `stigmerig nist report` | Alias for `stigmerig audit report` exporting local NIST/CAISI compliance summaries. | `--format`, `--witness <path>`, `--require-control <id>`, `--strict`, `--output <file>` |
+| `stigmerig refocus` | Emit compact (`<= 4` chunk) current-state orientation for resuming agents. | `--no-git`, `--json` |
+| `stigmerig mcp` | Launch the persistent stdio JSON-RPC 2.0 MCP server (`41` full tools or `4` compact routers). | `--surface <full\|compact>`, `--rig-dir <dir>` |
+| `stigmerig version` | Check, compute next, emit release manifest, or dry-run-default bump configured version targets. | `check`, `next`, `manifest`, `bump`, `--apply`, `--confirm-major`, `--json` |
 | `stigmerig board sync` | Regenerate `<rig_dir>/Task_Board.md` from `queue.db`. | None |
 | `stigmerig telemetry sequence` | Emit a Mermaid sequence diagram of recorded agent handoffs. | `--task <id>`, `--output <file>` |
 | `stigmerig telemetry metrics` | Export task durations, Anti-DMV ratios, wave shapes, subtractive `diff_metrics`, `mcp_rbac`, and recurring traps. | `--raw`, `--json`, `--output <file>` |
@@ -683,7 +699,7 @@ stigmerig ui stop
 ## Native MCP Server and Companion App (`stigmerig mcp`)
 
 StigmeRig ships a zero-dependency `stdio` MCP server for host AI clients on Windows, macOS, and Linux.
-It exposes 39 tools on the `full` surface: 34 CLI-backed tools plus 5 SEP-1865 MCP App companion tools (`ui://stigmerig/companion.html`).
+It exposes 41 tools on the `full` surface (36 core CLI-backed tools plus 5 SEP-1865 MCP App companion tools serving `ui://stigmerig/companion.html`) and 4 routers on `--surface compact`.
 Write escalation actions (`escalation resolve` and `escalation promote`) stay excluded from the CLI-backed catalog.
 
 ### Layer 1: Antigravity Plugin Companion (One Command)

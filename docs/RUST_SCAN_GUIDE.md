@@ -1,7 +1,7 @@
 # StigmeRig Rust Core II Scan Architecture Guide
 
-The `crates/stigmerig-scan` crate provides opt-in compiled scanning behind `STIGMERIG_ENGINE`.
-Pure Python remains the default engine with zero runtime package dependencies.
+The `crates/stigmerig-scan` crate provides compiled parallel scanning under default `STIGMERIG_ENGINE=rust`.
+Zero runtime package dependencies (`dependencies = []`) and pure-Python fallback (`STIGMERIG_ENGINE=python`) remain preserved.
 
 ## Acyclic Four-Crate Workspace
 
@@ -28,7 +28,7 @@ Before scanning any file, the engine prints JSON with `"code": "TRAP_NONLINEAR_P
 
 Without `--strict-dfa`, `engine_router.py` prints one stderr notice and falls back to Python.
 Pass `--strict-dfa` to fail closed at exit `2` instead of falling back.
-Shadow mode records fallback runs as `fallback` rather than `match`.
+Setting `STIGMERIG_ENGINE=shadow` was retired in `v1.0.0` and exits `2` with `INVALID_ENGINE`.
 
 ## Python Health Parity Fallback
 
@@ -56,6 +56,6 @@ Unreadable directories fail closed, and error messages redact sentinel paths via
 
 ## Rollback and Telemetry
 
-Disable native scanning at any time by unsetting `STIGMERIG_ENGINE` or setting `STIGMERIG_ENGINE=python`.
+Disable native scanning at any time by setting `STIGMERIG_ENGINE=python`.
 No database migration or cache wipe is required to switch between engines.
 See [ROADMAP_V1.md](ROADMAP_V1.md) and [RUST_CORE_GUIDE.md](RUST_CORE_GUIDE.md) for workspace context.

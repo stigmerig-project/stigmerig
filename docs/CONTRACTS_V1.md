@@ -2,14 +2,13 @@
 
 ## Status
 
-- **Status:** Frozen SemVer `1.0` contract specification for GA cutover.
-- **Target release:** `v1.0.0` (pre-tag Human-Hold active).
-- **Baseline:** `v0.23.0` at commit `df461b7` (`df461b74dcda`).
+- **Status:** Frozen SemVer `1.0` contract specification (live in `v1.0.0` GA).
+- **Target release:** `v1.0.0` (tagged on `main` at `33ee1aa`).
+- **Baseline:** `v0.23.0` (`df461b7`) upgraded to `v1.0.0` (`33ee1aa`).
 - **Breaking-change rule:** Any incompatible change to these contracts requires a major version bump.
 
 Additive changes remain compatible within `1.x`.
-This document governs cutover deliverables across Phases 2 through 6.
-Baseline source behavior reflects `v0.23.0` until Phase 3 flips default dispatch to Rust.
+Default hot-path CLI dispatch runs on the compiled Rust core (`STIGMERIG_ENGINE=rust`).
 
 ---
 

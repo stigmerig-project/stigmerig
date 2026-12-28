@@ -10,7 +10,7 @@ This project uses Semantic Versioning and keeps zero runtime dependencies (`depe
 - **Frozen SemVer 1.0 Contracts (`docs/CONTRACTS_V1.md`):** Locked SQLite WAL storage (six tables, seven queue indexes, four WORM triggers, `PRAGMA user_version = 0`), stdio JSON-RPC 2.0 MCP (`41` full tools, `4` compact routers), `24` CLI commands, exit codes, and `sdist`/`cargo` source-build policy.
 - **Rust Queue Schema Parity (`crates/stigmerig-store/src/schema.rs`):** Added `task_usage`, `escalation_precedents`, and all seven queue indexes to match Python schema DDL exactly.
 - **Cargo Version Parity Check (`versioning.py`, `doctor.py`):** Added `Cargo.toml` workspace version validation and `cargo_version_parity` reporting under `doctor --release-check`.
-- **Bounded Live WORM Certification (`evidence/v100/WORM_CERTIFICATION_V100.md`, `tests/fixtures/worm_tag_anchors_v100.json`):** Certified live `.stigmerig/audit.db` from `2026-11-13T20:06:17Z` (`EPC-DOGFOOD-01`) through HEAD (`1,257` certified rows at P4-T4, Merkle `bd4e7053...`; `1,267` intact rows at P5, Merkle `ee1b9551...`) with `20` real release tag anchors (`12` `version_bumped`, `8` nearest preceding rows), golden vector `TSK-GOLD-001`, and parent workspace `.stigmerig/audit.db` excluded.
+- **Bounded Live WORM Certification (`tests/fixtures/worm_tag_anchors_v100.json`):** Certified live `.stigmerig/audit.db` from `2026-11-13T20:06:17Z` (`EPC-DOGFOOD-01`) through HEAD (`1,257` certified rows at P4-T4, Merkle `bd4e7053...`; `1,267` intact rows at P5, Merkle `ee1b9551...`) with `20` real release tag anchors (`12` `version_bumped`, `8` nearest preceding rows), golden vector `TSK-GOLD-001`, and parent workspace `.stigmerig/audit.db` excluded.
 - **Calibrated GA Latency Gates & Pre-Tag Notes (`scripts/bench_rust_core.py`, `docs/RELEASE_NOTES_V100.md`):** Added Decision 4 Option 1 five-command gates (`--help` and `guide --tier L1` `<= 20 ms` p50 with separate `os_spawn_overhead` and `in_process_parse` logging) and updated [docs/ROADMAP_V1.md](docs/ROADMAP_V1.md).
 
 ### Changed
@@ -20,7 +20,7 @@ This project uses Semantic Versioning and keeps zero runtime dependencies (`depe
 
 ### Removed
 
-- **Retired Transition Shims (`-510` deleted LOC, `-441` net LOC in `29592c3`):** Deleted `src/stigmerig/engine_shadow.py` (`195` LOC), `src/stigmerig/rust_maint.py` (`110` LOC), and four retired test files (`tests/test_engine_shadow.py`, `tests/test_conformance_shadow.py`, `tests/test_conformance_scan_shadow.py`, `tests/test_rust_maint.py`; `205` LOC) with whole-file retirement waivers recorded in `evidence/v100/`.
+- **Retired Transition Shims (`-510` deleted LOC, `-441` net LOC in `29592c3`):** Deleted `src/stigmerig/engine_shadow.py` (`195` LOC), `src/stigmerig/rust_maint.py` (`110` LOC), and four retired test files (`tests/test_engine_shadow.py`, `tests/test_conformance_shadow.py`, `tests/test_conformance_scan_shadow.py`, `tests/test_rust_maint.py`; `205` LOC) with whole-file retirement waivers archived internally.
 
 ### Fixed
 
@@ -29,7 +29,7 @@ This project uses Semantic Versioning and keeps zero runtime dependencies (`depe
 
 ### Verification
 
-- **Phase 5 Windows Exit Gates (`evidence/v100/GA_SCORECARD_CHECKLIST_V100.md`):** `55/55` Rust release tests (`clippy` `0` warnings), `2,326` pytest passed (`11` skipped, `0` failed; after `1` `0.0222 ms` jitter rerun), chaos `10,050` transitions + `105` kills (`0` undetected torn, `122.36 s`), `7/7` Rust + `7/7` Python conformance, MCP `p50=0.489 ms` / `p95=0.682 ms`, `--help` `16.017 ms`, `guide` `15.858 ms`, `refocus` `22.340 ms`, `task list` `21.741 ms`, warm `gate --changed` `28.527 ms` (`16.184 ms` OS spawn floor, `0.057 ms` parse), `0` cycles / traps / secrets, `0` runtime `Requires-Dist`, and `doctor --release-check` `ok: true`.
+- **Phase 5 Windows Exit Gates:** `55/55` Rust release tests (`clippy` `0` warnings), `2,326` pytest passed (`11` skipped, `0` failed; after `1` `0.0222 ms` jitter rerun), chaos `10,050` transitions + `105` kills (`0` undetected torn, `122.36 s`), `7/7` Rust + `7/7` Python conformance, MCP `p50=0.489 ms` / `p95=0.682 ms`, `--help` `16.017 ms`, `guide` `15.858 ms`, `refocus` `22.340 ms`, `task list` `21.741 ms`, warm `gate --changed` `28.527 ms` (`16.184 ms` OS spawn floor, `0.057 ms` parse), `0` cycles / traps / secrets, `0` runtime `Requires-Dist`, and `doctor --release-check` `ok: true`.
 
 ## [0.23.0] - 2026-12-26
 
@@ -69,7 +69,7 @@ This project uses Semantic Versioning and keeps zero runtime dependencies (`depe
 
 - **Subtractive Hardening II (`-558` net Python LOC):** Trimmed redundant helpers across `traps_engine.py`, `traps_cli.py`, `leaks.py`, `gate.py`, `cli.py`, `cli_dispatch.py`, `db_helpers.py`, `db_tasks.py`, `telemetry.py` (Mermaid renderer kept live), and `policy.py` (`39,583` raw / `34,921` non-blank LOC, `-586` raw / `-501` non-blank across `66` files; `max_fan_in = 35`, `gini = 0.3919`, `0` cycles, `0` clones, `0` expired `@remove-when`). Remaining `-10,623` deletion debt carried to `v1.0.0` GA cutover; `STIGMERIG_ENGINE=python` fallback preserved through `v0.23.0`.
 - **4-Chunk UI Companion Density & Mobile Header:** Quarantined diagnostic metadata into collapsible drawers across `tasks_view.js` and `companion.html`, tightened `style.css` / `shell.js`, removed the unused private import in `ui_server.py`, and fixed mobile `390x844` header clipping with a two-row flex layout (`92.8%` desktop / `90.0%` mobile canvas, `0` errors).
-- **Release Notes & Evidence:** Updated [docs/RELEASE_NOTES_V021.md](docs/RELEASE_NOTES_V021.md) for local `v0.21.0` closure; see `evidence/v021/RELEASE_CHECKLIST_V021.md` and [docs/ROADMAP_V1.md](docs/ROADMAP_V1.md).
+- **Release Notes:** Updated [docs/RELEASE_NOTES_V021.md](docs/RELEASE_NOTES_V021.md) for local `v0.21.0` closure; see [docs/ROADMAP_V1.md](docs/ROADMAP_V1.md).
 
 ### Fixed
 
@@ -277,7 +277,7 @@ This project uses Semantic Versioning and keeps zero runtime dependencies (`depe
 
 - **Polyglot Red-First Receipt Validator (`gate.py`, `guide.py`):** Added `validate_red_receipt` and `gate --verify-red <file> --runner auto|pytest|go|cargo|vitest` with fail-closed validation across four runners, ANSI stripping, CRLF support, ancestor symlink/sentinel guards, and Cowan-capped (`<= 4` lines) quoted output.
 - **Worker-Safe Test Fixtures (`tests/conftest.py`):** Added session-scoped `git` environment tuning, guarded per-worker `init_rig` template cloning, and reusable `rig_template_dir` / `git_repo_template` fixtures.
-- **Delphi Roadmap (`docs/ROADMAP_V07_EXPERT_PANEL_2026-12-20.md`):** Recorded weighted 3-seat live `NVIDIA L4` expert panel consensus and `v0.8.0` deferrals.
+- **Delphi Roadmap:** Recorded weighted 3-seat live `NVIDIA L4` expert panel consensus and `v0.8.0` deferrals.
 
 ### Changed
 

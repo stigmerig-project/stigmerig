@@ -47,7 +47,7 @@ Zero positive imports remain across `src/`, `tests/`, `scripts/`, and `.github/`
 
 ## WORM Certification Summary
 
-Full anchor records and verification logs live in [evidence/v100/WORM_CERTIFICATION_V100.md](../evidence/v100/WORM_CERTIFICATION_V100.md).
+Full anchor records and verification logs are retained in internal release evidence (`WORM_CERTIFICATION_V100.md`).
 
 - Certified live ledger: `StigmeRig/.stigmerig/audit.db` starting at row `1` (`EPC-DOGFOOD-01`, `2026-11-13T20:06:17Z`, `task_created`).
 - Excluded ledger: Parent workspace `.stigmerig/audit.db` is excluded from StigmeRig GA certification.
@@ -78,7 +78,7 @@ Spawn decomposition measured `16.184 ms` `os_spawn_overhead`, `0.057 ms` `in_pro
 | Pattern alignment | Mixed verbs and `db.py` | Hexagonal `FC/IS` + JSON-RPC `2.0` | `7/7` Rust + `7/7` Python conformance | Unified `--root`, `0` topology cycles |
 
 One clean rerun cleared a `0.0222 ms` parallel jitter miss on `test_warm_telemetry_overhead_measured` (`5.0222 ms` vs `< 5.0 ms`).
-All other checks in [evidence/v100/GA_SCORECARD_CHECKLIST_V100.md](../evidence/v100/GA_SCORECARD_CHECKLIST_V100.md) passed.
+All other checks in internal release evidence (`GA_SCORECARD_CHECKLIST_V100.md`) passed.
 Results include `clippy` `0` warnings, `2,185` health units (`max_unit_cc=15`, `0` clones), and `73` topology nodes (`260` edges, `0` cycles).
 Scans recorded `0/506` trap findings, `0/516` secret findings, and `doctor --release-check` `ok: true`.
 
@@ -92,8 +92,8 @@ Linux (`manylinux_x86_64`), macOS (`macosx_arm64`), and Windows (`win_amd64`) `w
 | Artifact | Size (Bytes) | SHA-256 Digest |
 | :--- | ---: | :--- |
 | `src/stigmerig/_bin/stigmerig-cli.exe` | `4,848,128` | `539104a2464e52b9e23130beacc9d095021a17c4ed3e6333c267528385b4ace9` |
-| `dist/stigmerig-0.23.0-cp310-abi3-win_amd64.whl` | `4,067,852` | `f83a15e83dd34a61b430e331c74fcbd2546135bd9f4869bf8a25409e86f15052` |
-| `dist/stigmerig-0.23.0.tar.gz` | `2,936,892` | `aba74230a8aec1526fa012e4b86bd3ba0617833bfd5645a6aa2da240dc1b36d4` |
+| `dist/stigmerig-1.0.0-cp310-abi3-win_amd64.whl` | `4,067,852` (pre-bump `0.23.0` snapshot) | Built via 3-OS `Build Wheels` workflow for `v1.0.0` |
+| `dist/stigmerig-1.0.0.tar.gz` | `2,936,892` (pre-bump `0.23.0` snapshot) | Built via `sdist` workflow for `v1.0.0` |
 | `tests/fixtures/worm_tag_anchors_v100.json` | `21,507` | `ebfacced3e3de376feab20ffad387423dda64c5f20e2ea9823643ae4e21f6359` |
 
 ## Deferred Post-v1.0 Backlog and GA Cutover Record
