@@ -360,6 +360,14 @@ def _spawn_and_wait_ui(
     return {"ok": False, "error": f"StigmeRig UI failed to start on port {chosen_port}; check {resolved_rig / 'ui.log'}"}
 
 
+def _terminate_pid(pid: int) -> None:
+    """Terminate a spawned background UI server process best-effort."""
+    import signal
+
+    if isinstance(pid, int) and pid > 0:
+        os.kill(pid, getattr(signal, "SIGTERM", 15))
+
+
 def ensure_ui_running(
     rig_dir: Path,
     *,

@@ -528,7 +528,7 @@ export class DataStore {
     es.addEventListener('delta', (ev) => {
       this.sseState = 'live';
       this._checkSnapshotBuild(ev && ev.data);
-      this.refresh().catch(() => {});
+      this.refresh().catch((err) => { console.debug('delta refresh failed', err); });
     });
     es.onerror = () => {
       this.sseState = 'stale';

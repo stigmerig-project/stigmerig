@@ -157,19 +157,35 @@ class _DBTasksMixin:
         return [(task_id, "task_created", author or "system", "unverified", json_mod.dumps({"title": title, "parent_id": parent_id}))]
 
     @staticmethod
-    def _write_task_scaffold(task_file: Path, row_spec: Mapping[str, Any], now: str) -> None:
+    def _format_scaffold_contract_section(contract_lines: Optional[Tuple[str, ...]]) -> str:
+        if not contract_lines:
+            return ""
+        bullets = "\n".join(f"- {line}" for line in contract_lines)
+        return f"\n## Execution Contract\n\n{bullets}\n"
+
+    @staticmethod
+    def _write_task_scaffold(
+        task_file: Path, row_spec: Mapping[str, Any], now: str,
+        contract_lines: Optional[Tuple[str, ...]] = None,
+    ) -> None:
         if task_file.exists():
             return
         if _is_link(task_file) or _is_link(task_file.parent):
             raise ValueError(f"Refusing symlink or junction for task scaffold: {task_file}")
         task_file.parent.mkdir(parents=True, exist_ok=True)
+        contract_sec = (
+            f"\n## Execution Contract\n\n" + "\n".join(f"- {line}" for line in contract_lines) + "\n"
+            if contract_lines
+            else ""
+        )
         scaffold = (
             f"# {row_spec['task_id']}: {row_spec['title']}\n\n"
             f"- **Parent**: {row_spec['parent_id'] or 'None'}\n"
             f"- **Archetype**: `{row_spec['archetype']}`\n"
             f"- **Tags**: {row_spec['tags'] or 'None'}\n"
             f"- **Author**: {row_spec['author'] or 'unknown'}\n"
-            f"- **Created**: {now}\n\n"
+            f"- **Created**: {now}\n"
+            f"{contract_sec}\n"
             f"## Description\n\nAdd task details and acceptance criteria here.\n"
         )
         _atomic_write(task_file, scaffold)
@@ -198,7 +214,10 @@ class _DBTasksMixin:
             "context_path": str(resolved_file.relative_to(self.rig_dir.parent.resolve())),
         }
         self._run_coupled_queue_audit_tx(lambda conn, tx_now: self._insert_created_task_row(conn, row_spec, tx_now), now=now)  # type: ignore[attr-defined]
-        self._write_task_scaffold(task_file, row_spec, now)
+        from stigmerig.db_templates import resolve_execution_contract
+
+        contract_lines = resolve_execution_contract(self._load_rig_config().get("execution_contract"), for_scaffold=True)  # type: ignore[attr-defined]
+        self._write_task_scaffold(task_file, row_spec, now, contract_lines=contract_lines)
         self.sync_board()  # type: ignore[attr-defined]
         return self.get_task(task_id) or {}
 
@@ -639,11 +658,15 @@ class _DBTasksMixin:
 
     def _check_complete_preconditions(
         self, task_id: str, agent: str, norm_follow_ups: Sequence[Any], now: str,
+        evidence_paths: Optional[Sequence[Any]] = None,
     ) -> Tuple[Optional[Dict[str, Any]], Optional[Tuple[bool, str]]]:
         task = self.get_task(task_id)
         if not task:
             return None, (False, f"Task {task_id} not found")
         if task["status"] == "done":
+            if evidence_paths:
+                self._validate_and_hash_evidence(evidence_paths)
+                return None, (False, f"Cannot attach evidence to '{task_id}': task is already completed")
             if norm_follow_ups:
                 return None, (False, f"Cannot attach follow-up tasks to '{task_id}': task is already completed")
             return None, (True, f"Task {task_id} already completed")
@@ -674,6 +697,8 @@ class _DBTasksMixin:
         self._enforce_test_lock_if_active(task, norm_touched, agent, archetype_override=opts["archetype"])  # type: ignore[attr-defined]
         self._enforce_code_health_if_active(task, norm_touched, agent, check_code_health=bool(opts["check_code_health"]))  # type: ignore[attr-defined]
         friction = self._matches_intentional_friction(task, norm_touched)  # type: ignore[attr-defined]
+        if allow_self and self._load_rig_config().get("allow_self_approval") is False:  # type: ignore[attr-defined]
+            raise PermissionError(f"Self-approval forbidden by rig policy (allow_self_approval=false) on task '{task_id}'.")
         if friction and allow_self:
             raise PermissionError(f"Self-approval forbidden by intentional friction gate on task '{task_id}'.")
         if not allow_self:
@@ -685,7 +710,79 @@ class _DBTasksMixin:
         records = self._validate_and_hash_evidence(ev_paths) if ev_paths is not None else []
         if friction and not records:
             raise ValueError(f"Intentional friction gate requires non-empty SHA-256 evidence on task '{task_id}'.")
+        self._enforce_reference_evidence_gate(task, records, verifier=verifier, is_approve=False)
         return records
+
+    @staticmethod
+    def _is_human_verifier(verifier: Optional[str]) -> bool:
+        if not isinstance(verifier, str):
+            return False
+        text = verifier.strip()
+        return text.casefold().startswith("human:") and bool(text[6:].strip())
+
+    def _task_requires_reference_evidence(self, task: Mapping[str, Any], ref_cfg: Mapping[str, Any]) -> bool:
+        if not ref_cfg.get("enforce", False):
+            return False
+        req_tags = {str(t).strip().lower() for t in (ref_cfg.get("required_tags") or ()) if str(t).strip()}
+        if not req_tags:
+            return True
+        task_tags = {t.strip().lower() for t in str(task.get("tags") or "").split(",") if t.strip()}
+        return bool(task_tags & req_tags)
+
+    def _check_reference_candidate(
+        self, cand: Path, task_id: str, opts: Any,
+        *, verifier: Optional[str], is_approve: bool,
+    ) -> Optional[str]:
+        from stigmerig.traps_references import verify_reference_digest
+
+        res = verify_reference_digest(cand, options=opts)
+        if not res.get("ok"):
+            return "; ".join(res.get("errors") or ("invalid reference_digest.json",))
+        if not res.get("requires_human_ack"):
+            return None
+        if not is_approve:
+            raise PermissionError(
+                f"OFFLINE_UNAVAILABLE reference_digest.json on '{task_id}' requires review + "
+                "`stigmerig task approve --verifier human:<id>`."
+            )
+        if not self._is_human_verifier(verifier):
+            raise PermissionError(
+                f"OFFLINE_UNAVAILABLE reference_digest.json on '{task_id}' requires a `human:<id>` verifier."
+            )
+        return None
+
+    def _enforce_reference_evidence_gate(
+        self, task: Mapping[str, Any], evidence_records: Sequence[Mapping[str, Any]],
+        *, verifier: Optional[str], is_approve: bool,
+    ) -> None:
+        from stigmerig.traps_references import ReferenceVerifyOptions
+
+        ref_cfg = self._load_rig_config().get("reference_evidence", {})  # type: ignore[attr-defined]
+        if not self._task_requires_reference_evidence(task, ref_cfg):
+            return
+        task_id = str(task["id"])
+        allowed_root = self.workspace_root if self.workspace_root is not None else self.rig_dir.resolve().parent
+        opts = ReferenceVerifyOptions(
+            max_age_days=int(ref_cfg.get("ttl_days", 90)),
+            strict_ttl=True,
+            manifest_only=False,
+            shared_cache_dir=ref_cfg.get("shared_cache_dir"),
+            stop_root=allowed_root,
+        )
+        candidates = [
+            allowed_root / str(rec["path"])
+            for rec in evidence_records
+            if str(rec.get("path") or "").lower().endswith("reference_digest.json")
+        ]
+        if not candidates:
+            raise ValueError(f"Reference evidence gate requires a passing reference_digest.json on task '{task_id}'.")
+        last_err = ""
+        for cand in candidates:
+            err = self._check_reference_candidate(cand, task_id, opts, verifier=verifier, is_approve=is_approve)
+            if err is None:
+                return
+            last_err = err
+        raise ValueError(f"reference_digest.json verification failed on task '{task_id}': {last_err}")
 
     def _build_complete_payload(
         self, task: Mapping[str, Any], agent: str, parsed: Mapping[str, Any],
@@ -969,6 +1066,7 @@ class _DBTasksMixin:
         evidence_records = self._validate_and_hash_evidence(ev_paths) if ev_paths is not None else history["evidence"]
         if self._matches_intentional_friction(task, combined_touched) and not evidence_records:  # type: ignore[attr-defined]
             raise ValueError(f"Intentional friction gate requires non-empty SHA-256 evidence on task '{task_id}'.")
+        self._enforce_reference_evidence_gate(task, evidence_records, verifier=verifier, is_approve=True)
         return pending_waiver, combined_touched, evidence_records
 
     def _build_approve_payload(
@@ -1141,10 +1239,14 @@ class _DBTasksMixin:
         ok, _ = self._run_coupled_queue_audit_tx(_queue_fn, now=_now_iso())  # type: ignore[attr-defined]
         if not ok:
             return err_result or {"ok": False, "error": "Wave seed transaction aborted"}
+        from stigmerig.db_templates import resolve_execution_contract
+
+        contract_lines = resolve_execution_contract(self._load_rig_config().get("execution_contract"), for_scaffold=True)  # type: ignore[attr-defined]
+        contract_sec = self._format_scaffold_contract_section(contract_lines)
         for tid, _, meta in seeded_meta:
             t_file = self.get_task_file(tid)
             if not t_file.exists() and not _is_link(t_file):
-                scaffold = f"# {tid}: {meta['title']}\n\n- **Parent**: {epic_id}\n- **Archetype**: `{meta['archetype']}`\n- **Tags**: {meta['tags'] or 'None'}\n- **Author**: {author or 'unknown'}\n- **Created**: {meta['created_at']}\n\n## Description\n\nAdd task details and acceptance criteria here.\n"
+                scaffold = f"# {tid}: {meta['title']}\n\n- **Parent**: {epic_id}\n- **Archetype**: `{meta['archetype']}`\n- **Tags**: {meta['tags'] or 'None'}\n- **Author**: {author or 'unknown'}\n- **Created**: {meta['created_at']}\n{contract_sec}\n## Description\n\nAdd task details and acceptance criteria here.\n"
                 _atomic_write(t_file, scaffold)
         self.sync_board()  # type: ignore[attr-defined]
         return {"ok": True, "epic_id": epic_id, "seeded_count": len(seeded_meta), "tasks": [self.get_task(tid) or m for tid, _, m in seeded_meta]}

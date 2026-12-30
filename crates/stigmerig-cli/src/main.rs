@@ -24,9 +24,7 @@ fn dispatch() -> Result<(), CliFailure> {
                 .map_err(CliFailure::from)
         }
         Command::TaskGet { id } => run_task_get(&parsed.rig_dir, &id).map_err(CliFailure::from),
-        Command::TaskClaim(opts) => {
-            run_task_claim(&parsed.rig_dir, &opts).map_err(CliFailure::from)
-        }
+        Command::TaskClaim(opts) => run_task_claim(&parsed.rig_dir, &opts),
         Command::TaskReview(opts) => {
             run_task_review(&parsed.rig_dir, &opts).map_err(CliFailure::from)
         }

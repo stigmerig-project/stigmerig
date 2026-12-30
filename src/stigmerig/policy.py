@@ -55,6 +55,7 @@ _EXTRA_TOP_KEYS: frozenset[str] = frozenset({
     "version",
     "schema_version",
     "allowed_teams",
+    "allow_self_approval",
     "budgets",
     "mcp",
     "require_distinct_model_family",

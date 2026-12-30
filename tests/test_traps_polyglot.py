@@ -210,20 +210,20 @@ class TestStandaloneUninitializedCliScanAndVerify(_HermeticTempTestCase):
         self.assertEqual(rc_seed, 0, err_seed)
         seed_report = json.loads(out_seed)
         self.assertTrue(seed_report["ok"])
-        self.assertEqual(seed_report["seeded_count"], 15)
+        self.assertEqual(seed_report["seeded_count"], 16)
 
         # 3. Verify fixtures via CLI without queue.db or audit.db.
         rc_ver, out_ver, err_ver = self.run_cli(["traps", "verify", "--json"], cwd=repo)
         self.assertEqual(rc_ver, 0, err_ver)
         ver_report = json.loads(out_ver)
         self.assertTrue(ver_report["ok"])
-        self.assertEqual(ver_report["verified_traps"], 15)
+        self.assertEqual(ver_report["verified_traps"], 16)
         self.assertEqual(ver_report["errors"], [])
 
         # 4. Scan clean polyglot repository and verify zero violations.
         rc_scan_txt, out_scan_txt, err_scan_txt = self.run_cli(["traps", "scan", "."], cwd=repo)
         self.assertEqual(rc_scan_txt, 0, err_scan_txt)
-        self.assertIn("[PASS] Scanned 7 file(s) against 15 active trap(s): zero violations.", out_scan_txt)
+        self.assertIn("[PASS] Scanned 7 file(s) against 16 active trap(s): zero violations.", out_scan_txt)
 
         # Confirm zero SQLite databases were created.
         self.assertTrue((repo / ".stigmerig" / "traps.json").is_file())
@@ -309,7 +309,7 @@ class TestStarterPacksAndMultilineCliFixtures(_HermeticTempTestCase):
         expected_counts = {
             "generic": 1,
             "python": 2,
-            "typescript": 2,
+            "typescript": 3,
             "rust": 4,
             "go": 1,
             "verification": 5,
@@ -343,7 +343,7 @@ class TestStarterPacksAndMultilineCliFixtures(_HermeticTempTestCase):
             ],
         )
         self.assertEqual(rc_seed, 0, err_seed)
-        self.assertEqual(json.loads(out_seed)["seeded_count"], 15)
+        self.assertEqual(json.loads(out_seed)["seeded_count"], 16)
 
         ok_all, errors_all, count_all = verify_trap_fixtures(
             all_reg,
@@ -351,7 +351,7 @@ class TestStarterPacksAndMultilineCliFixtures(_HermeticTempTestCase):
             require_prescriptive_on_promoted=True,
         )
         self.assertTrue(ok_all, errors_all)
-        self.assertEqual(count_all, 15)
+        self.assertEqual(count_all, 16)
 
         rc_ver, _, err_ver = self.run_cli(
             [
@@ -1274,9 +1274,9 @@ class TestRustHygieneAndCfgTestMasking(_HermeticTempTestCase):
         py_hits = audit_content_for_traps(py_src, traps, file_path="src/app.py")
         self.assertEqual({v["trap_id"] for v in py_hits}, {"TRAP-PY-001"})
 
-    def test_traps_py_self_scan_zero_violations_across_all_13_starter_traps(self) -> None:
-        reg_path, active_traps = self._seed_all_traps("self_scan_15.json")
-        self.assertEqual(len(active_traps), 15)
+    def test_traps_py_self_scan_zero_violations_across_all_16_starter_traps(self) -> None:
+        reg_path, active_traps = self._seed_all_traps("self_scan_16.json")
+        self.assertEqual(len(active_traps), 16)
 
         engine_file = Path(__file__).resolve().parent.parent / "src" / "stigmerig" / "traps.py"
         self_violations = audit_file(engine_file, active_traps, repo_root=engine_file.parent.parent.parent)
@@ -1289,16 +1289,47 @@ class TestRustHygieneAndCfgTestMasking(_HermeticTempTestCase):
         self.assertEqual(rc_scan, 0, err_scan)
         report = json.loads(out_scan)
         self.assertTrue(report["ok"])
-        self.assertEqual(report["active_traps"], 15)
+        self.assertEqual(report["active_traps"], 16)
         self.assertEqual(report["scanned_files"], 1)
         self.assertEqual(report["violations"], [])
+
+    def test_trap_ts_003_matches_type_escapes_and_respects_exclusions(self) -> None:
+        _, active_traps = self._seed_all_traps("ts_003.json")
+        ts_003 = [t for t in active_traps if t["trap_id"] == "TRAP-TS-003"]
+        self.assertEqual(len(ts_003), 1)
+
+        tok = "as " + "any"
+        bad_lines = [
+            f"const a = raw {tok};",
+            f"const b = (x {tok}).id;",
+            f"const c = list {tok}[];",
+            f"const d = val {tok} as string;",
+            f"const e = val {tok} // comment",
+            f"const f = val {tok}<T>;",
+            f'const acceptedLit = "{tok}.";',
+        ]
+        for idx, line in enumerate(bad_lines):
+            hits = audit_content_for_traps(line, ts_003, file_path="src/mod.ts")
+            self.assertEqual(len(hits), 1, f"Expected match for case {idx}: {line!r}")
+
+        good_lines = [
+            "const a = raw as unknown;",
+            "const b = val as anything;",
+            'const c = "treat this as any user";',
+        ]
+        for line in good_lines:
+            self.assertEqual(audit_content_for_traps(line, ts_003, file_path="src/mod.ts"), [], line)
+
+        sample = f"const a = raw {tok};\n"
+        self.assertEqual(audit_content_for_traps(sample, ts_003, file_path="src/mod.js"), [])
+        self.assertEqual(audit_content_for_traps(sample, ts_003, file_path="src/mod.test.ts"), [])
 
     def test_appsec_opt_in_pack_and_verify_receipt_cli(self) -> None:
         repo = self.tmp_dir / "appsec_repo"
         (repo / "src").mkdir(parents=True)
-        # --pack all must NOT include appsec traps (remains 15).
+        # --pack all must NOT include appsec traps (remains 16).
         all_reg = repo / "all.json"
-        self.assertEqual(len(seed_starter_traps(all_reg, pack="all", status="promoted")), 15)
+        self.assertEqual(len(seed_starter_traps(all_reg, pack="all", status="promoted")), 16)
 
         appsec_reg = repo / "appsec.json"
         rc_seed, out_seed, err_seed = self.run_cli(["traps", "seed", "--pack", "appsec", "--registry", str(appsec_reg), "--json"], cwd=repo)

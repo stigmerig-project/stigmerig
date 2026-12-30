@@ -334,6 +334,67 @@ class TestPolyglotHealthAndTopology(unittest.TestCase):
         sub_graph, _ = build_polyglot_topology(sub)
         self.assertGreaterEqual(sub_graph.in_degree("lib/helper_mod.py"), 1)
 
+    def _seed_co_change_repo(self, repo: Path) -> None:
+        """Create separate hidden, static, sentinel, and bulk commits for co-change tests."""
+        _git_init_commit(
+            repo,
+            {
+                "secret/DO_NOT_READ_UNLESS_REQUESTED.md": "private\n",
+                "secret/priv_a.py": "P = 1\n",
+                "secret/priv_b.py": "Q = 1\n",
+            },
+            message="init sentinel",
+        )
+        for idx in range(1, 4):
+            _git_init_commit(
+                repo,
+                {
+                    "hidden_a.py": f"A = {idx}\n",
+                    "hidden_b.py": f"B = {idx}\n",
+                    "secret/priv_a.py": f"P = {idx}\n",
+                    "secret/priv_b.py": f"Q = {idx}\n",
+                },
+                message=f"hidden co-commit {idx}",
+            )
+        for idx in range(1, 4):
+            _git_init_commit(
+                repo,
+                {
+                    "static_a.py": f"import static_b\nX = {idx}\n",
+                    "static_b.py": f"S = {idx}\n",
+                },
+                message=f"static co-commit {idx}",
+            )
+        _git_init_commit(repo, {f"bulk_{i}.py": f"V = {i}\n" for i in range(25)}, message="bulk commit")
+
+    def test_topology_co_change_hidden_first_bulk_skip_sentinel_and_fallback(self) -> None:
+        from stigmerig.engine_router import is_native_slice_argv
+        from stigmerig.topology import CoChangeConfig, find_co_change_pairs
+
+        repo = self.tmp_dir / "co_change_repo"
+        self._seed_co_change_repo(repo)
+        cfg = CoChangeConfig(days=90, min_co_commits=3, min_coupling=0.5, max_files_per_commit=20, sentinel_files=("DO_NOT_READ_UNLESS_REQUESTED.md",))
+        res = find_co_change_pairs(repo, graph=None, config=cfg)
+        self.assertEqual(res["bulk_commits_skipped"], 1)
+        self.assertEqual(res["hidden_pairs"], 1)
+        self.assertEqual(len(res["pairs"]), 2)
+        expected_keys = {"a", "b", "co_commits", "commits_a", "commits_b", "coupling", "has_static_edge"}
+        self.assertEqual(set(res["pairs"][0].keys()), expected_keys)
+        self.assertEqual((res["pairs"][0]["a"], res["pairs"][0]["b"], res["pairs"][0]["has_static_edge"]), ("hidden_a.py", "hidden_b.py", False))
+        self.assertEqual(res["pairs"][0]["coupling"], 1.0)
+        self.assertEqual((res["pairs"][1]["a"], res["pairs"][1]["b"], res["pairs"][1]["has_static_edge"]), ("static_a.py", "static_b.py", True))
+        self.assertFalse(any("secret/" in p["a"] or "secret/" in p["b"] for p in res["pairs"]))
+
+        out_plain = io.StringIO()
+        with redirect_stdout(out_plain):
+            self.assertEqual(cli.main(["health", "topology", "--root", str(repo), "--json"]), 0)
+        self.assertNotIn("co_change", json.loads(out_plain.getvalue()))
+
+        out_co = io.StringIO()
+        with redirect_stdout(out_co):
+            self.assertEqual(cli.main(["health", "topology", "--root", str(repo), "--co-change", "--json"]), 0)
+        self.assertIn("co_change", json.loads(out_co.getvalue()))
+        self.assertFalse(is_native_slice_argv(["health", "topology", "--co-change", "--json"]))
 
 
 if __name__ == "__main__":

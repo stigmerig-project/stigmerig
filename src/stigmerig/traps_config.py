@@ -83,7 +83,7 @@ def _parse_rig_governance_scalars(raw: Dict[str, Any], defaults: Dict[str, Any])
         defaults["max_active_plans"] = _validate_non_neg_int(
             raw["max_active_plans"], "max_active_plans", 1
         )
-    for bool_key in ("icm_enabled", "enforce_test_lock", "enforce_code_health"):
+    for bool_key in ("icm_enabled", "enforce_test_lock", "enforce_code_health", "allow_self_approval"):
         raw_flag = raw.get(bool_key)
         if raw_flag is not None:
             if not isinstance(raw_flag, bool):
@@ -300,6 +300,54 @@ def _parse_secrets_rig_config(raw_secrets: Any) -> Tuple[Tuple[re.Pattern[str], 
     return tuple(_validate_secret_pattern_entry(idx, entry) for idx, entry in enumerate(raw_patterns))
 
 
+_EXECUTION_CONTRACT_MAX_ITEMS: int = 4
+_EXECUTION_CONTRACT_MAX_CHARS: int = 160
+
+
+def _parse_execution_contract_rig_config(raw_val: Any) -> Any:
+    """Validate optional execution_contract override in rig.json."""
+    if raw_val is None or isinstance(raw_val, bool):
+        return raw_val
+    if isinstance(raw_val, str):
+        if raw_val.strip().lower() == "default":
+            return "default"
+        raise ValueError("Invalid execution_contract in rig.json: string value must be 'default'")
+    if not isinstance(raw_val, list):
+        raise ValueError("Invalid execution_contract in rig.json: must be bool, 'default', or list of 1..4 strings")
+    if not raw_val:
+        return ()
+    if len(raw_val) > _EXECUTION_CONTRACT_MAX_ITEMS:
+        raise ValueError(f"Invalid execution_contract in rig.json: max {_EXECUTION_CONTRACT_MAX_ITEMS} items")
+    items: List[str] = []
+    for item in raw_val:
+        text = _validate_printable_str(item, "execution_contract item")
+        if len(text) > _EXECUTION_CONTRACT_MAX_CHARS:
+            raise ValueError(f"Invalid execution_contract in rig.json: item exceeds {_EXECUTION_CONTRACT_MAX_CHARS} chars")
+        items.append(text)
+    return tuple(items)
+
+
+def _parse_reference_evidence_rig_config(raw_ref: Any, base_ref: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate optional reference_evidence policy block from rig.json."""
+    if not isinstance(raw_ref, dict):
+        raise ValueError("Invalid reference_evidence in rig.json: must be an object")
+    ref_cfg = dict(base_ref)
+    for bkey in ("enforce", "ci_manifest_only"):
+        if raw_ref.get(bkey) is not None:
+            if not isinstance(raw_ref[bkey], bool):
+                raise ValueError(f"Invalid reference_evidence.{bkey} in rig.json: {raw_ref[bkey]!r}")
+            ref_cfg[bkey] = raw_ref[bkey]
+    if raw_ref.get("required_tags") is not None:
+        tags = _validate_str_list(raw_ref["required_tags"], "reference_evidence.required_tags")
+        ref_cfg["required_tags"] = tuple(t.lower() for t in tags)
+    if raw_ref.get("ttl_days") is not None:
+        ref_cfg["ttl_days"] = _validate_non_neg_int(raw_ref["ttl_days"], "reference_evidence.ttl_days", 1)
+    if "shared_cache_dir" in raw_ref:
+        raw_cache = raw_ref["shared_cache_dir"]
+        ref_cfg["shared_cache_dir"] = None if raw_cache is None else _validate_printable_str(raw_cache, "reference_evidence.shared_cache_dir")
+    return ref_cfg
+
+
 def _parse_workflow_and_scan_rig_config(raw: Dict[str, Any], defaults: Dict[str, Any]) -> None:
     """Parse optional workflow, plan-review, trap, scan, and secret patterns from rig.json."""
     for key in ("plans_dir", "retros_dir"):
@@ -324,6 +372,12 @@ def _parse_workflow_and_scan_rig_config(raw: Dict[str, Any], defaults: Dict[str,
     if raw.get("secrets") is not None:
         defaults["secrets"] = {"extra_patterns": _parse_secrets_rig_config(raw["secrets"])}
 
+    if raw.get("reference_evidence") is not None:
+        defaults["reference_evidence"] = _parse_reference_evidence_rig_config(raw["reference_evidence"], defaults["reference_evidence"])
+
+    if "execution_contract" in raw:
+        defaults["execution_contract"] = _parse_execution_contract_rig_config(raw["execution_contract"])
+
 
 def _default_rig_config() -> Dict[str, Any]:
     """Return default StigmeRig rig.json configuration values."""
@@ -345,6 +399,7 @@ def _default_rig_config() -> Dict[str, Any]:
         "test_lock_mode": "all",
         "test_lock_exclude_globs": (),
         "enforce_code_health": False,
+        "allow_self_approval": None,
         "max_health_waiver_overshoot_pct": 25,
         "max_diff_lines": 400,
         "control_bands": {},
@@ -360,6 +415,14 @@ def _default_rig_config() -> Dict[str, Any]:
             "default_targets": (),
         },
         "secrets": {"extra_patterns": ()},
+        "reference_evidence": {
+            "enforce": False,
+            "required_tags": ("ui-reference",),
+            "ttl_days": 90,
+            "ci_manifest_only": False,
+            "shared_cache_dir": None,
+        },
+        "execution_contract": None,
     }
 
 

@@ -17,6 +17,7 @@ from typing import Any, Mapping, Sequence
 
 __all__ = [
     "GENESIS_HASH",
+    "check_claim_execution_contract_parity",
     "normalize_volatile_fields",
     "run_conformance",
     "main",
@@ -495,8 +496,107 @@ def _check_audit_hash_golden_vectors(cwd: Path) -> str | None:
     return _verify_worm_tag_anchors()
 
 
-def run_conformance(bin_cmd: Sequence[str] | None = None) -> dict[str, Any]:
-    """Run all 7 black-box conformance cases against a fresh temp StigmeRig directory."""
+def _set_rig_exec_contract(cwd: Path, value: Any) -> None:
+    from stigmerig.safe_io import read_regular_nonlink_json
+
+    rig_json = cwd / ".stigmerig" / "rig.json"
+    cfg = read_regular_nonlink_json(rig_json) if rig_json.exists() else {}
+    if value == "__DELETE__":
+        cfg.pop("execution_contract", None)
+    else:
+        cfg["execution_contract"] = value
+    rig_json.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+
+def _verify_json_claim_contract(proc: subprocess.CompletedProcess[str], expect_contract: Any, label: str) -> tuple[Any, str | None]:
+    data, err = _parse_json_stdout(proc)
+    if err or not isinstance(data, dict):
+        return None, err or f"{label} claim JSON not object"
+    if expect_contract is None and "execution_contract" in data:
+        return None, f"{label} claim unexpectedly emitted execution_contract"
+    if expect_contract is not None and data.get("execution_contract") != expect_contract:
+        return None, f"{label} claim execution_contract mismatch: {data.get('execution_contract')!r}"
+    return data, None
+
+
+def _compare_claim_stdout(
+    py_cmd: Sequence[str], rs_cmd: Sequence[str] | None, dirs: tuple[Path, Path], base_env: Mapping[str, str],
+    args: Sequence[str], expect_contract: Any,
+) -> str | None:
+    py_cwd, rs_cwd = dirs
+    py_proc = _run_cli(py_cmd, ["task", "claim", *args], py_cwd, {**base_env, "STIGMERIG_ENGINE": "python"})
+    if py_proc.returncode != 0:
+        return f"python claim failed: {py_proc.stderr.strip()[:160]}"
+    is_json = "--json" in args
+    py_data = None
+    if is_json:
+        py_data, err = _verify_json_claim_contract(py_proc, expect_contract, "python")
+        if err:
+            return err
+    if rs_cmd is None:
+        return None
+    rs_env = {k: v for k, v in base_env.items() if k != "STIGMERIG_BIN"} if rs_cmd == py_cmd else dict(base_env)
+    rs_env["STIGMERIG_ENGINE"] = "rust"
+    rs_proc = _run_cli(rs_cmd, ["task", "claim", *args], rs_cwd, rs_env)
+    if rs_proc.returncode != 0:
+        return f"rust claim failed: {rs_proc.stderr.strip()[:160]}"
+    if is_json:
+        rs_data, r_err = _verify_json_claim_contract(rs_proc, expect_contract, "rust")
+        if r_err:
+            return r_err
+        assert py_data is not None and rs_data is not None
+        return None if rs_data.get("execution_contract") == py_data.get("execution_contract") else "rust/python JSON mismatch"
+    return None if rs_proc.stdout.strip() == py_proc.stdout.strip() else "rust/python claim text mismatch"
+
+
+def _seed_claim_rig(py_cmd: Sequence[str], cwd: Path, env: Mapping[str, str], tid: str, cfg_val: Any) -> str | None:
+    if _run_cli(py_cmd, ["init"], cwd, env).returncode != 0:
+        return f"init failed for {tid}"
+    if _run_cli(py_cmd, ["task", "create", "--id", tid, "--title", tid], cwd, env).returncode != 0:
+        return f"create failed for {tid}"
+    _set_rig_exec_contract(cwd, cfg_val)
+    return None
+
+
+def _check_claim_execution_contract_parity(cmd: Sequence[str], cwd: Path, env: Mapping[str, str]) -> str | None:
+    """Case 8: verify Python/Rust task claim parity for execution_contract opt-in cases."""
+    from stigmerig.db_templates import LAYER2_EXECUTION_CONTRACT
+    from stigmerig.engine_router import resolve_rust_binary
+
+    py_cmd = [sys.executable, "-m", "stigmerig"]
+    rs_cmd = cmd if (cmd != py_cmd) else (py_cmd if resolve_rust_binary() is not None else None)
+    default_list = list(LAYER2_EXECUTION_CONTRACT)
+    custom = ["Verify inputs first.", "Report blockers neutrally."]
+    matrix = (
+        ("TSK-EC-OMIT", "__DELETE__", ["--id", "TSK-EC-OMIT", "--agent", "builder-a", "--json"], None),
+        ("TSK-EC-DEF", "default", ["--id", "TSK-EC-DEF", "--agent", "builder-a", "--json"], default_list),
+        ("TSK-EC-TXT", "default", ["--next", "--agent", "builder-a"], default_list),
+        ("TSK-EC-CUST", custom, ["--id", "TSK-EC-CUST", "--agent", "builder-a", "--json"], custom),
+    )
+    for tid, cfg_val, claim_args, expected in matrix:
+        with tempfile.TemporaryDirectory(prefix="stigmerig-ec-py-") as t_py, tempfile.TemporaryDirectory(prefix="stigmerig-ec-rs-") as t_rs:
+            py_cwd, rs_cwd = Path(t_py), Path(t_rs)
+            if err := (_seed_claim_rig(py_cmd, py_cwd, env, tid, cfg_val) or _seed_claim_rig(py_cmd, rs_cwd, env, tid, cfg_val)):
+                return err
+            if err := _compare_claim_stdout(py_cmd, rs_cmd, (py_cwd, rs_cwd), env, claim_args, expected):
+                return f"{tid}: {err}"
+    return None
+
+
+def check_claim_execution_contract_parity(bin_cmd: Sequence[str] | None = None) -> dict[str, Any]:
+    """Run opt-in Python/Rust task claim parity checks across execution_contract modes."""
+    cmd = _resolve_bin_cmd(bin_cmd)
+    env = _build_clean_env()
+    err = _check_claim_execution_contract_parity(cmd, Path.cwd(), env)
+    return {"ok": err is None, "error": err}
+
+
+def run_conformance(
+    bin_cmd: Sequence[str] | None = None,
+    *,
+    include_claim_parity: bool = False,
+) -> dict[str, Any]:
+    """Run the 7 locked black-box conformance cases (plus optional claim parity check)."""
     cmd = _resolve_bin_cmd(bin_cmd)
     env = _build_clean_env()
     failures: list[dict[str, str]] = []
@@ -507,7 +607,7 @@ def run_conformance(bin_cmd: Sequence[str] | None = None) -> dict[str, Any]:
         if init_proc.returncode != 0:
             reason = f"init exited {init_proc.returncode}: {init_proc.stderr.strip()[:200]}"
             return {"ok": False, "cases_passed": 0, "failures": [{"case": "init", "reason": reason}]}
-        cases = (
+        cases: list[tuple[str, Any]] = [
             ("help", lambda: _check_help(cmd, cwd, env)),
             ("guide_json", lambda: _check_guide_json(cmd, cwd, env)),
             ("task_lifecycle_sod", lambda: _check_task_lifecycle_sod(cmd, cwd, env)),
@@ -515,7 +615,9 @@ def run_conformance(bin_cmd: Sequence[str] | None = None) -> dict[str, Any]:
             ("traps_scan_root", lambda: _check_traps_scan_root(cmd, cwd, env)),
             ("audit_verify_json", lambda: _check_audit_verify_json(cmd, cwd, env)),
             ("audit_hash_golden_vectors", lambda: _check_audit_hash_golden_vectors(cwd)),
-        )
+        ]
+        if include_claim_parity:
+            cases.append(("claim_execution_contract_parity", lambda: _check_claim_execution_contract_parity(cmd, cwd, env)))
         for name, fn in cases:
             err = fn()
             if err is None:
@@ -529,8 +631,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint emitting conformance JSON and exit code 0 iff ok."""
     parser = argparse.ArgumentParser(description="StigmeRig black-box CLI conformance runner")
     parser.add_argument("--bin", dest="bin_cmd", default=None, help="Target stigmerig binary or command")
+    parser.add_argument("--include-claim-parity", action="store_true", dest="include_claim_parity", help="Also run Python/Rust claim execution_contract parity checks")
     args = parser.parse_args(argv)
-    result = run_conformance(bin_cmd=args.bin_cmd)
+    if args.include_claim_parity:
+        result = run_conformance(bin_cmd=args.bin_cmd, include_claim_parity=True)
+    else:
+        result = run_conformance(bin_cmd=args.bin_cmd)
     sys.stdout.write(json.dumps(result, indent=2) + "\n")
     return 0 if result["ok"] else 1
 

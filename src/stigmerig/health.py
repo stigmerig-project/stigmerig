@@ -687,7 +687,28 @@ def _add_topology_subparser(sub: Any) -> None:
     p.add_argument("--orphans", action="store_true", help="Report non-entrypoint zero-inbound modules")
     p.add_argument("--min-age-days", type=int, default=90, help="Age threshold in days for --fail-on-orphans")
     p.add_argument("--fail-on-orphans", action="store_true", help="Exit 1 when aged orphans meet --min-age-days")
+    p.add_argument("--co-change", action="store_true", help="Report git temporal co-change coupling pairs")
+    p.add_argument("--co-change-days", type=int, default=90, help="Git history window in days for --co-change")
+    p.add_argument("--min-co-commits", type=int, default=3, help="Minimum shared commits for --co-change")
+    p.add_argument("--min-coupling", type=float, default=0.5, help="Minimum Jaccard coupling ratio (0.0-1.0)")
+    p.add_argument("--max-commit-files", type=int, default=20, help="Skip bulk commits touching more than N files")
     p.add_argument("--json", action="store_true")
+
+
+def _validate_co_change_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    """Validate optional --co-change numeric bounds."""
+    days = getattr(args, "co_change_days", None)
+    if days is not None and (isinstance(days, bool) or days < 1):
+        parser.error("--co-change-days must be an integer >= 1")
+    min_co = getattr(args, "min_co_commits", None)
+    if min_co is not None and (isinstance(min_co, bool) or min_co < 1):
+        parser.error("--min-co-commits must be an integer >= 1")
+    min_cpl = getattr(args, "min_coupling", None)
+    if min_cpl is not None and (isinstance(min_cpl, bool) or not (0.0 <= float(min_cpl) <= 1.0)):
+        parser.error("--min-coupling must be between 0.0 and 1.0")
+    max_files = getattr(args, "max_commit_files", None)
+    if max_files is not None and (isinstance(max_files, bool) or max_files < 1):
+        parser.error("--max-commit-files must be an integer >= 1")
 
 
 def validate_health_cli_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
@@ -697,6 +718,7 @@ def validate_health_cli_args(args: argparse.Namespace, parser: argparse.Argument
     min_age = getattr(args, "min_age_days", None)
     if min_age is not None and (isinstance(min_age, bool) or min_age < 0):
         parser.error("--min-age-days must be a non-negative integer")
+    _validate_co_change_args(args, parser)
 
 
 def _resolve_health_rig_dir(args: argparse.Namespace, root_path: Path) -> Path:
@@ -860,6 +882,18 @@ def _run_topology(args: argparse.Namespace) -> int:
     }
     if orphans is not None:
         payload["orphans"] = orphans
+    if bool(getattr(args, "co_change", False)):
+        from stigmerig.topology import CoChangeConfig, find_co_change_pairs
+
+        cfg = CoChangeConfig(
+            days=int(args.co_change_days),
+            min_co_commits=int(args.min_co_commits),
+            min_coupling=float(args.min_coupling),
+            max_files_per_commit=int(args.max_commit_files),
+            extra_pruned_dirs=defaults["extra_pruned_dirs"],
+            sentinel_files=defaults["sentinel_files"],
+        )
+        payload["co_change"] = find_co_change_pairs(str(root), graph, cfg)
     return _emit_result(payload, bool(getattr(args, "json", False)))
 
 

@@ -292,7 +292,7 @@ where
     guard_db_paths_and_ancestors(rig_dir, &audit_path, true)?;
 
     let conn = Connection::open(&queue_path)
-        .map_err(|e| StigmerigError::Storage(format!("open queue.db failed: {e}")))?;
+        .map_err(|e| StigmerigError::Storage(format!("open queue.db failed: {e}; Fix: run 'stigmerig init'")))?;
     let _ = conn.busy_timeout(Duration::from_secs(5));
     apply_wal_pragmas(&conn)?;
     guard_db_paths_and_ancestors(rig_dir, &audit_path, true)?;

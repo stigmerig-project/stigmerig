@@ -28,6 +28,7 @@ def test_build_profile_rig_patch_valid_and_invalid() -> None:
         "enforce_code_health": True,
         "max_pending_review": 3,
         "allowed_teams": ["default"],
+        "allow_self_approval": False,
     }
 
     enterprise = build_profile_rig_patch(" ENTERPRISE ")
@@ -35,6 +36,7 @@ def test_build_profile_rig_patch_valid_and_invalid() -> None:
         "enforce_code_health": True,
         "max_pending_review": 3,
         "allowed_teams": ["default"],
+        "allow_self_approval": False,
         "budgets": {"max_tokens": 500000, "warn_ratio": 0.8},
         "mcp": {"denied_tools": []},
         "plan_review": {"independence_mode": "cross_model"},

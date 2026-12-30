@@ -829,7 +829,9 @@ class StigmeRigDB(_DBSchemaMixin, _DBTasksMixin):
         self._ensure_queue_ready()
         self._ensure_audit_ready()
         now = utc_now_iso()
-        task, early = self._check_complete_preconditions(task_id, agent, parsed["norm_follow_ups"], now)
+        task, early = self._check_complete_preconditions(
+            task_id, agent, parsed["norm_follow_ups"], now, opts["evidence_paths"],
+        )
         if early is not None or task is None:
             return early or (False, f"Task {task_id} not found")
         evidence_records = self._enforce_complete_gates(task, agent, parsed["verifier"], parsed, opts)

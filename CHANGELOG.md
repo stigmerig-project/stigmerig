@@ -3,6 +3,20 @@
 All notable public changes to StigmeRig are documented in this file.
 This project uses Semantic Versioning and keeps zero runtime dependencies (`dependencies = []`).
 
+## [1.1.0] - 2026-12-30
+
+### Added
+
+- **Reference Evidence Verifier (`traps_references.py`, `traps verify-references`):** Added fail-closed Schema v1 validation for `reference_digest.json` captures, chunked SHA-256 and PNG/JPEG/WebP magic-byte verification, pre-resolve path confinement, `safe_io` non-null `stop_root`, `--manifest-only`, TTL checks, and anti-gaming checks for `GATED_*` and `OFFLINE_UNAVAILABLE` (`human:<id>` approval). Wired shared gate into `task done` and `task approve` under optional `rig.json` `reference_evidence`.
+- **Balanced Layer-2 Execution Contract (`db_templates.py`, `cli_dispatch.py`, `commands.rs`):** Added a balanced 39-word Layer-2 contract to `TSK-*.md` scaffolds and opt-in `rig.json` `execution_contract` (`"default"`, `true`, or `1..4` lines `<= 160` chars) with matching Python and Rust `task claim` output. Added `conformance.py --include-claim-parity` while preserving the locked 7-case `run_conformance()` contract.
+- **TypeScript Trap & Co-Change Topology (`eaba5f0`):** Added `TRAP-TS-003` and git co-change coupling metrics in `health topology`.
+- **Behavioral Persona Chaos Suite (`8c94434`):** Added 4-wave persona chaos tests (`tests/chaos/`) and CLI/policy/parity hardening.
+
+### Fixed
+
+- **UI Delta Refresh & Lifecycle Cleanup (`plugin_contract.js:531`, `ui_lifecycle.py`):** Replaced empty `.catch(() => {})` (`TRAP-TS-002`) with debug logging and defined `_terminate_pid(pid)` for background UI startup cleanup.
+- **Policy & Claim Test Parity:** Aligned stale test expectations in `test_mcp_policy_diff_tool.py`, `test_policy_apply.py`, `test_policy_diff.py`, `test_profiles_and_doctor.py`, and `test_review_backpressure_and_friction.py` with `allow_self_approval: False` and claim metadata (`lease_until`, `context_path`).
+
 ## [1.0.0] - 2026-12-26
 
 ### Added

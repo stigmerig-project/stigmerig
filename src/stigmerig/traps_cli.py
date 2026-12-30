@@ -127,6 +127,19 @@ def _validate_scan_or_freshness_args(args: argparse.Namespace, subcommand: str, 
         raise ValueError("--stale-days must be a positive integer")
 
 
+def _validate_verify_references_args(args: argparse.Namespace, rig_dir: Optional[Path] = None) -> None:
+    """Validate `traps verify-references` path and TTL CLI arguments upfront."""
+    _validate_receipt_file_arg(args, rig_dir)
+    raw_file = str(getattr(args, "file", ""))
+    _validate_trap_scan_paths([raw_file], rig_dir, fail_on_airgap=True)
+    raw_cache = getattr(args, "shared_cache_dir", None)
+    if raw_cache is not None:
+        _validate_trap_scan_paths([raw_cache], rig_dir, fail_on_airgap=True)
+    max_age = getattr(args, "max_age_days", None)
+    if max_age is not None and (isinstance(max_age, bool) or not isinstance(max_age, int) or max_age < 1):
+        raise ValueError("--max-age-days must be a positive integer")
+
+
 def validate_traps_cli_args(args: argparse.Namespace, rig_dir: Optional[Path] = None) -> Path:
     """Validate `stigmerig traps` CLI arguments before touching disk or state."""
     reg_path = _resolve_default_registry_path(args, rig_dir)
@@ -134,6 +147,8 @@ def validate_traps_cli_args(args: argparse.Namespace, rig_dir: Optional[Path] = 
     subcommand = getattr(args, "subcommand", None)
     if subcommand == "verify-receipt":
         _validate_receipt_file_arg(args, rig_dir)
+    elif subcommand == "verify-references":
+        _validate_verify_references_args(args, rig_dir)
     elif subcommand in ("scan", "freshness"):
         _validate_scan_or_freshness_args(args, subcommand, rig_dir)
     return reg_path
@@ -143,8 +158,20 @@ def _add_specs(parser: Any, specs: Sequence[Tuple[Tuple[str, ...], Dict[str, Any
         parser.add_argument(*flags, **opts)
 
 
+def _add_verify_references_parser(traps_sub: Any) -> None:
+    """Register `traps verify-references` subparser."""
+    _add_specs(traps_sub.add_parser("verify-references", help="Validate a reference_digest.json evidence manifest"), (
+        (("--file",), {"required": True, "help": "Path to reference_digest.json"}),
+        (("--manifest-only",), {"action": "store_true", "dest": "manifest_only", "help": "Validate schema/hashes without requiring binaries on disk"}),
+        (("--max-age-days",), {"type": int, "default": None, "dest": "max_age_days", "help": "Staleness TTL in days (default: rig.json or 90)"}),
+        (("--strict-ttl",), {"action": "store_true", "dest": "strict_ttl", "help": "Exit 1 if reference digest exceeds TTL"}),
+        (("--shared-cache-dir",), {"default": None, "dest": "shared_cache_dir", "help": "Optional shared reference binary cache directory"}),
+        (("--json",), {"action": "store_true", "help": "Emit structured JSON validation result"}),
+    ))
+
+
 def _add_freshness_and_receipt_parsers(traps_sub: Any) -> None:
-    """Register `traps freshness` and `traps verify-receipt` subparsers."""
+    """Register `traps freshness`, `traps verify-receipt`, and `traps verify-references` subparsers."""
     _add_specs(traps_sub.add_parser("freshness", help="Check annotation expiration and stale tracked files"), (
         (("paths",), {"nargs": "*", "default": None, "help": "Files or directories to check (defaults to repo root)"}),
         (("--targets-json",), {"default": None, "dest": "targets_json", "help": "Platform targets / freshness override JSON"}),
@@ -156,6 +183,7 @@ def _add_freshness_and_receipt_parsers(traps_sub: Any) -> None:
         (("--file",), {"required": True, "help": "Path to Hunter-Verifier receipt JSON"}),
         (("--json",), {"action": "store_true", "help": "Emit structured JSON validation result"}),
     ))
+    _add_verify_references_parser(traps_sub)
 
 
 def _add_scan_parser(traps_sub: Any) -> None:
@@ -873,6 +901,56 @@ def _emit_conflicting_flags(args: argparse.Namespace, exc: _ConflictingFlagsErro
     return 2
 
 
+def _run_verify_references_cli(args: argparse.Namespace, rig_dir: Path) -> int:
+    """Execute `stigmerig traps verify-references` honoring CLI > rig.json > default precedence."""
+    from stigmerig.traps_config import load_rig_config
+    from stigmerig.traps_references import ReferenceVerifyOptions, verify_reference_digest
+
+    ref_cfg = load_rig_config(rig_dir).get("reference_evidence", {})
+    max_age = getattr(args, "max_age_days", None)
+    ttl_days = max_age if max_age is not None else int(ref_cfg.get("ttl_days", 90))
+    ci_env = os.environ.get("CI", "").strip().lower() in {"1", "true", "yes"}
+    manifest_only = bool(getattr(args, "manifest_only", False)) or (ci_env and bool(ref_cfg.get("ci_manifest_only", False)))
+    cache_arg = getattr(args, "shared_cache_dir", None)
+    shared_cache = cache_arg if cache_arg is not None else ref_cfg.get("shared_cache_dir")
+    stop_root = _resolve_ws_root(rig_dir) or Path(args.file).resolve().parent
+    opts = ReferenceVerifyOptions(
+        max_age_days=ttl_days,
+        strict_ttl=bool(getattr(args, "strict_ttl", False)),
+        manifest_only=manifest_only,
+        shared_cache_dir=shared_cache,
+        stop_root=stop_root,
+    )
+    res = verify_reference_digest(args.file, options=opts)
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=2))
+    elif res["ok"]:
+        print(f"[PASS] Verified reference digest ({res['status']}, {res['verified_files']} file(s)).")
+    else:
+        for msg in res.get("errors", []):
+            print(f"[ERROR] {msg}", file=sys.stderr)
+    return 0 if res["ok"] else 1
+
+
+def _dispatch_traps_subcommand(sub: str, args: argparse.Namespace, rig_dir: Path, reg_path: Path) -> int:
+    """Dispatch validated `stigmerig traps` subcommands to their handlers."""
+    handlers = {
+        "scan": lambda: _run_scan_cli(args, rig_dir, reg_path),
+        "verify": lambda: _run_verify_cli(args, reg_path),
+        "seed": lambda: _run_seed_cli(args, reg_path),
+        "register": lambda: _run_register_cli(args, reg_path),
+        "promote": lambda: _run_promote_cli(args, reg_path),
+        "dismiss": lambda: _run_dismiss_cli(args, reg_path),
+        "freshness": lambda: _run_freshness_cli(args, rig_dir),
+        "verify-receipt": lambda: _run_verify_receipt_cli(args),
+        "verify-references": lambda: _run_verify_references_cli(args, rig_dir),
+    }
+    handler = handlers.get(sub)
+    if handler is None:
+        raise ValueError(f"Unknown traps subcommand: {sub}")
+    return handler()
+
+
 def run_traps_command(args: argparse.Namespace, rig_dir: Path) -> int:
     """Execute a `stigmerig traps` subcommand and return an exit status code."""
     try:
@@ -882,22 +960,6 @@ def run_traps_command(args: argparse.Namespace, rig_dir: Path) -> int:
             raise _ConflictingFlagsError("CONFLICTING_FLAGS: --root cannot be combined with --staged")
     except _ConflictingFlagsError as exc:
         return _emit_conflicting_flags(args, exc)
-    if sub == "scan":
-        return _run_scan_cli(args, rig_dir, reg_path)
-    if sub == "verify":
-        return _run_verify_cli(args, reg_path)
-    if sub == "seed":
-        return _run_seed_cli(args, reg_path)
-    if sub == "register":
-        return _run_register_cli(args, reg_path)
-    if sub == "promote":
-        return _run_promote_cli(args, reg_path)
-    if sub == "dismiss":
-        return _run_dismiss_cli(args, reg_path)
-    if sub == "freshness":
-        return _run_freshness_cli(args, rig_dir)
-    if sub == "verify-receipt":
-        return _run_verify_receipt_cli(args)
-    raise ValueError(f"Unknown traps subcommand: {sub}")
+    return _dispatch_traps_subcommand(sub, args, rig_dir, reg_path)
 
 __all__ = ["add_traps_parser", "run_traps_command", "validate_traps_cli_args"]

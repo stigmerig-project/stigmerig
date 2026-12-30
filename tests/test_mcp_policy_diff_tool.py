@@ -168,7 +168,7 @@ def test_stateless_missing_and_uninitialized_rig_zero_writes(tmp_path: Path) -> 
     assert empty_data["ok"] is True
     assert empty_data["exit_code"] == 0
     assert empty_data["current_profile_guess"] == "none"
-    assert empty_data["additions"] == {"enforce_code_health": True, "max_pending_review": 3, "allowed_teams": ["default"]}
+    assert empty_data["additions"] == {"enforce_code_health": True, "max_pending_review": 3, "allowed_teams": ["default"], "allow_self_approval": False}
     assert empty_data["changes"] == {}
     assert list(empty_rig.iterdir()) == []
 
@@ -178,7 +178,7 @@ def test_profile_progression_changes_and_cli_parity(tmp_path: Path) -> None:
     solo_cfg = merge_rig_profile_dict({}, "solo")
     s2t = _assert_diff_parity(tmp_path / "s2t", solo_cfg, "team", req_id=30)
     assert s2t["current_profile_guess"] == "solo"
-    assert s2t["additions"] == {"max_pending_review": 3, "allowed_teams": ["default"]}
+    assert s2t["additions"] == {"max_pending_review": 3, "allowed_teams": ["default"], "allow_self_approval": False}
 
     team_cfg = merge_rig_profile_dict(solo_cfg, "team")
     t2e = _assert_diff_parity(tmp_path / "t2e", team_cfg, "enterprise", req_id=31)

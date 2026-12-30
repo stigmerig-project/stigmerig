@@ -199,6 +199,29 @@ STARTER_TRAP_PACKS: Dict[str, Tuple[Dict[str, Any], ...]] = {
                 "negative": "await syncRemoteState().catch((err) => { console.error('sync failed', err); throw err; });",
             },
         },
+        {
+            "trap_id": "TRAP-TS-003",
+            "domain": "typescript-hygiene",
+            "title": "Unsafe TypeScript Any Type Assertion",
+            # Accepted limitation: string literals such as "as any." can match when the lexer does not mask strings.
+            "trigger_pattern": r"\bas[ \t]+any(?:\[\s*\])?(?:[ \t]*[;,)\]}|&?:./<>]|[ \t]+as[ \t]|$)",
+            "forbidden_claim_or_action": (
+                "Bypassing TypeScript static type checking with an 'as any' type assertion."
+            ),
+            "remediation": (
+                "Replace 'as any' with 'unknown' plus a runtime type guard or narrow interface per @typescript-eslint/no-explicit-any."
+            ),
+            "match_mode": "line",
+            "target_globs": [
+                "**/*.ts",
+                "**/*.tsx",
+                *_NON_TEST_CODE_GLOBS,
+            ],
+            "fixtures": {
+                "positive": "const parsed = rawPayload " + "as any;",
+                "negative": "const parsed: unknown = rawPayload;",
+            },
+        },
     ),
     "rust": (
         {

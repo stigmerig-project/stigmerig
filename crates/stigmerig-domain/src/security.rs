@@ -37,16 +37,25 @@ pub fn constant_time_eq_hex(lhs: &str, rhs: &str) -> bool {
     a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
 }
 
+/// Split normalized actor identity into `(prefix, leaf)` matching `db_helpers.py:_split_actor_prefix_leaf`.
+fn split_actor_prefix_leaf(ident: &str) -> (String, String) {
+    let cleaned = ident.trim().trim_start_matches('@').to_ascii_lowercase();
+    let before_host = cleaned.split('@').next().unwrap_or("");
+    let parts: Vec<&str> = before_host
+        .split(['/', ':'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    if let Some((leaf, prefix)) = parts.split_last() {
+        (prefix.join("/"), (*leaf).to_string())
+    } else {
+        (String::new(), String::new())
+    }
+}
+
 /// Extract normalized leaf principal matching `db_helpers.py:_extract_agent_principal`.
 #[must_use]
 pub fn extract_agent_principal(ident: &str) -> String {
-    let cleaned = ident.trim().trim_start_matches('@').to_ascii_lowercase();
-    let before_host = cleaned.split('@').next().unwrap_or("");
-    before_host
-        .split(['/', ':'])
-        .rfind(|part| !part.is_empty())
-        .unwrap_or("")
-        .to_string()
+    split_actor_prefix_leaf(ident).1
 }
 
 /// Check composite anti-self-approval (`seat/agent`, `agent@host`, `role:agent`).
@@ -60,9 +69,19 @@ pub fn is_self_approval(actor: &str, verifier: &str) -> bool {
     if actor_s.eq_ignore_ascii_case(verifier_s) {
         return true;
     }
-    let pa = extract_agent_principal(actor_s);
-    let pv = extract_agent_principal(verifier_s);
-    !pa.is_empty() && pa == pv
+    let (pref_a, leaf_a) = split_actor_prefix_leaf(actor_s);
+    let (pref_v, leaf_v) = split_actor_prefix_leaf(verifier_s);
+    if leaf_a.is_empty() || leaf_a != leaf_v {
+        return false;
+    }
+    if leaf_a.chars().all(|c| c.is_ascii_digit())
+        && !pref_a.is_empty()
+        && !pref_v.is_empty()
+        && pref_a != pref_v
+    {
+        return false;
+    }
+    true
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -148,5 +167,15 @@ mod tests {
         }
         assert_eq!(redact_sentinel_path("src/stigmerig/safe.py"), "src/stigmerig/safe.py");
         assert_eq!(redact_sentinel_path("docs/personalization.md"), "docs/personalization.md");
+    }
+
+    #[test]
+    fn self_approval_allows_distinct_numeric_slot_prefixes() {
+        assert!(!is_self_approval("b/1", "v/1"));
+        assert!(!is_self_approval("builder/1", "verifier/1"));
+        assert!(is_self_approval("builder/1", "1"));
+        assert!(is_self_approval("builder/1", "builder/1@host"));
+        assert!(is_self_approval("seat-1/coder-a", "coder-a@host"));
+        assert!(is_self_approval("seat-1/coder-a", "role:coder-a"));
     }
 }

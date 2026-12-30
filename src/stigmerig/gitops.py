@@ -372,7 +372,7 @@ def _classify_single_worktree(
     elif probe_error is not None:
         cls, reason = "live_pid", f"probe_error: {probe_error}"
     elif active_procs:
-        cls, reason = "live_pid", f"active_git_processes: {len(active_procs)}"
+        cls, reason = "live_pid", f"active_git_processes: {len(active_procs)} (pass --force if unrelated repo)"
     elif (marker := _detect_worktree_op_marker(wt_path, is_locked)) is not None:
         cls, reason = "live_pid", f"worktree_op_marker: {marker}"
     elif is_reparse_or_junction(wt_path / ".git"):
@@ -461,7 +461,7 @@ def prune_clean_orphan_worktree(
     except GitProbeError as exc:
         return {"ok": False, "status": "BLOCKED", "path": str(wt), "removed": False, "error": str(exc)}
     if procs:
-        return {"ok": False, "status": "BLOCKED", "path": str(wt), "removed": False, "error": f"active_git_processes: {len(procs)}"}
+        return {"ok": False, "status": "BLOCKED", "path": str(wt), "removed": False, "error": f"active_git_processes: {len(procs)} (pass --force if unrelated repo)"}
     locked_map = {_norm_path_key(p): locked for p, locked in _parse_worktree_porcelain(root)}
     if (marker := _detect_worktree_op_marker(wt, locked_map.get(_norm_path_key(wt), False))) is not None:
         return {"ok": False, "status": "BLOCKED", "path": str(wt), "removed": False, "error": f"worktree_op_marker: {marker}"}

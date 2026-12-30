@@ -89,13 +89,14 @@ def test_policy_apply_idempotent_preserves_nested_custom_subkeys(tmp_path: Path)
     assert first["ok"] is True
     assert first["exit_code"] == 0
     assert first["applied"] is True
-    assert first["additions"] == {"budgets.warn_ratio": 0.8, "mcp.denied_tools": []}
+    assert first["additions"] == {"allow_self_approval": False, "budgets.warn_ratio": 0.8, "mcp.denied_tools": []}
     assert first["changes"] == {}
 
     expected_after = {
         "enforce_code_health": True,
         "max_pending_review": 5,
         "allowed_teams": ["platform", "default"],
+        "allow_self_approval": False,
         "budgets": {"max_tokens": 120000, "warn_ratio": 0.8},
         "mcp": {"denied_tools": [], "allowed_tools": ["stigmerig_guide"]},
         "plan_review": {"independence_mode": "zero_episode"},

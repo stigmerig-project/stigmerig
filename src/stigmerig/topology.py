@@ -6,6 +6,7 @@ from stigmerig.result_types import log_suppressed_error
 
 import ast
 from collections import deque
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
@@ -13,6 +14,7 @@ import subprocess
 import time
 from typing import Any, Iterable, Iterator, Sequence
 
+from stigmerig.safe_io import run_git_bounded
 from stigmerig.traps import DEFAULT_PRUNED_DIRS, _is_link_or_junction
 
 
@@ -991,3 +993,140 @@ def find_orphan_modules(root: Path | str, graph: Any) -> list[dict[str, Any]]:
             continue
         orphans.append({"path": node, "in_degree": 0, "age_days": _git_file_age_days(root_path, node)})
     return orphans
+
+
+@dataclass(frozen=True)
+class CoChangeConfig:
+    """Configuration options for git temporal co-change coupling analysis."""
+
+    days: int = 90
+    min_co_commits: int = 3
+    min_coupling: float = 0.5
+    max_files_per_commit: int = 20
+    limit: int = 20
+    extra_pruned_dirs: tuple[str, ...] = ()
+    sentinel_files: tuple[str, ...] = ()
+
+
+def _append_co_change_commit(
+    commits: list[list[str]],
+    current: list[str] | None,
+    max_files_per_commit: int,
+) -> int:
+    """Append commit file list unless oversized; return 1 if skipped as bulk."""
+    if current is None:
+        return 0
+    if len(current) > max_files_per_commit:
+        return 1
+    if current:
+        commits.append(current)
+    return 0
+
+
+def _collect_git_co_change_commits(
+    root: Path,
+    days: int,
+    max_files_per_commit: int,
+) -> tuple[list[list[str]], int]:
+    """Collect commit file lists from bounded git log while skipping bulk commits."""
+    prefix_proc = run_git_bounded(["rev-parse", "--show-prefix"], cwd=root)
+    prefix = prefix_proc.stdout.strip().rstrip("/") if prefix_proc.returncode == 0 else ""
+    prefix_slash = f"{prefix}/" if prefix else ""
+    log_proc = run_git_bounded(
+        ["-c", "core.quotepath=false", "log", f"--since={days}.days", "--name-only", "--pretty=format:COMMIT:%H", "--", "."],
+        cwd=root,
+    )
+    if log_proc.returncode != 0:
+        return [], 0
+    commits: list[list[str]] = []
+    current: list[str] | None = None
+    skipped_bulk = 0
+    for raw in log_proc.stdout.splitlines():
+        line = raw.strip()
+        if line.startswith("COMMIT:"):
+            skipped_bulk += _append_co_change_commit(commits, current, max_files_per_commit)
+            current = []
+        elif line and current is not None:
+            norm = line.replace("\\", "/")
+            if not prefix_slash or norm.startswith(prefix_slash):
+                current.append(norm[len(prefix_slash):] if prefix_slash else norm)
+    skipped_bulk += _append_co_change_commit(commits, current, max_files_per_commit)
+    return commits, skipped_bulk
+
+
+def _map_commit_to_nodes(commit_files: Sequence[str], valid_nodes: set[str]) -> list[str]:
+    """Filter commit paths against valid graph nodes (mapping .go files to package dirs)."""
+    mapped: set[str] = set()
+    for rel in commit_files:
+        if rel in valid_nodes:
+            mapped.add(rel)
+        elif rel.endswith(".go"):
+            parent = rel.rsplit("/", 1)[0] if "/" in rel else "."
+            if parent in valid_nodes:
+                mapped.add(parent)
+    return sorted(mapped)
+
+
+def _score_co_change_pairs(
+    commits: Sequence[list[str]],
+    graph: Any,
+    cfg: CoChangeConfig,
+) -> list[dict[str, Any]]:
+    """Compute Jaccard co-change coupling pairs sorted with hidden coupling first."""
+    node_counts: dict[str, int] = {}
+    pair_counts: dict[tuple[str, str], int] = {}
+    for nodes in commits:
+        for node in nodes:
+            node_counts[node] = node_counts.get(node, 0) + 1
+        for idx, left in enumerate(nodes):
+            for right in nodes[idx + 1:]:
+                pair = (left, right)
+                pair_counts[pair] = pair_counts.get(pair, 0) + 1
+    pairs: list[dict[str, Any]] = []
+    for (left, right), co_count in pair_counts.items():
+        if co_count < cfg.min_co_commits:
+            continue
+        ca, cb = node_counts[left], node_counts[right]
+        coupling = round(co_count / (ca + cb - co_count), 3)
+        if coupling < cfg.min_coupling:
+            continue
+        has_edge = bool(graph.has_edge(left, right) or graph.has_edge(right, left))
+        pairs.append({
+            "a": left,
+            "b": right,
+            "co_commits": co_count,
+            "commits_a": ca,
+            "commits_b": cb,
+            "coupling": coupling,
+            "has_static_edge": has_edge,
+        })
+    pairs.sort(key=lambda p: (p["has_static_edge"], -p["coupling"], -p["co_commits"], p["a"], p["b"]))
+    return pairs
+
+
+def find_co_change_pairs(
+    root: Path | str,
+    graph: Any | None = None,
+    config: CoChangeConfig | None = None,
+) -> dict[str, Any]:
+    """Detect files that change together in git history, highlighting hidden logical coupling."""
+    root_path = Path(root).resolve()
+    cfg = config or CoChangeConfig()
+    if graph is None:
+        graph, _ = build_polyglot_topology(
+            root_path,
+            extra_pruned_dirs=cfg.extra_pruned_dirs,
+            sentinel_files=cfg.sentinel_files,
+        )
+    raw_commits, skipped_bulk = _collect_git_co_change_commits(root_path, cfg.days, cfg.max_files_per_commit)
+    valid_nodes = set(graph.nodes())
+    mapped_commits = [m for c in raw_commits if (m := _map_commit_to_nodes(c, valid_nodes))]
+    pairs = _score_co_change_pairs(mapped_commits, graph, cfg)
+    return {
+        "window_days": cfg.days,
+        "commits_analyzed": len(mapped_commits),
+        "bulk_commits_skipped": skipped_bulk,
+        "total_pairs": len(pairs),
+        "hidden_pairs": sum(1 for p in pairs if not p["has_static_edge"]),
+        "pairs": pairs[: cfg.limit],
+    }

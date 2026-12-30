@@ -37,3 +37,12 @@ htmlcov/
 # Rust build artifacts
 target/
 *.pdb
+
+# Local compiled Rust binary & raw release logs (tracked checklists stay committed)
+src/stigmerig/_bin/
+evidence/v022/*.log
+evidence/v022/*.json
+evidence/v023/*.log
+evidence/v023/*.json
+evidence/v100/*.log
+evidence/v100/*.json

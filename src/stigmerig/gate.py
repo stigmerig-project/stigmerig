@@ -1151,7 +1151,11 @@ def run_gate_ci_record(rig_dir: Path, provider: str = "local", agent: Optional[s
     ws_root = Path(rig_dir).resolve().parent
     if ci_policy(cfg).get("require_clean_tree", True):
         rc_st, st_out = _git_capture(ws_root, "status", "--porcelain")
-        if rc_st != 0 or st_out:
+        dirty_lines = [
+            line for line in (st_out or "").splitlines()
+            if line.strip() not in ("?? .stigmerig/", "?? .stigmerig")
+        ]
+        if rc_st != 0 or dirty_lines:
             return {"ok": False, "exit_code": 2, "provider": provider, "error": "working tree must be clean for --ci-record", "fix": "Commit or stash changes before recording CI receipt"}
     rc_h, head_sha = _git_capture(ws_root, "rev-parse", "HEAD")
     rc_t, tree_sha = _git_capture(ws_root, "rev-parse", "HEAD^{tree}")

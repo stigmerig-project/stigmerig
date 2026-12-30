@@ -855,7 +855,7 @@ def _add_task_review_and_approve_parsers(task_sub: Any) -> None:
         ("--friction", {"action": "append", "default": None, "dest": "friction_notes", "help": "Repeatable post-ship tooling or workflow friction note"}),
     ))
     _add_usage_flags(p_trev); _add_task_receipt_flags(p_trev, include_summary=False)
-    p_tapp = _add_flags(task_sub.add_parser("approve", help="Approve a task in review"), (
+    p_tapp = _add_flags(task_sub.add_parser("approve", help="Approve a task in review (transitions directly to done)"), (
         ("--id", {"required": True, "help": "Task ID to approve"}),
         ("--verifier", {"required": True, "help": "Independent verifying agent"}),
         ("--session-id", {"default": None, "help": "Optional session or run identifier"}),
@@ -1000,7 +1000,16 @@ def build_parser() -> Any:
     """Build StigmeRig argument parser."""
     import argparse
 
-    parser = argparse.ArgumentParser(
+    class _HintArgumentParser(argparse.ArgumentParser):
+        def error(self, message: str) -> Any:
+            if "--mode" in message and "init" in self.prog:
+                hint = "Fix: use '--profile {solo,team,enterprise}' instead of '--mode'"
+            else:
+                hint = f"Fix: run '{self.prog} --help'"
+            print(hint, file=sys.stderr)
+            super().error(message)
+
+    parser = _HintArgumentParser(
         prog="stigmerig", description="Sovereign local-first multi-agent stigmergy coordination engine",
         epilog=_CLI_HELP_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -1494,6 +1503,18 @@ def _run_init_check_budgets(args: argparse.Namespace, rig: Any) -> int:
 
 def _run_init_cli(args: argparse.Namespace, rig: Any) -> int:
     """Execute `stigmerig init` including optional dry-run and L0/SKILL.md budget checks."""
+    rig_arg = getattr(args, "rig_dir", None)
+    path_arg = getattr(args, "path", None)
+    if (
+        not getattr(args, "dry_run", False)
+        and rig_arg is not None
+        and path_arg is not None
+        and Path(rig_arg).resolve() != Path(path_arg).resolve()
+    ):
+        raise ValueError(
+            f"Conflicting targets: --rig-dir '{rig_arg}' and --path '{path_arg}' differ. "
+            f"Fix: pass only --rig-dir '{rig_arg}' (omit --path)."
+        )
     budget_flags = (
         getattr(args, "max_lines", None),
         getattr(args, "max_tokens", None),
@@ -1712,7 +1733,17 @@ def _render_refocus(args: argparse.Namespace, rig_dir: Path, active_tasks: list[
     from stigmerig.plan import check_active_plans_wip
 
     buckets, ordered = _collect_refocus_buckets_from_tasks(active_tasks)
-    compact_tasks = [{"id": t["id"], "status": t["status"], "title": t.get("title", ""), "parent_id": t.get("parent_id")} for t in ordered[: args.limit]]
+    compact_tasks = [
+        {
+            "id": t["id"],
+            "status": t["status"],
+            "title": t.get("title", ""),
+            "parent_id": t.get("parent_id"),
+            "claimed_by": t.get("claimed_by"),
+            "lease_until": t.get("lease_until"),
+        }
+        for t in ordered[: args.limit]
+    ]
     modified_files = [] if getattr(args, "no_git", False) else _collect_refocus_modified_files(rig_dir)
     next_action = _format_refocus_next_action(buckets)
     counts = {**{k: len(buckets[k]) for k in ("working", "review", "blocked", "todo")}, "total_active": len(ordered)}
@@ -1893,6 +1924,11 @@ def _is_expected_cli_error(exc: BaseException) -> bool:
 
 
 def _require_initialized_dbs(args: Any, rig: Any) -> None:
+    from stigmerig.db_helpers import _has_rig_reparse_link
+
+    raw_rig = getattr(rig, "_raw_rig_dir", rig.rig_dir)
+    if _has_rig_reparse_link(raw_rig):
+        raise PermissionError(f"Refusing symlink or junction rig directory: {getattr(rig, '_input_rig_dir', raw_rig)}")
     if args.command == "telemetry" and getattr(args, "subcommand", None) == "bundle":
         return
     if missing_dbs := [n for n, p in (("queue.db", rig.queue_db_path), ("audit.db", rig.audit_db_path)) if not p.is_file()]:

@@ -138,17 +138,35 @@ fn check_review_backpressure(
     conn: &Connection,
     task_status: &str,
     max_pending: Option<i64>,
-) -> Result<bool, StigmerigError> {
+) -> Result<Option<(i64, i64)>, StigmerigError> {
     if task_status != "todo" {
-        return Ok(true);
+        return Ok(None);
     }
     let Some(limit) = max_pending else {
-        return Ok(true);
+        return Ok(None);
     };
     let pending: i64 = conn
         .query_row("SELECT COUNT(*) FROM tasks WHERE status = 'review'", [], |r| r.get(0))
         .map_err(|e| StigmerigError::Storage(e.to_string()))?;
-    Ok(pending < limit)
+    if pending >= limit {
+        Ok(Some((pending, limit)))
+    } else {
+        Ok(None)
+    }
+}
+
+fn claim_conflict_error(task: &TaskRecord, clean_agent: &str, now_str: &str) -> StigmerigError {
+    if task.status != "todo" && task.status != "working" {
+        return StigmerigError::LeaseConflict(format!("non-claimable status '{}'", task.status));
+    }
+    if let (Some(holder), Some(until)) = (&task.claimed_by, &task.lease_until) {
+        if holder != clean_agent && until.as_str() >= now_str {
+            return StigmerigError::LeaseConflict(format!(
+                "active lease held by '{holder}' until {until}; Fix: run 'stigmerig task claim --next --agent {clean_agent}'"
+            ));
+        }
+    }
+    StigmerigError::LeaseConflict("concurrent modification or lease conflict".to_string())
 }
 
 /// Atomically claim a task lease in a coupled `queue.db` + `audit.db` transaction.
@@ -175,10 +193,12 @@ pub fn claim_task(
             return Err(StigmerigError::InvalidTaskId(format!("task not found: {task_id}")));
         };
         if !can_claim(&task, &clean_agent, &now_str) {
-            return Ok(None);
+            return Err(claim_conflict_error(&task, &clean_agent, &now_str));
         }
-        if !check_review_backpressure(conn, &task.status, max_pending)? {
-            return Ok(None);
+        if let Some((pending, limit)) = check_review_backpressure(conn, &task.status, max_pending)? {
+            return Err(StigmerigError::LeaseConflict(format!(
+                "Review backpressure active ({pending}/{limit} pending review); Fix: verify/approve a review task or pass --force-backpressure"
+            )));
         }
         let updated = conn
             .execute(

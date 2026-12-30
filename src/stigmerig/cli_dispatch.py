@@ -730,18 +730,28 @@ def build_single_stateless_parser(cmd: str) -> Any:
     return parser
 
 
-def _claim_failure_reason(rig: Any, task_id: str, agent: str) -> str:
+def _claim_failure_detail(rig: Any, task_id: str, agent: str, *, ignore_backpressure: bool = False) -> tuple[str, str]:
     import datetime
 
     if not (task := rig.get_task(task_id)):
-        return "task not found"
+        return "TASK_NOT_FOUND", "task not found"
     if (status := task.get("status")) not in ("todo", "working"):
-        return f"non-claimable status '{status}'"
+        return "INVALID_STATUS", f"non-claimable status '{status}'"
     holder, lease_until = task.get("claimed_by"), task.get("lease_until")
     now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     if holder and holder != agent and lease_until and lease_until >= now_iso:
-        return f"active lease held by '{holder}' until {lease_until}"
-    return "CAS version conflict"
+        return "LEASE_CONFLICT", f"active lease held by '{holder}' until {lease_until}; Fix: run 'stigmerig task claim --next --agent {agent}'"
+    if status == "todo" and not ignore_backpressure:
+        max_rev = rig._load_rig_config().get("max_pending_review")
+        if max_rev is not None:
+            pending = len(rig.list_tasks(status="review"))
+            if pending >= int(max_rev):
+                return "REVIEW_BACKPRESSURE", f"Review backpressure active ({pending}/{max_rev} pending review); Fix: verify/approve a review task or pass --force-backpressure"
+    return "CAS_CONFLICT", "CAS version conflict"
+
+
+def _claim_failure_reason(rig: Any, task_id: str, agent: str) -> str:
+    return _claim_failure_detail(rig, task_id, agent)[1]
 
 
 def _check_no_symlink_path(cand: Path, ws_ancs: set[Path], raw: str) -> None:
@@ -973,6 +983,10 @@ def format_cli_review_card(card: Mapping[str, Any]) -> str:
 
 
 def _emit_claim_success(args: argparse.Namespace, rig: Any, tid: str, *, include_claimed: bool = False) -> int:
+    from stigmerig.db_templates import resolve_execution_contract
+    from stigmerig.traps_config import load_rig_config
+
+    contract = resolve_execution_contract(load_rig_config(rig.rig_dir).get("execution_contract"), for_scaffold=False)
     dirty_fn = getattr(rig, "detect_dirty_locked_tests", None)
     dirty_tests = dirty_fn() if callable(dirty_fn) else []
     warn_msg = (
@@ -982,16 +996,27 @@ def _emit_claim_success(args: argparse.Namespace, rig: Any, tid: str, *, include
     )
     if getattr(args, "json", False):
         claimed = rig.get_task(tid) or {}
-        payload: dict[str, object] = {"ok": True, "task_id": tid, "claimed_by": args.agent}
+        payload: dict[str, object] = {
+            "ok": True,
+            "task_id": tid,
+            "claimed_by": args.agent,
+            "lease_until": claimed.get("lease_until"),
+            "context_path": claimed.get("context_path"),
+        }
         if include_claimed:
             payload["claimed"] = True
         if rubric := rig.get_high_friction_rubric(claimed):
             payload["high_friction_rubric"] = list(rubric)
+        if contract is not None:
+            payload["execution_contract"] = list(contract)
         if warn_msg:
             payload["warnings"] = [warn_msg]
         print(json.dumps(payload, indent=2))
     else:
         print(f"Task {tid} claimed by {args.agent}")
+        if contract is not None:
+            for line in contract:
+                print(f"- {line}")
         if warn_msg:
             print(f"[WARN] {warn_msg}", file=sys.stderr)
     return 0
@@ -1013,7 +1038,11 @@ def _run_task_claim_or_fail(args: argparse.Namespace, rig: Any) -> int:
             ignore_backpressure=args.force_backpressure,
         )
         if not ok:
-            print(f"[ERROR] Failed to claim task {args.id}: {_claim_failure_reason(rig, args.id, args.agent)}", file=sys.stderr)
+            err_code, reason = _claim_failure_detail(rig, args.id, args.agent, ignore_backpressure=args.force_backpressure)
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": False, "task_id": args.id, "error_code": err_code, "reason": reason}, indent=2))
+            else:
+                print(f"[ERROR] Failed to claim task {args.id}: {reason}", file=sys.stderr)
             return 1
         return _emit_claim_success(args, rig, args.id)
     receipt = build_closure_receipt_from_args(args, rig.rig_dir)

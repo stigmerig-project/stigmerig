@@ -56,6 +56,7 @@ def test_policy_diff_missing_rig_json_is_read_only(
         "enforce_code_health": True,
         "max_pending_review": 3,
         "allowed_teams": ["default"],
+        "allow_self_approval": False,
     }
     assert payload["changes"] == {}
     assert not cfg_path.exists()
@@ -78,6 +79,7 @@ def test_policy_diff_profile_progression_and_idempotency(tmp_path: Path) -> None
     assert solo_to_team["additions"] == {
         "max_pending_review": 3,
         "allowed_teams": ["default"],
+        "allow_self_approval": False,
     }
     assert solo_to_team["changes"] == {}
 
@@ -127,6 +129,7 @@ def test_policy_diff_partial_nested_dicts_only_adds_missing_subkeys(tmp_path: Pa
     res = diff_rig_profile(rig_dir, "enterprise")
     assert res["ok"] is True
     assert res["additions"] == {
+        "allow_self_approval": False,
         "budgets.warn_ratio": 0.8,
         "mcp.denied_tools": [],
     }

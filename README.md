@@ -30,8 +30,8 @@ StigmeRig runs locally with zero runtime Python dependencies (`dependencies = []
 Install StigmeRig from GitHub with `pip` or `uv`:
 
 ```bash
-pip install "git+https://github.com/stigmerig-project/stigmerig.git@v1.0.0"
-uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v1.0.0"
+pip install "git+https://github.com/stigmerig-project/stigmerig.git@v1.1.0"
+uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v1.1.0"
 stigmerig --help
 ```
 
@@ -106,6 +106,12 @@ StigmeRig enforces operational security and concurrency invariants across all wo
 - **Forensic Worktree Retention**: When an action raises an exception, StigmeRig marks the task `blocked`. The runner retains the isolated worktree on disk for inspection.
 - **Coupled Queue-Audit Transactions**: Single-connection `ATTACH DATABASE` writes roll back `queue.db` and `audit.db` together on runtime exceptions. SQLite WAL mode keeps multi-file commits atomic per file during `SIGKILL` crashes or power loss.
 - **Cooperative Trust Boundary**: CLI flags such as `--agent` and `--verifier` enforce workflow separation across cooperative local agents.
+
+## v1.1.0 Highlights
+
+- **Reference Evidence Verifier (`traps verify-references`)**: Validates `reference_digest.json` Schema v1 captures, SHA-256 hashes, magic bytes, and anti-gaming rules. Opt in via `rig.json` `reference_evidence` (`enforce`, `required_tags`, `ttl_days`, `ci_manifest_only`, `shared_cache_dir`).
+- **Balanced Layer-2 Execution Contract (`rig.json` `execution_contract`)**: Embeds a 39-word neutral execution contract in `TSK-*.md` scaffolds. Opt in via `execution_contract: "default"` or custom lines for matching Python and Rust `task claim` output.
+- **TypeScript Hygiene & Co-Change Topology**: Adds `TRAP-TS-003` and git co-change coupling analysis in `health topology`.
 
 ## v1.0.0 GA Highlights
 

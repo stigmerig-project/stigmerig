@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "slug": "uisp_design_center",
+  "source_url": "https://ispdesign.ui.com/",
+  "captured_at": "2026-12-30T00:00:37Z",
+  "capture_method": "playwright_mcp",
+  "status": "CAPTURED",
+  "screenshots": [
+    {
+      "path": "01_canvas_default.png",
+      "state_label": "default_full_bleed_map",
+      "bytes": 710384,
+      "sha256": "7ead36b9d294035ba62dba4602826ac3d6f0c5d7095ac301b39a72ecfaa21af7"
+    },
+    {
+      "path": "02_bridge_link_pill.png",
+      "state_label": "active_ptp_link_collapsed_pill",
+      "bytes": 794293,
+      "sha256": "903ea5473f2842eb6c1e41e60efd6cfe18496be90dc38686b67181d470f99628"
+    },
+    {
+      "path": "03_fresnel_expanded.png",
+      "state_label": "expanded_3col_fresnel_drawer",
+      "bytes": 610787,
+      "sha256": "c6bbc2c2b742dbae67b432c9f097bfd5e1ad47821289efd61083d81f3053b351"
+    },
+    {
+      "path": "04_topology_view.png",
+      "state_label": "topology_canvas_view",
+      "bytes": 136799,
+      "sha256": "698d5a212b840d85da4bd07f7bc091bf620eee0be9831f1257cf773dc239ba47"
+    },
+    {
+      "path": "05_device_list.png",
+      "state_label": "device_list_view",
+      "bytes": 49380,
+      "sha256": "7c70233e71892d294266eadec1c7bc662caef85ed24faea3b422a7fc550b9ae0"
+    }
+  ],
+  "measured_proportions": {
+    "map_canvas_pct": 92,
+    "persistent_chrome_count": 4,
+    "nav_pattern": "48px left icon rail (4 icons), 44px top header with centered search",
+    "inspector_pattern": "no permanent right sidebar; on-demand top-right count pill",
+    "link_profile_pattern": "580x44px bottom-center pill expanding to symmetric 3-column Fresnel drawer"
+  },
+  "adopted_patterns": [
+    "Full-bleed unobstructed map canvas (~90%) on initial desktop load",
+    "Inspector collapsed by default, toggled cleanly on demand",
+    "Sleek centered bottom floating pill for active link expanding to full Fresnel profile drawer",
+    "Card-based site rows with clean word wrapping and unclipped action controls",
+    "Priority-based map label decluttering to eliminate stacked callout pileups"
+  ],
+  "intentional_divergences": [
+    "OKLCH Signal Emerald-Teal Hue 158 dark tactical theme (not UISP light blue)",
+    "Offline Vector Map default with explicit OSM egress opt-in (#tile-privacy-notice)",
+    "Preserves all 4 MeshScout mode pills and 8 progressive-disclosure tab panels",
+    "ODbL 1.0 attribution isolation chip for civic high sites",
+    "Hermetic local fonts (Space Grotesk, Plus Jakarta Sans, JetBrains Mono)"
+  ]
+}

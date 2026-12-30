@@ -101,7 +101,10 @@ def test_init_dry_run_profile_graduation_and_idempotency(
     assert rc_team == 0
     assert p_team["would_create"] == []
     assert p_team["current_profile_guess"] == "solo"
-    assert p_team["rig_json_additions"] == {"allowed_teams": ["default"]}
+    assert p_team["rig_json_additions"] == {
+        "allowed_teams": ["default"],
+        "allow_self_approval": False,
+    }
     assert p_team["rig_json_changes"] == {}
     assert _snapshot_stat(rig_dir) == snap_solo
 
@@ -184,6 +187,7 @@ def test_init_dry_run_partial_nested_dicts(
     )
     assert rc == 0
     assert payload["rig_json_additions"] == {
+        "allow_self_approval": False,
         "budgets.warn_ratio": 0.8,
         "mcp.denied_tools": [],
     }
@@ -252,6 +256,7 @@ def test_init_dry_run_no_icm_interactions(
         "enforce_code_health": True,
         "max_pending_review": 3,
         "allowed_teams": ["default"],
+        "allow_self_approval": False,
     }
     assert not rig_dir.exists()
 

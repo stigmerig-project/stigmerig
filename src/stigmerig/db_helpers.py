@@ -415,11 +415,19 @@ def resolve_model_id(model_id: Optional[str] = None) -> Optional[str]:
         return None
     return _validate_model_string(env_model, "STIGMERIG_MODEL")
 
-def _extract_agent_principal(ident: str) -> str:
-    """Extract normalized leaf principal token from an agent identity string."""
+def _split_actor_prefix_leaf(ident: str) -> Tuple[str, str]:
+    """Split an actor identity into (normalized_prefix, leaf_principal)."""
     cleaned = ident.strip().lstrip("@").lower().split("@", 1)[0]
     parts = [p for p in re.split(r"[/:]+", cleaned) if p]
-    return parts[-1] if parts else ""
+    if not parts:
+        return "", ""
+    return "/".join(parts[:-1]), parts[-1]
+
+
+def _extract_agent_principal(ident: str) -> str:
+    """Extract normalized leaf principal token from an agent identity string."""
+    return _split_actor_prefix_leaf(ident)[1]
+
 
 def _is_self_approval(actor: Optional[str], verifier: Optional[str]) -> bool:
     """Check if verifier matches actor identity or leaf agent principal."""
@@ -433,9 +441,13 @@ def _is_self_approval(actor: Optional[str], verifier: Optional[str]) -> bool:
     if actor_str.lower() == verifier_str.lower():
         return True
 
-    pa = _extract_agent_principal(actor_str)
-    pv = _extract_agent_principal(verifier_str)
-    return bool(pa) and pa == pv
+    pref_a, leaf_a = _split_actor_prefix_leaf(actor_str)
+    pref_v, leaf_v = _split_actor_prefix_leaf(verifier_str)
+    if not leaf_a or leaf_a != leaf_v:
+        return False
+    if leaf_a.isdigit() and pref_a and pref_v and pref_a != pref_v:
+        return False
+    return True
 
 def _is_test_path(rel_path: str) -> bool:
     """Return True when rel_path resides in a test directory or matches common test file naming."""

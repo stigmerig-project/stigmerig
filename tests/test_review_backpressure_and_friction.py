@@ -476,7 +476,7 @@ class TestReviewBackpressureAndFriction(unittest.TestCase):
             rc = cli.main(["--rig-dir", str(self.rig_dir), "task", "claim", "--id", "TASK-902", "--agent", "builder-a", "--json"])
         self.assertEqual(rc, 0)
         claim_norm = json.loads(buf.getvalue())
-        self.assertEqual(claim_norm, {"ok": True, "task_id": "TASK-902", "claimed_by": "builder-a"})
+        self.assertTrue(all(claim_norm.get(k) == v for k, v in (("ok", True), ("task_id", "TASK-902"), ("claimed_by", "builder-a"))) and {"lease_until", "context_path"} <= set(claim_norm) and not ({"high_friction_rubric", "execution_contract"} & set(claim_norm)))
 
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):

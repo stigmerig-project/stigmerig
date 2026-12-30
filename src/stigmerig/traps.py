@@ -123,15 +123,24 @@ from stigmerig.traps_receipt import (
     _load_receipt_doc,
     verify_appsec_receipt,
 )
+from stigmerig.traps_references import (
+    MAX_DIGEST_BYTES,
+    MAX_SCREENSHOT_BYTES,
+    ReferenceVerifyOptions,
+    verify_reference_digest,
+)
 from stigmerig.traps_cli import add_traps_parser, run_traps_command, validate_traps_cli_args
 
 __all__ = [
     "DEFAULT_EXCLUDED_FILENAMES",
     "DEFAULT_PRUNED_DIRS",
+    "MAX_DIGEST_BYTES",
     "MAX_FILE_SIZE",
     "MAX_PATTERN_LENGTH",
+    "MAX_SCREENSHOT_BYTES",
     "OPT_IN_TRAP_PACKS",
     "POLYGLOT_EXTENSIONS",
+    "ReferenceVerifyOptions",
     "STARTER_TRAP_PACKS",
     "TRAP_EVG_001_REMEDIATION",
     "add_traps_parser",
@@ -157,5 +166,6 @@ __all__ = [
     "validate_trap_payload",
     "validate_traps_cli_args",
     "verify_appsec_receipt",
+    "verify_reference_digest",
     "verify_trap_fixtures",
 ]

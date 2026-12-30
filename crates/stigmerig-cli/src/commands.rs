@@ -8,6 +8,7 @@ use crate::format::{encode_json, format_compact_task_list, maybe_emit_timing, wr
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+use stigmerig_domain::TaskRecord;
 use stigmerig_scan::gate::{run_gate_changed, GateOptions, TaskGateContext};
 use stigmerig_scan::health::{scan_health, HealthScanOptions};
 use stigmerig_scan::leaks::{scan_leaks, LeaksScanOptions};
@@ -36,20 +37,46 @@ impl From<String> for CliFailure {
 
 const HELP_TEXT: &str = "\
 usage: stigmerig [-h] [--rig-dir RIG_DIR]
-                 {guide,refocus,task,audit} ...
+                 {init,task,audit,nist,board,telemetry,worktree,traps,health,secrets,checkpoint,plan,guide,install,ui,refocus,doctor,mcp,gate,policy,version,escalation,pushback,press} ...
 
-Sovereign local-first multi-agent stigmergy coordination engine (native Rust slice)
+Sovereign local-first multi-agent stigmergy coordination engine
 
 positional arguments:
-  {guide,refocus,task,audit}
-    guide               Emit L1 overview or policy JSON
-    refocus             Compact post-compaction queue anchor
-    task                list, get, claim, or review tasks
-    audit               verify WORM audit chain
+  {init,task,audit,nist,board,telemetry,worktree,traps,health,secrets,checkpoint,plan,guide,install,ui,refocus,doctor,mcp,gate,policy,version,escalation,pushback,press}
+    init                Initialize coordination state directory
+    task                Manage task lifecycle
+    audit               Manage WORM hash-chain audit log
+    nist                Alias for NIST AI compliance report commands
+    board               Sync Task_Board.md
+    telemetry           Export telemetry and sequence diagrams
+    worktree            Manage isolated git worktrees
+    traps               Scan, seed, verify, and manage polyglot trap invariants
+    health              Polyglot unit health, clone, and topology checks
+    secrets             Scan files and staged diffs for credential leaks
+    checkpoint          Create or safely restore pre-wave checkpoints
+    plan                Parse markdown plans, check WIP caps, and advance rolling waves
+    guide               Show on-demand CLI capabilities and rig.json policy
+    install             Scan clients and install or check bundled StigmeRig skills
+    ui                  Serve or manage the local StigmeRig Kanban UI
+    refocus             Print a compact post-compaction intent anchor
+    doctor              Run read-only 4-chunk Cowan health triage
+    mcp                 Run native stdio MCP server
+    gate                Run unified secrets, traps, health, test-lock, and Red-First receipt gate
+    policy              Validate, preview, explain, simulate, or safely apply rig.json policy profiles
+    version             Check, compute, and deterministically bump versions
+    escalation          Inspect, resolve, promote, simulate, and export escalation precedents
+    pushback            Run deterministic preflight pushback tripwires
+    press               Render Post, Journal, and Front Page progress digests
 
 options:
   -h, --help            show this help message and exit
-  --rig-dir RIG_DIR     Path to .stigmerig state directory (defaults to $STIGMERIG_ROOT or .stigmerig)";
+  --rig-dir RIG_DIR     Path to .stigmerig state directory (defaults to $STIGMERIG_ROOT or .stigmerig)
+
+Command Tiers:
+  Daily Loop:         task, plan, board, refocus, guide
+  Quality & Security: gate, traps, secrets, health, pushback
+  Oversight & Release: audit, nist, telemetry, press, version
+  Governance & Admin: init, doctor, policy, escalation, checkpoint, worktree, install, mcp, ui";
 
 /// Print top-level CLI help text.
 ///
@@ -72,7 +99,7 @@ fn load_rig_json(rig_dir: &Path) -> Value {
 /// Returns an error string on encoding or stdout failure.
 pub fn run_guide(rig_dir: &Path, as_json: bool) -> Result<(), String> {
     if !as_json {
-        return write_stdout_line("StigmeRig L1 Guide: task list|get|claim|review | audit verify | refocus | guide --json")
+        return write_stdout_line("StigmeRig L1 Guide: init | task create|list|get|claim|review|approve|done | audit verify | refocus | guide --json")
             .map_err(|e| e.to_string());
     }
     let cfg = load_rig_json(rig_dir);
@@ -134,6 +161,41 @@ fn guide_topics() -> Value {
     ])
 }
 
+fn format_refocus_next_action(tasks: &[&TaskRecord]) -> String {
+    if let Some(t) = tasks.iter().find(|t| t.status == "review") {
+        return format!("Verify and approve {}", t.id);
+    }
+    if let Some(t) = tasks.iter().find(|t| t.status == "working") {
+        return format!("Run targeted checks and submit {} via 'stigmerig task review'", t.id);
+    }
+    if let Some(t) = tasks.iter().find(|t| t.status == "blocked") {
+        return format!("Resolve blocker on {}", t.id);
+    }
+    if let Some(t) = tasks.iter().find(|t| t.status == "todo") {
+        return format!("Claim next task {}", t.id);
+    }
+    "Queue idle; inspect uncommitted diff or create a scoped task".to_string()
+}
+
+fn bucket_refocus_tasks(tasks: &[TaskRecord]) -> Vec<&TaskRecord> {
+    let mut working = Vec::new();
+    let mut review = Vec::new();
+    let mut blocked = Vec::new();
+    let mut todo = Vec::new();
+    for t in tasks {
+        match t.status.as_str() {
+            "working" => working.push(t),
+            "review" => review.push(t),
+            "blocked" => blocked.push(t),
+            _ => todo.push(t),
+        }
+    }
+    working.extend(review);
+    working.extend(blocked);
+    working.extend(todo);
+    working
+}
+
 /// Emit `refocus [--no-git] [--json]` matching Python `cli.py` output.
 ///
 /// # Errors
@@ -141,31 +203,28 @@ fn guide_topics() -> Value {
 pub fn run_refocus(rig_dir: &Path, as_json: bool) -> Result<(), String> {
     let filter = ListTasksFilter { active_only: true, ..ListTasksFilter::default() };
     let tasks = list_tasks(rig_dir, &filter).map_err(|e| e.to_string())?;
-    let mut working = 0_usize;
-    let mut review = 0_usize;
-    let mut blocked = 0_usize;
-    let mut todo = 0_usize;
-    for t in &tasks {
-        match t.status.as_str() {
-            "working" => working += 1,
-            "review" => review += 1,
-            "blocked" => blocked += 1,
-            "todo" => todo += 1,
-            _ => {}
-        }
-    }
-    let next_action = tasks
-        .first()
-        .map_or_else(|| "Queue clear".to_string(), |t| format!("Claim next task {}", t.id));
+    let ordered = bucket_refocus_tasks(&tasks);
+    let working = ordered.iter().filter(|t| t.status == "working").count();
+    let review = ordered.iter().filter(|t| t.status == "review").count();
+    let blocked = ordered.iter().filter(|t| t.status == "blocked").count();
+    let todo = ordered.iter().filter(|t| t.status == "todo").count();
+    let next_action = format_refocus_next_action(&ordered);
     if as_json {
         let abs_rig = std::fs::canonicalize(rig_dir).unwrap_or_else(|_| rig_dir.to_path_buf());
-        let active: Vec<Value> = tasks
+        let active: Vec<Value> = ordered
             .iter()
-            .map(|t| json!({ "id": t.id, "status": t.status, "title": t.title, "parent_id": t.parent_id }))
+            .map(|t| json!({
+                "id": t.id,
+                "status": t.status,
+                "title": t.title,
+                "parent_id": t.parent_id,
+                "claimed_by": t.claimed_by,
+                "lease_until": t.lease_until,
+            }))
             .collect();
         let payload = json!({
             "rig_dir": abs_rig.to_string_lossy().trim_start_matches("\\\\?\\"),
-            "counts": { "working": working, "review": review, "blocked": blocked, "todo": todo, "total_active": tasks.len() },
+            "counts": { "working": working, "review": review, "blocked": blocked, "todo": todo, "total_active": ordered.len() },
             "active_tasks": active,
             "modified_files": [],
             "next_action": next_action,
@@ -178,7 +237,7 @@ pub fn run_refocus(rig_dir: &Path, as_json: bool) -> Result<(), String> {
     let mut lines = vec![format!(
         "REFOCUS | rig={rig_name} | working={working} review={review} blocked={blocked} todo={todo}"
     )];
-    for t in &tasks {
+    for t in &ordered {
         lines.push(format!("  [{}] {}: {}", t.status, t.id, t.title));
     }
     lines.push("Modified (0): clean".to_string());
@@ -234,21 +293,120 @@ pub fn run_task_get(rig_dir: &Path, task_id: &str) -> Result<(), String> {
     write_stdout_line(&text).map_err(|e| e.to_string())
 }
 
+fn classify_claim_error(msg: &str) -> &'static str {
+    if msg.contains("Review backpressure active") {
+        "REVIEW_BACKPRESSURE"
+    } else if msg.contains("active lease held by") {
+        "LEASE_CONFLICT"
+    } else if msg.contains("task not found") {
+        "TASK_NOT_FOUND"
+    } else if msg.contains("non-claimable status") {
+        "INVALID_STATUS"
+    } else {
+        "CAS_CONFLICT"
+    }
+}
+
+const DEFAULT_EXECUTION_CONTRACT: [&str; 2] = [
+    "Run tools directly without pre-call narration; report passes, failures, and blockers neutrally with file or command citations.",
+    "Verify inputs, references, and tests before editing; stay within task scope and escalate ambiguity instead of guessing.",
+];
+
+fn validate_contract_array(items: &[Value]) -> Result<Option<Vec<String>>, String> {
+    if items.is_empty() {
+        return Ok(None);
+    }
+    if items.len() > 4 {
+        return Err("Invalid execution_contract in rig.json: max 4 items".to_string());
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let s = item
+            .as_str()
+            .ok_or_else(|| "Invalid execution_contract in rig.json: item must be a non-empty printable string".to_string())?;
+        let trimmed = s.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            return Err("Invalid execution_contract in rig.json: item must be a non-empty printable string".to_string());
+        }
+        if trimmed.chars().count() > 160 {
+            return Err("Invalid execution_contract in rig.json: item exceeds 160 chars".to_string());
+        }
+        out.push(trimmed.to_string());
+    }
+    Ok(Some(out))
+}
+
+fn resolve_claim_execution_contract(rig_dir: &Path) -> Result<Option<Vec<String>>, String> {
+    let rig_json = rig_dir.join("rig.json");
+    let raw_text = match std::fs::read_to_string(&rig_json) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Invalid rig.json at {}: {e}", rig_json.display())),
+    };
+    let cfg: Value = serde_json::from_str(&raw_text)
+        .map_err(|e| format!("Invalid rig.json at {}: {e}", rig_json.display()))?;
+    let Some(val) = cfg.get("execution_contract") else {
+        return Ok(None);
+    };
+    let default_lines = || DEFAULT_EXECUTION_CONTRACT.iter().map(|s| (*s).to_string()).collect();
+    match val {
+        Value::Null | Value::Bool(false) => Ok(None),
+        Value::Bool(true) => Ok(Some(default_lines())),
+        Value::String(s) if s.trim().eq_ignore_ascii_case("default") => Ok(Some(default_lines())),
+        Value::String(_) => Err("Invalid execution_contract in rig.json: string value must be 'default'".to_string()),
+        Value::Array(items) => validate_contract_array(items),
+        _ => Err("Invalid execution_contract in rig.json: must be bool, 'default', or list of 1..4 strings".to_string()),
+    }
+}
+
 /// Execute `task claim`.
 ///
 /// # Errors
-/// Returns an error string on conflict, validation, or store error.
-pub fn run_task_claim(rig_dir: &Path, opts: &TaskClaimArgs) -> Result<(), String> {
+/// Returns a `CliFailure` on conflict, validation, or store error.
+pub fn run_task_claim(rig_dir: &Path, opts: &TaskClaimArgs) -> Result<(), CliFailure> {
+    let contract = resolve_claim_execution_contract(rig_dir).map_err(CliFailure::from)?;
     let clk = SystemClock;
-    claim_task(rig_dir, &opts.id, &opts.agent, opts.ttl, opts.force_backpressure, &clk)
-        .map_err(|e| e.to_string())?;
+    if let Err(err) = claim_task(rig_dir, &opts.id, &opts.agent, opts.ttl, opts.force_backpressure, &clk) {
+        let raw_msg = err.to_string();
+        if opts.json {
+            let reason = raw_msg.strip_prefix("lease conflict: ").unwrap_or(&raw_msg);
+            let payload = json!({
+                "ok": false,
+                "task_id": opts.id,
+                "error_code": classify_claim_error(reason),
+                "reason": reason,
+            });
+            if let Ok(text) = encode_json(&payload, false) {
+                let _ = write_stdout_line(&text);
+            }
+            return Err(CliFailure { code: 1, stderr_msg: None });
+        }
+        return Err(CliFailure::from(raw_msg));
+    }
     if opts.json {
-        let payload = json!({ "ok": true, "task_id": opts.id, "claimed_by": opts.agent });
-        let text = encode_json(&payload, false).map_err(|e| e.to_string())?;
-        write_stdout_line(&text).map_err(|e| e.to_string())
+        let claimed = get_task(rig_dir, &opts.id).ok().flatten();
+        let mut payload = json!({
+            "ok": true,
+            "task_id": opts.id,
+            "claimed_by": opts.agent,
+            "lease_until": claimed.as_ref().and_then(|t| t.lease_until.clone()),
+            "context_path": claimed.as_ref().and_then(|t| t.context_path.clone()),
+        });
+        if let (Some(lines), Some(obj)) = (&contract, payload.as_object_mut()) {
+            obj.insert("execution_contract".to_string(), json!(lines));
+        }
+        let text = encode_json(&payload, false).map_err(|e| CliFailure::from(e.to_string()))?;
+        write_stdout_line(&text).map_err(|e| CliFailure::from(e.to_string()))
     } else {
         write_stdout_line(&format!("Task {} claimed by {}", opts.id, opts.agent))
-            .map_err(|e| e.to_string())
+            .map_err(|e| CliFailure::from(e.to_string()))?;
+        if let Some(lines) = &contract {
+            for line in lines {
+                write_stdout_line(&format!("- {line}"))
+                    .map_err(|e| CliFailure::from(e.to_string()))?;
+            }
+        }
+        Ok(())
     }
 }
 
