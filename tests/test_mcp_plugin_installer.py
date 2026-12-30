@@ -128,10 +128,46 @@ def test_policy_check_accepts_companion_tools_and_migrate_includes_operator(tmp_
     assert mig["ok"] is True
     roles = json.loads((rig_dir / "rig.json").read_text(encoding="utf-8"))["mcp"]["roles"]
     assert "operator" in roles
+    assert "stigmerig_resources_read" in mcp_plugin.COMPANION_REQUIRED_TOOLS
     for tool in mcp_plugin.COMPANION_REQUIRED_TOOLS:
         assert tool in roles["operator"]
 
     chk = policy.validate_rig_policy(rig_dir)
     unknown = [i for i in chk.get("issues", []) if i.get("code") == "unknown_mcp_tool"]
     assert unknown == []
+
+
+def test_operator_role_reads_companion_resource_via_jsonrpc(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from stigmerig.db import StigmeRigDB
+    from stigmerig import policy
+    from stigmerig.mcp_guard import load_guard_config
+    from stigmerig.mcp_server import handle_jsonrpc_message
+
+    rig_dir = tmp_path / ".stigmerig"
+    StigmeRigDB(rig_dir=rig_dir).init_rig(scaffold_icm=False)
+    mig = policy.migrate_rig_rbac(rig_dir, target_profile="team", apply=True)
+    assert mig["ok"] is True
+
+    cfg = load_guard_config(tmp_path)
+    monkeypatch.setenv("STIGMERIG_MCP_ROLE", "operator")
+    resp = handle_jsonrpc_message(
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "resources/read",
+                "params": {"uri": "ui://stigmerig/companion.html"},
+            }
+        ),
+        cfg,
+        session_id="companion-op",
+    )
+    assert resp is not None and "result" in resp
+    contents = resp["result"]["contents"]
+    assert len(contents) == 1
+    assert contents[0]["uri"] == "ui://stigmerig/companion.html"
+    assert contents[0]["text"]
 

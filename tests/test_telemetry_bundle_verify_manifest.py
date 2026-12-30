@@ -459,7 +459,7 @@ def test_verify_manifest_blocks_sentinel_and_symlinked_rig_dir(
         cap_real_link = capsys.readouterr()
         assert rc_real_link == 1
         assert cap_real_link.out == ""
-        assert "blocked" in cap_real_link.err.lower()
+        assert any(tok in cap_real_link.err.lower() for tok in ("blocked", "refusing symlink"))
     except OSError:
         pass
 

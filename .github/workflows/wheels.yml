@@ -45,6 +45,7 @@ jobs:
           cargo build --release --manifest-path crates/stigmerig-cli/Cargo.toml --bin stigmerig-cli --target ${{ matrix.target }}
           mkdir -p src/stigmerig/_bin
           cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "src/stigmerig/_bin/${{ matrix.bin_name }}"
+          python -c "from pathlib import Path; p=Path('.gitignore'); p.write_text('\n'.join(l for l in p.read_text().splitlines() if l.strip() != 'src/stigmerig/_bin/') + '\n')"
       - uses: PyO3/maturin-action@v1
         with:
           command: build

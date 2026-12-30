@@ -342,13 +342,14 @@ def _check_teams_section(raw: Mapping[str, Any], issues: List[Dict[str, str]]) -
 
 
 def _check_mcp_tool_names(tools: Sequence[str], field: str, issues: List[Dict[str, str]]) -> set[str]:
-    from stigmerig.capabilities import CORE_CAPABILITIES
+    from stigmerig.capabilities import CORE_CAPABILITIES, RESOURCE_CAPABILITIES_ROLES
     from stigmerig.mcp_plugin import COMPANION_REQUIRED_TOOLS
 
     core_names = {c.name for c in CORE_CAPABILITIES}
+    resource_names = set(RESOURCE_CAPABILITIES_ROLES)
     valid: set[str] = set()
     for name in tools:
-        if name not in core_names and name not in COMPANION_REQUIRED_TOOLS:
+        if name not in core_names and name not in COMPANION_REQUIRED_TOOLS and name not in resource_names:
             _add_issue(issues, "FAIL", "unknown_mcp_tool", field, "Unknown MCP tool name in policy list")
         else:
             valid.add(name)

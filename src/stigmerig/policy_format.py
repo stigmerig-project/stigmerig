@@ -27,9 +27,9 @@ _STARTER_TEAM_ROLES: Dict[str, List[str]] = {
     ],
     "operator": [
         "open_stigmerig_companion", "companion_state", "companion_resolve",
-        "companion_get_context", "companion_press", "stigmerig_guide",
-        "stigmerig_task_list", "stigmerig_task_get", "stigmerig_doctor",
-        "stigmerig_press", "stigmerig_audit_verify",
+        "companion_get_context", "companion_press", "stigmerig_resources_read",
+        "stigmerig_guide", "stigmerig_task_list", "stigmerig_task_get",
+        "stigmerig_doctor", "stigmerig_press", "stigmerig_audit_verify",
     ],
 }
 

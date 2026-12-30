@@ -22,6 +22,7 @@ COMPANION_REQUIRED_TOOLS = (
     "companion_resolve",
     "companion_get_context",
     "companion_press",
+    "stigmerig_resources_read",
 )
 
 

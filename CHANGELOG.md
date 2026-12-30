@@ -3,6 +3,14 @@
 All notable public changes to StigmeRig are documented in this file.
 This project uses Semantic Versioning and keeps zero runtime dependencies (`dependencies = []`).
 
+## [1.1.1] - 2026-12-30
+
+### Fixed
+
+- **MCP Companion Resource RBAC (`mcp_plugin.py`, `policy.py`, `policy_format.py`):** Added `stigmerig_resources_read` to `COMPANION_REQUIRED_TOOLS` and `_STARTER_TEAM_ROLES["operator"]`. Accepted `RESOURCE_CAPABILITIES_ROLES` names in `_check_mcp_tool_names`.
+- **Release Wheel Packaging (`wheels.yml`):** Removed the `src/stigmerig/_bin/` ignore line inside ephemeral wheel jobs. `maturin build` now bundles `stigmerig-cli` in `win_amd64`, `macosx_arm64`, and `manylinux_x86_64` wheels.
+- **Linux Symlink Test Parity (`test_telemetry_bundle_verify_manifest.py`):** Accepted `Refusing symlink or junction rig directory` stderr when real OS symlinks are blocked.
+
 ## [1.1.0] - 2026-12-30
 
 ### Added
