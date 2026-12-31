@@ -37,11 +37,11 @@ GUIDE_TOPICS: Dict[str, Dict[str, Any]] = {
         "json_keys": ["ok", "mode", "detected", "actions", "skills", "targets", "airgap_ok", "results"],
     },
     "task": {
-        "summary": "Create, list, claim, review, approve, or close tasks.",
-        "commands": ["stigmerig task create", "stigmerig task list", "stigmerig task claim", "stigmerig task review", "stigmerig task approve", "stigmerig task done", "stigmerig task fail"],
-        "flags": ["--id", "--title", "--archetype", "--team", "--agent", "--verifier", "--ttl", "--summary", "--tradeoff", "--closure-reason", "--gate-receipt", "--evidence", "--follow-up", "--friction", "--rework-rounds", "--tokens-in", "--tokens-out", "--cost-usd", "--duration-ms", "--reason", "--json"],
+        "summary": "Create, list, claim (with --paths), review, approve, or close tasks.",
+        "commands": ["stigmerig task create", "stigmerig task list", "stigmerig task claim", "stigmerig task claim --paths <path>", "stigmerig task review", "stigmerig task approve", "stigmerig task done", "stigmerig task fail"],
+        "flags": ["--id", "--title", "--archetype", "--team", "--agent", "--verifier", "--ttl", "--paths", "--summary", "--tradeoff", "--closure-reason", "--gate-receipt", "--evidence", "--follow-up", "--friction", "--rework-rounds", "--tokens-in", "--tokens-out", "--cost-usd", "--duration-ms", "--reason", "--json"],
         "exit_codes": {"0": "Transition committed", "1": "Lease, backpressure, self-approval, or friction error"},
-        "json_keys": ["id", "status", "version", "next_workflow_step"],
+        "json_keys": ["id", "status", "version", "claimed_paths", "next_workflow_step"],
     },
     "audit": {
         "summary": "Append, verify, summarize, witness, and report WORM audit chains.",
@@ -166,6 +166,20 @@ GUIDE_TOPICS: Dict[str, Dict[str, Any]] = {
         "flags": ["--scope", "--id", "--format", "--limit", "--include-markdown", "--include-posts", "--federate", "--strict", "--snapshot", "--min-repos", "--json", "--output"],
         "exit_codes": {"0": "Digest rendered", "1": "Target not found, invalid arguments, skipped repo, min-repos breach, or federated policy/budget/audit failure with --strict", "2": "Empty or invalid federated snapshot with --snapshot --strict"},
         "json_keys": ["schema_version", "snapshot_schema", "snapshot_digest", "tier", "repo_id", "headline_counts", "policy_status", "budget_status", "mcp_rbac_deny", "journals", "top_epics", "skipped_repos", "cowan_chunks"],
+    },
+    "hook": {
+        "summary": "Run fail-closed PreToolUse airgap and protected-path guard hooks.",
+        "commands": ["stigmerig hook pre-tool", "stigmerig hook pre-tool --client <name> --json"],
+        "flags": ["--client", "--json"],
+        "exit_codes": {"0": "Tool call allowed", "1": "Invalid hook payload or runtime error", "2": "Tool call denied by airgap or policy guard"},
+        "json_keys": ["ok", "decision", "code", "reason", "fix", "client"],
+    },
+    "refocus": {
+        "summary": "Emit compact post-compaction queue anchor or read-only --task packet.",
+        "commands": ["stigmerig refocus", "stigmerig refocus --no-git --json", "stigmerig refocus --task <ID> --json", "stigmerig refocus --task <ID> --allow-personal --json"],
+        "flags": ["--limit", "--team", "--no-git", "--task", "--allow-personal", "--json"],
+        "exit_codes": {"0": "Anchor or task packet emitted", "1": "Task not found or personal task refused without --allow-personal"},
+        "json_keys": ["task", "claimed_paths", "active_traps", "last_audit_hash", "head_commit", "counts", "active_tasks"],
     },
     "escalation": {
         "summary": "Inspect, resolve, promote, simulate, and export escalation precedents.",

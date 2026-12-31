@@ -8,15 +8,16 @@ use crate::format::{encode_json, format_compact_task_list, maybe_emit_timing, wr
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use stigmerig_domain::TaskRecord;
+use stigmerig_domain::{redact_sentinel_or_marker_path, redact_sentinel_path, TaskRecord};
 use stigmerig_scan::gate::{run_gate_changed, GateOptions, TaskGateContext};
 use stigmerig_scan::health::{scan_health, HealthScanOptions};
 use stigmerig_scan::leaks::{scan_leaks, LeaksScanOptions};
 use stigmerig_scan::topology::{analyze_topology, TopologyOptions};
 use stigmerig_scan::traps::{load_promoted_traps_file, scan_traps, TrapScanOptions};
 use stigmerig_scan::ScanError;
+use stigmerig_store::queries::{claim_task_with_paths, ClaimWithPathsRequest};
 use stigmerig_store::{
-    claim_task, get_task, list_tasks, submit_for_review, verify_audit_chain, ListTasksFilter,
+    get_task, list_tasks, open_readonly, submit_for_review, verify_audit_chain, ListTasksFilter,
     SystemClock,
 };
 
@@ -196,11 +197,203 @@ fn bucket_refocus_tasks(tasks: &[TaskRecord]) -> Vec<&TaskRecord> {
     working
 }
 
-/// Emit `refocus [--no-git] [--json]` matching Python `cli.py` output.
+fn redact_sentinel_text(text: &str) -> String {
+    text.split_whitespace()
+        .map(|tok| {
+            let trimmed = tok.trim_matches(|c: char| ",;:()[]{}\"'".contains(c));
+            if trimmed.is_empty() {
+                return tok.to_string();
+            }
+            let redacted = redact_sentinel_path(trimmed);
+            if redacted == "[REDACTED_SENTINEL_PATH]" {
+                tok.replace(trimmed, &redacted)
+            } else {
+                tok.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_private_scope_task(team: &str, tags: Option<&str>) -> bool {
+    if team.trim().eq_ignore_ascii_case("personal") {
+        return true;
+    }
+    let Some(raw) = tags.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if raw.starts_with('[') {
+        if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw) {
+            return items
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|t| t.trim().eq_ignore_ascii_case("personal"));
+        }
+    }
+    raw.split(',')
+        .any(|t| t.trim().eq_ignore_ascii_case("personal"))
+}
+
+fn load_claimed_paths(rig_dir: &Path, task_id: &str) -> Vec<String> {
+    let Ok(conn) = open_readonly(rig_dir, &rig_dir.join("queue.db")) else {
+        return Vec::new();
+    };
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT claimed_paths_json FROM tasks WHERE id = ?1",
+            [task_id],
+            |row| row.get(0),
+        )
+        .ok();
+    let Some(json_str) = raw else {
+        return Vec::new();
+    };
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&json_str) else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|v| v.as_str().map(redact_sentinel_or_marker_path))
+        .collect()
+}
+
+fn load_last_audit_hash(rig_dir: &Path, task_id: &str) -> Option<String> {
+    let audit_db = rig_dir.join("audit.db");
+    if !audit_db.is_file() {
+        return None;
+    }
+    let conn = open_readonly(rig_dir, &audit_db).ok()?;
+    let by_task: Option<String> = conn
+        .query_row(
+            "SELECT entry_hash FROM audit_log WHERE task_id = ?1 ORDER BY id DESC LIMIT 1",
+            [task_id],
+            |row| row.get(0),
+        )
+        .ok();
+    if by_task.is_some() {
+        return by_task;
+    }
+    conn.query_row(
+        "SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1",
+        [],
+        |row| row.get(0),
+    )
+    .ok()
+}
+
+fn load_active_trap_summaries(rig_dir: &Path) -> Vec<Value> {
+    let traps = load_promoted_traps_file(&rig_dir.join("traps.json")).unwrap_or_default();
+    traps
+        .into_iter()
+        .take(5)
+        .map(|t| {
+            json!({
+                "id": t.trap_id,
+                "title": redact_sentinel_text(&t.title),
+            })
+        })
+        .collect()
+}
+
+fn read_git_head_commit(rig_dir: &Path, no_git: bool) -> Option<String> {
+    if no_git {
+        return None;
+    }
+    let repo_root = ws_root_from_rig(rig_dir);
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(repo_root)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!sha.is_empty()).then_some(sha)
+}
+
+fn format_refocus_task_text(packet: &Value) -> String {
+    let t = &packet["task"];
+    let id = t["id"].as_str().unwrap_or("");
+    let status = t["status"].as_str().unwrap_or("");
+    let title = t["title"].as_str().unwrap_or("");
+    let head = packet["head_commit"].as_str().unwrap_or("none");
+    let short_head: String = head.chars().take(12).collect();
+    let audit = packet["last_audit_hash"].as_str().unwrap_or("none");
+    let short_audit: String = audit.chars().take(12).collect();
+    let paths: Vec<&str> = packet["claimed_paths"]
+        .as_array()
+        .map_or_else(Vec::new, |a| a.iter().filter_map(Value::as_str).take(6).collect());
+    let traps: Vec<&str> = packet["active_traps"]
+        .as_array()
+        .map_or_else(Vec::new, |a| {
+            a.iter()
+                .filter_map(|v| v.get("id").and_then(Value::as_str))
+                .take(5)
+                .collect()
+        });
+    let mut lines = vec![
+        format!("REFOCUS TASK | {id} [{status}] | head={short_head} audit={short_audit}"),
+        format!("Title: {title}"),
+        format!("Paths: {}", if paths.is_empty() { "none".to_string() } else { paths.join(", ") }),
+        format!("Traps: {}", if traps.is_empty() { "none".to_string() } else { traps.join(", ") }),
+    ];
+    let joined = lines.join("\n");
+    if joined.len() <= 1500 {
+        return joined;
+    }
+    lines.truncate(3);
+    lines.join("\n").chars().take(1500).collect()
+}
+
+fn run_refocus_task(
+    rig_dir: &Path,
+    task_id: &str,
+    as_json: bool,
+    no_git: bool,
+    allow_personal: bool,
+) -> Result<(), String> {
+    let task = get_task(rig_dir, task_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("task not found: {task_id}"))?;
+    if !allow_personal && is_private_scope_task(&task.team, task.tags.as_deref()) {
+        return Err("Refusing personal-queue task without --allow-personal (airgap policy).".to_string());
+    }
+    let packet = json!({
+        "task": {
+            "id": task.id,
+            "title": redact_sentinel_text(&task.title),
+            "status": task.status,
+            "claimed_by": task.claimed_by,
+            "parent_id": task.parent_id,
+        },
+        "claimed_paths": load_claimed_paths(rig_dir, &task.id),
+        "active_traps": load_active_trap_summaries(rig_dir),
+        "last_audit_hash": load_last_audit_hash(rig_dir, &task.id),
+        "head_commit": read_git_head_commit(rig_dir, no_git),
+    });
+    let text = if as_json {
+        encode_json(&packet, false).map_err(|e| e.to_string())?
+    } else {
+        format_refocus_task_text(&packet)
+    };
+    write_stdout_line(&text).map_err(|e| e.to_string())
+}
+
+/// Emit `refocus [--no-git] [--json] [--task <ID> [--allow-personal]]`.
 ///
 /// # Errors
-/// Returns an error string on store or stdout failure.
-pub fn run_refocus(rig_dir: &Path, as_json: bool) -> Result<(), String> {
+/// Returns an error string on store, airgap, or stdout failure.
+pub fn run_refocus(
+    rig_dir: &Path,
+    as_json: bool,
+    no_git: bool,
+    task: Option<&str>,
+    allow_personal: bool,
+) -> Result<(), String> {
+    if let Some(task_id) = task {
+        return run_refocus_task(rig_dir, task_id, as_json, no_git, allow_personal);
+    }
     let filter = ListTasksFilter { active_only: true, ..ListTasksFilter::default() };
     let tasks = list_tasks(rig_dir, &filter).map_err(|e| e.to_string())?;
     let ordered = bucket_refocus_tasks(&tasks);
@@ -359,30 +552,29 @@ fn resolve_claim_execution_contract(rig_dir: &Path) -> Result<Option<Vec<String>
     }
 }
 
-/// Execute `task claim`.
-///
-/// # Errors
-/// Returns a `CliFailure` on conflict, validation, or store error.
-pub fn run_task_claim(rig_dir: &Path, opts: &TaskClaimArgs) -> Result<(), CliFailure> {
-    let contract = resolve_claim_execution_contract(rig_dir).map_err(CliFailure::from)?;
-    let clk = SystemClock;
-    if let Err(err) = claim_task(rig_dir, &opts.id, &opts.agent, opts.ttl, opts.force_backpressure, &clk) {
-        let raw_msg = err.to_string();
-        if opts.json {
-            let reason = raw_msg.strip_prefix("lease conflict: ").unwrap_or(&raw_msg);
-            let payload = json!({
-                "ok": false,
-                "task_id": opts.id,
-                "error_code": classify_claim_error(reason),
-                "reason": reason,
-            });
-            if let Ok(text) = encode_json(&payload, false) {
-                let _ = write_stdout_line(&text);
-            }
-            return Err(CliFailure { code: 1, stderr_msg: None });
+fn emit_claim_error(opts: &TaskClaimArgs, raw_msg: &str) -> CliFailure {
+    if opts.json {
+        let reason = raw_msg.strip_prefix("lease conflict: ").unwrap_or(raw_msg);
+        let payload = json!({
+            "ok": false,
+            "task_id": opts.id,
+            "error_code": classify_claim_error(reason),
+            "reason": reason,
+        });
+        if let Ok(text) = encode_json(&payload, false) {
+            let _ = write_stdout_line(&text);
         }
-        return Err(CliFailure::from(raw_msg));
+        return CliFailure { code: 1, stderr_msg: None };
     }
+    CliFailure::from(raw_msg.to_string())
+}
+
+fn emit_claim_success(
+    rig_dir: &Path,
+    opts: &TaskClaimArgs,
+    contract: Option<&Vec<String>>,
+    warnings: &[String],
+) -> Result<(), CliFailure> {
     if opts.json {
         let claimed = get_task(rig_dir, &opts.id).ok().flatten();
         let mut payload = json!({
@@ -392,22 +584,50 @@ pub fn run_task_claim(rig_dir: &Path, opts: &TaskClaimArgs) -> Result<(), CliFai
             "lease_until": claimed.as_ref().and_then(|t| t.lease_until.clone()),
             "context_path": claimed.as_ref().and_then(|t| t.context_path.clone()),
         });
-        if let (Some(lines), Some(obj)) = (&contract, payload.as_object_mut()) {
-            obj.insert("execution_contract".to_string(), json!(lines));
-        }
-        let text = encode_json(&payload, false).map_err(|e| CliFailure::from(e.to_string()))?;
-        write_stdout_line(&text).map_err(|e| CliFailure::from(e.to_string()))
-    } else {
-        write_stdout_line(&format!("Task {} claimed by {}", opts.id, opts.agent))
-            .map_err(|e| CliFailure::from(e.to_string()))?;
-        if let Some(lines) = &contract {
-            for line in lines {
-                write_stdout_line(&format!("- {line}"))
-                    .map_err(|e| CliFailure::from(e.to_string()))?;
+        if let Some(obj) = payload.as_object_mut() {
+            if !opts.paths.is_empty() {
+                obj.insert("claimed_paths".to_string(), json!(opts.paths));
+            }
+            if let Some(lines) = contract {
+                obj.insert("execution_contract".to_string(), json!(lines));
+            }
+            if !warnings.is_empty() {
+                obj.insert("warnings".to_string(), json!(warnings));
             }
         }
-        Ok(())
+        let text = encode_json(&payload, false).map_err(|e| CliFailure::from(e.to_string()))?;
+        return write_stdout_line(&text).map_err(|e| CliFailure::from(e.to_string()));
     }
+    write_stdout_line(&format!("Task {} claimed by {}", opts.id, opts.agent))
+        .map_err(|e| CliFailure::from(e.to_string()))?;
+    for line in contract.into_iter().flatten() {
+        write_stdout_line(&format!("- {line}")).map_err(|e| CliFailure::from(e.to_string()))?;
+    }
+    for warn in warnings {
+        eprintln!("[WARN] {warn}");
+    }
+    Ok(())
+}
+
+/// Execute `task claim`.
+///
+/// # Errors
+/// Returns a `CliFailure` on conflict, validation, or store error.
+pub fn run_task_claim(rig_dir: &Path, opts: &TaskClaimArgs) -> Result<(), CliFailure> {
+    let contract = resolve_claim_execution_contract(rig_dir).map_err(CliFailure::from)?;
+    let clk = SystemClock;
+    let req = ClaimWithPathsRequest {
+        task_id: &opts.id,
+        agent: &opts.agent,
+        ttl_secs: opts.ttl,
+        force_backpressure: opts.force_backpressure,
+        claimed_paths: &opts.paths,
+    };
+    let warnings = match claim_task_with_paths(rig_dir, &req, &clk) {
+        Ok(w) => w,
+        Err(err) => return Err(emit_claim_error(opts, &err.to_string())),
+    };
+    emit_claim_success(rig_dir, opts, contract.as_ref(), &warnings)
 }
 
 /// Execute `task review` matching Python JSON output.

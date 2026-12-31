@@ -26,6 +26,7 @@ EXPECTED_24_COMMANDS: frozenset[str] = frozenset({
     "gate",
     "guide",
     "health",
+    "hook",
     "init",
     "install",
     "mcp",
@@ -236,7 +237,7 @@ def test_cli_exit_codes_and_24_commands() -> None:
     parser = cli.build_parser()
     sub_action = next(a for a in parser._actions if hasattr(a, "choices") and getattr(a, "dest", None) == "command")
     choices = set(sub_action.choices.keys())
-    assert len(choices) == 24
+    assert len(choices) == 25
     assert choices == EXPECTED_24_COMMANDS
     with pytest.raises(SystemExit) as exc_info:
         parser.parse_args(["--nonexistent-v100-flag"])

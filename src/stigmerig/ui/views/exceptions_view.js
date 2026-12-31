@@ -59,9 +59,18 @@ function _statusLabel(status) {
   return s === 'waiting_human' ? 'WAITING HUMAN' : s.toUpperCase();
 }
 
+function _riskBadge(label, value) {
+  const isWarn = String(value || 'PASS').toUpperCase() === 'WARN';
+  return SafeDOM.el('span', {
+    className: isWarn ? 'sr-badge waiting_human' : 'sr-badge done',
+    text: `${label}: ${isWarn ? 'WARN' : 'PASS'}`,
+  });
+}
+
 function _renderEscalationCard(item, store) {
   const tid = item.task_id || item.id || '';
   const isCritical = item.severity === 'critical' || String(item.status || '').toLowerCase() === 'blocked';
+  const gates = item.gates || {};
   const head = SafeDOM.el('div', { className: 'sr-strip-head' },
     SafeDOM.el('span', { className: 'mono', text: tid }),
     SafeDOM.el('span', { className: _badgeClass(item.status || 'waiting_human'), text: _statusLabel(item.status || 'waiting_human') }),
@@ -69,10 +78,11 @@ function _renderEscalationCard(item, store) {
   const body = SafeDOM.el('div', {},
     SafeDOM.el('h3', { className: 'sr-strip-title', text: item.title || tid }),
     SafeDOM.el('p', { className: 'sr-strip-body', text: item.reason || item.summary || 'Operator decision required.' }),
+    item.risk_reason ? SafeDOM.el('p', { className: 'muted', text: item.risk_reason }) : null,
   );
   const meta = SafeDOM.el('div', { className: 'sr-strip-meta' },
-    SafeDOM.el('span', { className: 'sr-badge', text: item.kind || 'escalation' }),
-    item.repo_id ? SafeDOM.el('span', { className: 'sr-badge', text: item.repo_id }) : null,
+    _riskBadge('Drift', item.scope_drift_badge || gates.scope_drift),
+    _riskBadge('Collateral', item.collateral_edit_badge || gates.collateral_edit),
   );
   const actions = SafeDOM.el('div', { className: 'sr-strip-actions' },
     SafeDOM.el('button', {

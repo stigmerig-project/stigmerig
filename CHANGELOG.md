@@ -3,6 +3,23 @@
 All notable public changes to StigmeRig are documented in this file.
 This project uses Semantic Versioning and keeps zero runtime dependencies (`dependencies = []`).
 
+## [1.2.0] - 2026-12-31
+
+### Added
+
+- **Pre-Tool Hook Guard (`hook.rs`, `hook_guard.py`):** Added `hook pre-tool` (`<= 35 ms` Rust guard) to block unsafe writes before execution.
+- **Hook Wiring Installer (`install --with-hooks`):** Added detect-and-ask hook installation for Claude Code, Antigravity, and Cursor `.cursor/hooks.json`.
+- **Advisory Path Claims & Drift Warnings:** Added `task claim --paths` with advisory `scope_drift` and `collateral_edit_warn` telemetry.
+- **Task Refocus Evidence Packets (`refocus --task`):** Added `<= 400`-token task evidence packets with sentinel redaction and `--allow-personal` gating.
+- **Blast-Radius Risk Triage (`Needs You`):** Added blast-radius risk sorting and SafeDOM badges for `Needs You` triage cards.
+- **Worktree Slot & Disk Telemetry (`STIGMERIG_WORKTREE_SLOT`, `doctor`):** Added race-free worktree slot assignment and stale worktree disk MB reporting.
+
+### Security
+
+- **Fail-Closed Worktree Policy Bans (`policy.py`):** Added `POLICY_WORKTREE_SCRIPT_BANNED` (`CVE-2026-41679`) and `POLICY_WORKTREE_ENV_COPY_BANNED` policy checks.
+- **Schema Parity (`db_schema.py`, `schema.rs`):** Added nullable `claimed_paths_json` column across Python and Rust (`PRAGMA user_version = 0`).
+- **Hook Guard Defaults (`hook_guard.py`, `hook.rs`):** Added opt-in `hook_guard` defaults protecting `.stigmerig/` files and installed hook configs.
+
 ## [1.1.1] - 2026-12-30
 
 ### Fixed

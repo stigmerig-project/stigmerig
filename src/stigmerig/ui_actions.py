@@ -276,7 +276,19 @@ def _merge_review_receipt_fields(picked: dict[str, Any], parsed: dict[str, Any])
         picked["gate_receipt"] = dict(parsed["gate_receipt"])
 
 
-def _merge_review_json_event(picked: dict[str, Any], parsed: dict[str, Any]) -> None:
+def _merge_review_risk_signals(picked: dict[str, Any], parsed: dict[str, Any], ev_type: str) -> None:
+    """Extract scope_drift and collateral_edit_warn lists from task event JSON payloads."""
+    if isinstance(parsed.get("scope_drift"), list):
+        picked["scope_drift"].extend(x for x in parsed["scope_drift"] if x)
+    elif ev_type == "scope_drift" and isinstance(parsed.get("paths"), list):
+        picked["scope_drift"].extend(x for x in parsed["paths"] if x)
+    if isinstance(parsed.get("collateral_edit_warn"), list):
+        picked["collateral_edit_warn"].extend(x for x in parsed["collateral_edit_warn"] if x)
+    elif ev_type == "collateral_edit_warn" and parsed.get("path"):
+        picked["collateral_edit_warn"].append(parsed)
+
+
+def _merge_review_json_event(picked: dict[str, Any], parsed: dict[str, Any], ev_type: str = "") -> None:
     """Populate empty review summary, verification, evidence, diff, touched, and receipt fields."""
     for key in ("summary", "verification_cmd"):
         if not picked[key] and isinstance(parsed.get(key), str):
@@ -289,6 +301,7 @@ def _merge_review_json_event(picked: dict[str, Any], parsed: dict[str, Any]) -> 
         picked["diff_metrics"] = dict(parsed["diff_metrics"])
     if not picked["touched_paths"] and isinstance(parsed.get("touched_paths"), list):
         picked["touched_paths"] = [str(p) for p in parsed["touched_paths"] if p]
+    _merge_review_risk_signals(picked, parsed, ev_type)
     _merge_review_receipt_fields(picked, parsed)
 
 
@@ -303,18 +316,20 @@ def _extract_review_payload(events: list[dict[str, Any]]) -> dict[str, Any]:
         "tradeoffs": [],
         "closure_reason": None,
         "gate_receipt": None,
+        "scope_drift": [],
+        "collateral_edit_warn": [],
     }
     for ev in events:
         raw_msg = ev.get("message")
+        ev_type = str(ev.get("event_type") or "").lower()
         if isinstance(raw_msg, str) and raw_msg.strip().startswith("{"):
             try:
                 parsed = json.loads(raw_msg)
             except json.JSONDecodeError:
                 parsed = None
             if isinstance(parsed, dict):
-                _merge_review_json_event(picked, parsed)
+                _merge_review_json_event(picked, parsed, ev_type)
         elif not picked["summary"] and isinstance(raw_msg, str):
-            ev_type = str(ev.get("event_type") or "").lower()
             if ev_type in ("review", "review_submitted", "completed"):
                 picked["summary"] = raw_msg.strip()
     return picked
@@ -348,6 +363,51 @@ def _safe_diff_int(metrics: dict[str, Any], key: str, *, allow_negative: bool = 
     return val if (allow_negative or val >= 0) else 0
 
 
+def _extract_max_fan_in(collateral_warn: list[Any]) -> int:
+    """Return maximum fan_in integer found in collateral_edit_warn entries."""
+    max_fi = 0
+    for entry in collateral_warn:
+        if isinstance(entry, dict):
+            fi = entry.get("fan_in")
+            if isinstance(fi, (int, float)) and not isinstance(fi, bool) and fi > max_fi:
+                max_fi = int(fi)
+    return max_fi
+
+
+def _compute_card_risk(
+    meta: dict[str, Any],
+    risk_tags: list[str],
+    net_loc_delta: int,
+) -> tuple[int, str, str, str]:
+    """Compute deterministic blast-radius risk_score, 1-line risk_reason, and drift/collateral badges."""
+    scope_drift = meta.get("scope_drift") if isinstance(meta.get("scope_drift"), list) else []
+    collateral_warn = meta.get("collateral_edit_warn") if isinstance(meta.get("collateral_edit_warn"), list) else []
+    max_fan_in = _extract_max_fan_in(collateral_warn)
+    score = 0
+    parts: list[str] = []
+    if risk_tags:
+        score += 30
+        parts.append(", ".join(risk_tags[:3]))
+    if scope_drift:
+        score += 20 + min(10, len(scope_drift))
+        parts.append(f"drift({len(scope_drift)})")
+    if collateral_warn:
+        score += 25 + min(10, len(collateral_warn))
+        parts.append(f"collateral({len(collateral_warn)})")
+    if max_fan_in > 0:
+        score += min(20, max_fan_in * 2)
+        parts.append(f"fan_in={max_fan_in}")
+    score += min(30, abs(net_loc_delta) // 20)
+    if not parts:
+        parts.append("low risk")
+    parts.append(f"{net_loc_delta:+d} LOC")
+    reason = f"score={score} | " + ", ".join(parts)
+    reason = reason.replace("\r", " ").replace("\n", " ").strip()
+    drift_badge = "WARN" if scope_drift else "PASS"
+    col_badge = "WARN" if collateral_warn else "PASS"
+    return score, reason, drift_badge, col_badge
+
+
 def build_review_card(
     conn: sqlite3.Connection,
     rig_dir: Path,
@@ -360,6 +420,8 @@ def build_review_card(
     if not row:
         return 404, {"error": "Task not found"}
     task = dict(row)
+    if task_filter is not None and not task_filter(task):
+        return 404, {"error": "Task not found"}
     meta = _extract_review_payload(query_task_events(cur, task_id))
     dm = meta.get("diff_metrics") if isinstance(meta.get("diff_metrics"), dict) else {}
     gr = meta.get("gate_receipt") if isinstance(meta.get("gate_receipt"), dict) else {}
@@ -367,6 +429,8 @@ def build_review_card(
     tags_list = [t.strip() for t in str(task.get("tags") or "").split(",") if t.strip()]
     hf_tags = {str(t).strip().lower() for t in (cfg.get("high_friction_tags") or ())}
     risk_tags = [t for t in tags_list if t.lower() in hf_tags]
+    net_loc_delta = _safe_diff_int(dm, "net_loc_delta", allow_negative=True)
+    risk_score, risk_reason, drift_badge, col_badge = _compute_card_risk(meta, risk_tags, net_loc_delta)
     ev_paths = meta["evidence_paths"]
     status = str(task.get("status") or "")
     return 200, {
@@ -374,13 +438,16 @@ def build_review_card(
         "status": status, "wait_state": classify_wait_state(status, tags_list),
         "summary": meta["summary"] or f"Task {task_id} awaiting review verification.",
         "tradeoffs": meta["tradeoffs"], "closure_reason": meta["closure_reason"], "verification_cmd": meta["verification_cmd"],
+        "risk_score": risk_score, "risk_reason": risk_reason,
+        "scope_drift_badge": drift_badge, "collateral_edit_badge": col_badge,
         "gates": {
             **{k: bool(gr.get(k, False)) for k in ("secrets", "traps", "health_diff", "test_lock")},
             "verified_source": str(gr.get("source") or "unverified"),
             "evidence_attached": bool(ev_paths), "evidence_paths": ev_paths[:6],
+            "scope_drift": drift_badge, "collateral_edit": col_badge,
         },
         "diff": {
-            "net_loc_delta": _safe_diff_int(dm, "net_loc_delta", allow_negative=True),
+            "net_loc_delta": net_loc_delta,
             **{k: _safe_diff_int(dm, k) for k in ("lines_added", "lines_deleted", "files_deleted")},
             "touched_files": meta["touched_paths"][:12],
         },
@@ -537,7 +604,13 @@ def build_needs_you_queue(
         else:
             blk_cnt += 1
     rank = {"waiting_human": 0, "stalled": 1, "review": 2}
-    items.sort(key=lambda c: (rank.get(str(c.get("wait_state") or ""), 3), str(c.get("task_id") or "")))
+    items.sort(
+        key=lambda c: (
+            rank.get(str(c.get("wait_state") or ""), 3),
+            -float(c.get("risk_score") or 0),
+            str(c.get("task_id") or ""),
+        )
+    )
     return {
         "schema_version": SCHEMA_VERSION,
         "count": len(items),

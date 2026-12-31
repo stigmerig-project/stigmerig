@@ -883,6 +883,35 @@ def get_module_blast_radius(graph: Any, target: str) -> list[str]:
     return sorted(visited)
 
 
+def _exported_python_ast_map(source: str) -> dict[str, str] | None:
+    """Map top-level exported def/async-def/class names to location-free AST dumps."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+    out: dict[str, str] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if not node.name.startswith("_"):
+                out[node.name] = ast.dump(node, annotate_fields=True, include_attributes=False)
+    return out
+
+
+def diff_exported_python_symbols(old_source: str | None, new_source: str) -> list[str]:
+    """Return sorted exported top-level Python symbol names added, modified, or removed."""
+    new_map = _exported_python_ast_map(new_source)
+    if new_map is None:
+        return []
+    if old_source is None:
+        return sorted(new_map.keys())
+    old_map = _exported_python_ast_map(old_source)
+    if old_map is None:
+        return []
+    changed = {name for name, dump in new_map.items() if old_map.get(name) != dump}
+    removed = {name for name in old_map if name not in new_map}
+    return sorted(changed | removed)
+
+
 _ORPHAN_SKIP_BASES: frozenset[str] = frozenset({"__init__.py", "__main__.py", "cli.py"})
 _ORPHAN_SKIP_STEMS: frozenset[str] = frozenset({"main", "index"})
 _ORPHAN_TEST_RE: re.Pattern[str] = re.compile(

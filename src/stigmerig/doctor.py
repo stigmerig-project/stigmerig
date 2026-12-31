@@ -568,6 +568,92 @@ def _append_orphan_worktree_issues(
             })
 
 
+def _dir_bytes_bounded(target: Path, deadline: float) -> int:
+    """Measure directory byte size without following symlinks or reparse links."""
+    from stigmerig.db_helpers import _is_reparse_link
+
+    total = 0
+    stack: List[Path] = [target]
+    while stack and time.perf_counter() < deadline:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    if time.perf_counter() >= deadline:
+                        break
+                    ep = Path(entry.path)
+                    if entry.is_symlink() or _is_reparse_link(ep):
+                        continue
+                    if entry.is_file(follow_symlinks=False):
+                        total += entry.stat(follow_symlinks=False).st_size
+                    elif entry.is_dir(follow_symlinks=False):
+                        stack.append(ep)
+        except OSError:
+            continue
+    return total
+
+
+def _record_stale_dir(
+    seen: Dict[str, Path],
+    cand: Path,
+    active_upper: set[str],
+    *,
+    is_symlink: bool = False,
+) -> None:
+    """Add cand to seen if it is a non-link stale worktree directory."""
+    from stigmerig.db_helpers import _is_reparse_link
+
+    if is_symlink or cand.name == ".slots" or cand.name.upper() in active_upper:
+        return
+    if _is_reparse_link(cand) or not cand.is_dir():
+        return
+    seen.setdefault(os.path.normcase(str(cand.resolve())), cand)
+
+
+def _collect_stale_worktree_dirs(
+    repo_root: Path,
+    orphans: List[Dict[str, Any]],
+    active_ids: frozenset[str],
+) -> List[Path]:
+    """Return deduplicated stale/orphan worktree directories excluding .slots and active tasks."""
+    from stigmerig.db_helpers import _is_reparse_link
+
+    active_upper = {tid.upper() for tid in active_ids}
+    seen: Dict[str, Path] = {}
+    for item in orphans:
+        raw_path = item.get("path") or item.get("worktree_path")
+        if raw_path:
+            _record_stale_dir(seen, Path(str(raw_path)), active_upper)
+    wt_root = repo_root / ".worktrees"
+    if wt_root.is_dir() and not _is_reparse_link(wt_root):
+        try:
+            for entry in os.scandir(wt_root):
+                _record_stale_dir(seen, Path(entry.path), active_upper, is_symlink=entry.is_symlink())
+        except OSError as exc:
+            from stigmerig.result_types import log_suppressed_error
+
+            log_suppressed_error("doctor.stale_worktrees_scan", exc)
+    return list(seen.values())
+
+
+def _measure_stale_worktrees_telemetry(
+    rig_dir: Path,
+    orphans: List[Dict[str, Any]],
+    q_probe: Dict[str, Any],
+) -> tuple[int, float]:
+    """Compute (stale_worktree_count, stale_worktree_disk_mb) bounded to <150ms."""
+    repo_root = _resolve_repo_root_if_git(rig_dir)
+    if repo_root is None:
+        return 0, 0.0
+    active_ids = frozenset(q_probe.get("active_task_ids") or ())
+    stale_dirs = _collect_stale_worktree_dirs(repo_root, orphans, active_ids)
+    if not stale_dirs:
+        return 0, 0.0
+    deadline = time.perf_counter() + 0.15
+    total_bytes = sum(_dir_bytes_bounded(d, deadline) for d in stale_dirs)
+    return len(stale_dirs), round(total_bytes / (1024.0 * 1024.0), 3)
+
+
 def _check_queue_and_leases(rig_dir: Path, q_probe: Dict[str, Any]) -> Dict[str, Any]:
     """Chunk 3: active WIP, expired leases, pending review, orphan worktrees, and friction count."""
     from stigmerig.term_sanitize import quote_rig_dir_flag
@@ -584,6 +670,14 @@ def _check_queue_and_leases(rig_dir: Path, q_probe: Dict[str, Any]) -> Dict[str,
         issues.append({"level": "WARN", "code": "expired_leases", "msg": f"{expired_leases} expired working lease(s)", "fix": f"stigmerig --rig-dir {quoted_rig} task list --status working"})
     orphans = _probe_orphan_worktrees_readonly(rig_dir, q_probe)
     _append_orphan_worktree_issues(orphans, issues, quoted_rig)
+    stale_count, stale_disk_mb = _measure_stale_worktrees_telemetry(rig_dir, orphans, q_probe)
+    if stale_count > 0 and not any("worktree prune --dry-run" in i.get("fix", "") for i in issues):
+        issues.append({
+            "level": "WARN",
+            "code": "stale_worktrees",
+            "msg": f"{stale_count} stale worktree dir(s) ({stale_disk_mb:.3f} MB)",
+            "fix": f"stigmerig --rig-dir {quoted_rig} worktree prune --dry-run",
+        })
     status = "FAIL" if any(i["level"] == "FAIL" for i in issues) else ("WARN" if issues else "PASS")
     return {
         "status": status,
@@ -592,6 +686,8 @@ def _check_queue_and_leases(rig_dir: Path, q_probe: Dict[str, Any]) -> Dict[str,
         "expired_leases": expired_leases,
         "friction_count": friction_count,
         "orphan_worktrees": orphans,
+        "stale_worktree_count": stale_count,
+        "stale_worktree_disk_mb": stale_disk_mb,
         "issues": issues,
     }
 
@@ -640,6 +736,8 @@ def run_rig_doctor(rig_dir: Path, *, check_skills: bool = False, strict: bool = 
     return {
         "status": verdict,
         "elapsed_ms": elapsed_ms,
+        "stale_worktree_count": c3["stale_worktree_count"],
+        "stale_worktree_disk_mb": c3["stale_worktree_disk_mb"],
         "state_and_audit": c1,
         "policy_and_hygiene": c2,
         "queue_and_leases": c3,

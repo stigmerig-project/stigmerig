@@ -122,7 +122,8 @@ class _DBSchemaMixin:
                 parent_id TEXT,
                 tags TEXT,
                 author TEXT,
-                archetype TEXT DEFAULT 'diff_synthesizer'
+                archetype TEXT DEFAULT 'diff_synthesizer',
+                claimed_paths_json TEXT
             );
         """)
         cols = [c[1] for c in conn.execute("PRAGMA table_info(tasks)").fetchall()]
@@ -132,6 +133,8 @@ class _DBSchemaMixin:
             conn.execute("ALTER TABLE tasks ADD COLUMN team TEXT NOT NULL DEFAULT 'default';")
         if "rework_rounds" not in cols:
             conn.execute("ALTER TABLE tasks ADD COLUMN rework_rounds INTEGER NOT NULL DEFAULT 0;")
+        if "claimed_paths_json" not in cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN claimed_paths_json TEXT;")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS task_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,

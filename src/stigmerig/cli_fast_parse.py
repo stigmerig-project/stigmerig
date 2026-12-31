@@ -101,9 +101,9 @@ def _parse_flag_table(
 def _fast_parse_refocus(rig_dir: Optional[str], tokens: Sequence[str]) -> Optional[SimpleNamespace]:
     vals = _parse_flag_table(
         tokens,
-        {"--no-git": "no_git", "--json": "json"},
-        {"--limit": ("limit", "int"), "--team": ("team", "any")},
-        {"limit": 5, "team": None, "no_git": False, "json": False},
+        {"--no-git": "no_git", "--json": "json", "--allow-personal": "allow_personal"},
+        {"--limit": ("limit", "int"), "--team": ("team", "any"), "--task": ("task", "any")},
+        {"limit": 5, "team": None, "no_git": False, "json": False, "task": None, "allow_personal": False},
     )
     return None if vals is None else SimpleNamespace(command="refocus", rig_dir=rig_dir, **vals)
 

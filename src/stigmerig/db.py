@@ -743,9 +743,11 @@ class StigmeRigDB(_DBSchemaMixin, _DBTasksMixin):
         agent: str,
         ttl_seconds: int = 1800,
         ignore_backpressure: bool = False,
+        claimed_paths: Optional[Sequence[str]] = None,
     ) -> bool:
-        """Atomic Compare-And-Swap task lease claiming."""
+        """Atomic Compare-And-Swap task lease claiming with optional advisory path leases."""
         now_dt, lease_until_dt = self._validate_claim_inputs(task_id, agent, ttl_seconds, ignore_backpressure)
+        norm_paths = self.normalize_claimed_paths(claimed_paths)
         self._ensure_queue_ready()
         self._ensure_audit_ready()
         task = self.get_task(task_id)
@@ -760,15 +762,23 @@ class StigmeRigDB(_DBSchemaMixin, _DBTasksMixin):
 
         def _queue_fn(conn: sqlite3.Connection, tx_now: str) -> Optional[List[Tuple[str, str, str, str, str]]]:
             cur = conn.cursor()
+            paths_clause, exec_params = "", update_params
+            if norm_paths is not None:
+                self._ensure_tasks_team_column(conn)
+                paths_clause = ", claimed_paths_json = ?"
+                exec_params = (*update_params[:3], json.dumps(norm_paths), *update_params[3:])
             cur.execute(
                 f"UPDATE tasks SET claimed_by = ?, lease_until = ?, status = 'working', version = version + 1, updated_at = ? "
-                f"WHERE id = ? AND version = ? AND status IN ('todo', 'working') "
+                f"{paths_clause} WHERE id = ? AND version = ? AND status IN ('todo', 'working') "
                 f"AND (claimed_by = ? OR lease_until IS NULL OR lease_until < ? OR (status = 'todo' AND claimed_by IS NULL)) {bp_clause}",
-                update_params,
+                exec_params,
             )
             if cur.rowcount != 1:
                 return None
-            payload_json = json.dumps({"lease_until": lease_until_str})
+            ev_obj: Dict[str, Any] = {"lease_until": lease_until_str}
+            if norm_paths is not None:
+                ev_obj["claimed_paths"] = norm_paths
+            payload_json = json.dumps(ev_obj)
             self._record_task_and_stage_event(conn, task_id, agent, tx_now, ("claimed", payload_json, ("Claim", lease_until_str)))
             return [(task_id, "task_claimed", agent.replace("\r", " ").replace("\n", " "), "in_progress", payload_json)]
 
@@ -776,49 +786,6 @@ class StigmeRigDB(_DBSchemaMixin, _DBTasksMixin):
         if success:
             self.sync_board()
         return success
-
-    _COMPLETE_OPT_KEYS = (
-        "allow_self_approval", "session_id", "evidence_paths", "touched_paths",
-        "model_id", "follow_ups", "follow_up_ids_out", "diff_metrics",
-        "archetype", "check_code_health", "receipt", "rework_rounds",
-    )
-
-    def _unpack_complete_request_obj(self, req: TaskCompletionRequest, kwargs: Dict[str, Any]) -> Tuple[str, str, Optional[str], Dict[str, Any]]:
-        bad = set(kwargs) - {"verifier", *self._COMPLETE_OPT_KEYS}
-        if bad:
-            raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(bad))}")
-        has_rec = bool(req.summary or req.closure_reason or req.gate_receipt)
-        rec = ClosureReceipt(summary=req.summary, closure_reason=req.closure_reason, gate_receipt=req.gate_receipt, evidence_paths=req.evidence_paths) if has_rec else None
-        defaults = {
-            "evidence_paths": req.evidence_paths or None,
-            "follow_ups": req.follow_ups or None,
-            "receipt": rec,
-            "rework_rounds": req.rework_rounds,
-        }
-        opts = {k: kwargs.get(k, defaults.get(k, False if k in ("allow_self_approval", "check_code_health") else None)) for k in self._COMPLETE_OPT_KEYS}
-        return req.task_id, req.agent, kwargs.get("verifier"), opts
-
-    def _unpack_complete_args(self, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Tuple[str, str, Optional[str], Dict[str, Any]]:
-        if args and isinstance(args[0], TaskCompletionRequest):
-            if len(args) > 1:
-                raise TypeError("Too many positional arguments with TaskCompletionRequest")
-            return self._unpack_complete_request_obj(args[0], kwargs)
-        all_names = ("task_id", "agent", "verifier", *self._COMPLETE_OPT_KEYS)
-        bound = dict(zip(all_names, args))
-        for k, v in kwargs.items():
-            if k in bound:
-                raise TypeError(f"Multiple values for argument '{k}'")
-            bound[k] = v
-        if "task_id" not in bound or "agent" not in bound:
-            raise TypeError("complete_task requires 'task_id' and 'agent'")
-        task_id, agent, verifier = bound.pop("task_id"), bound.pop("agent"), bound.pop("verifier", None)
-        bad = set(bound) - set(self._COMPLETE_OPT_KEYS)
-        if bad:
-            raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(bad))}")
-        rework_rounds = self._validate_rework_rounds({"rework_rounds": bound["rework_rounds"]} if "rework_rounds" in bound else {})
-        opts = {k: bound.get(k, False if k in ("allow_self_approval", "check_code_health") else None) for k in self._COMPLETE_OPT_KEYS}
-        opts["rework_rounds"] = rework_rounds
-        return task_id, agent, verifier, opts
 
     def complete_task(self, *args: Any, **kwargs: Any) -> Tuple[bool, str]:
         """Mark task as done enforcing anti-self-approval and intentional friction when required."""
@@ -836,6 +803,9 @@ class StigmeRigDB(_DBSchemaMixin, _DBTasksMixin):
             return early or (False, f"Task {task_id} not found")
         evidence_records = self._enforce_complete_gates(task, agent, parsed["verifier"], parsed, opts)
         event_payload = self._build_complete_payload(task, agent, parsed, evidence_records, opts)
+        _, drifted_done = self._compute_scope_drift(task, parsed["norm_touched"])
+        if drifted_done:
+            event_payload["scope_drift"] = drifted_done
         if rework_rounds > 0:
             event_payload["rework_rounds"] = rework_rounds
         version = task.get("version", 0)
@@ -913,6 +883,9 @@ class StigmeRigDB(_DBSchemaMixin, _DBTasksMixin):
             "diffstat": diffstat, "diff_metrics": norm_diff_metrics, "touched_paths": norm_touched,
             "evidence": evidence_records, "health_waiver_request": validated_waiver,
         })
+        _, drifted_rev = self._compute_scope_drift(task, norm_touched)
+        if drifted_rev:
+            event_payload["scope_drift"] = drifted_rev
         self._record_closure_receipt(task, "review", b.get("receipt"), event_payload, norm_touched)
         version = task.get("version", 0)
         ok, _ = self._run_coupled_queue_audit_tx(
@@ -945,7 +918,12 @@ class StigmeRigDB(_DBSchemaMixin, _DBTasksMixin):
             return None
         payload_json = json.dumps(event_payload)
         self._record_task_and_stage_event(conn, task_id, agent, tx_now, ("review_submitted", payload_json, ("Review", summary_text[:80])))
-        return [(task_id, "task_review_submitted", agent.replace("\r", " ").replace("\n", " "), "pending_review", payload_json)]
+        safe_agent = agent.replace("\r", " ").replace("\n", " ")
+        audit_specs: List[Tuple[str, str, str, str, str]] = [(task_id, "task_review_submitted", safe_agent, "pending_review", payload_json)]
+        if drifted := event_payload.get("scope_drift"):
+            drift_json = json.dumps({"claimed_paths": self._parse_task_claimed_paths(task), "scope_drift": list(drifted)})
+            audit_specs.append((task_id, "task_scope_drift", safe_agent, "warn", drift_json))
+        return audit_specs
 
     _APPROVE_OPT_KEYS = (
         "session_id", "evidence_paths", "touched_paths", "model_id",

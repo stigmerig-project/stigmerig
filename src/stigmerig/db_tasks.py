@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import fnmatch
 import hashlib
 import json as _stdlib_json
 import math
@@ -19,7 +20,7 @@ from stigmerig.db_helpers import (
     build_health_waiver_request, derive_seat, load_allowed_teams,
     load_require_distinct_model_family, resolve_model_id, validate_team_slug,
 )
-from stigmerig.rules import ClosureReceipt, validate_closure_receipt
+from stigmerig.rules import ClosureReceipt, TaskCompletionRequest, validate_closure_receipt
 from stigmerig.safe_io import is_reparse_or_junction as _safe_is_link
 
 
@@ -101,6 +102,94 @@ class _DBTasksMixin:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_team_status ON tasks(team, status);")
         if "rework_rounds" not in cols:
             conn.execute("ALTER TABLE tasks ADD COLUMN rework_rounds INTEGER NOT NULL DEFAULT 0;")
+        if "claimed_paths_json" not in cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN claimed_paths_json TEXT;")
+
+    @staticmethod
+    def normalize_claimed_paths(raw_paths: Optional[Sequence[str]]) -> Optional[List[str]]:
+        """Normalize optional advisory POSIX glob lease paths and deduplicate preserving order."""
+        if raw_paths is None:
+            return None
+        out: List[str] = []
+        seen: set[str] = set()
+        for raw in raw_paths:
+            norm = str(raw).strip().replace("\\", "/")
+            while norm.startswith("./"):
+                norm = norm[2:]
+            if not norm or norm in seen:
+                continue
+            seen.add(norm)
+            out.append(norm)
+        return out or None
+
+    @staticmethod
+    def _globs_overlap(pat_a: str, pat_b: str) -> bool:
+        """Return True if two normalized POSIX globs overlap."""
+        a, b = pat_a.casefold(), pat_b.casefold()
+        if a == b or fnmatch.fnmatchcase(a, b) or fnmatch.fnmatchcase(b, a):
+            return True
+        if any(ch in a for ch in "*?[") and any(ch in b for ch in "*?["):
+            pa = [seg for seg in a.split("/") if seg]
+            pb = [seg for seg in b.split("/") if seg]
+            for sa, sb in zip(pa, pb):
+                if any(ch in sa for ch in "*?[") or any(ch in sb for ch in "*?["):
+                    return True
+                if sa != sb:
+                    return False
+            return True
+        return False
+
+    @staticmethod
+    def _parse_task_claimed_paths(task: Mapping[str, Any]) -> List[str]:
+        raw = task.get("claimed_paths_json")
+        if not raw or not isinstance(raw, str):
+            return []
+        try:
+            parsed = _json_mod().loads(raw)
+        except ValueError:
+            return []
+        if not isinstance(parsed, list):
+            return []
+        return [str(p).strip().replace("\\", "/").removeprefix("./") for p in parsed if str(p).strip()]
+
+    def find_overlapping_claimed_paths(self, task_id: str, claimed_paths: Sequence[str]) -> List[str]:
+        """Return non-blocking overlap warnings against active working sibling tasks."""
+        norm_new = self.normalize_claimed_paths(claimed_paths) or []
+        if not norm_new:
+            return []
+        warnings: List[str] = []
+        with self.get_queue_conn() as conn:  # type: ignore[attr-defined]
+            cols = {c[1] for c in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+            if "claimed_paths_json" not in cols:
+                return []
+            rows = conn.execute(
+                "SELECT id, claimed_by, claimed_paths_json FROM tasks "
+                "WHERE status = 'working' AND id != ? AND claimed_paths_json IS NOT NULL",
+                (task_id,),
+            ).fetchall()
+        for row in rows:
+            existing = self._parse_task_claimed_paths(dict(row))
+            if any(self._globs_overlap(n, e) for n in norm_new for e in existing):
+                owner = row["claimed_by"] or "unknown"
+                warnings.append(f"Overlap warning: active task {row['id']} (claimed_by={owner}) overlaps claimed paths")
+        return warnings
+
+    def _compute_scope_drift(self, task: Mapping[str, Any], touched_paths: Sequence[str]) -> Tuple[List[str], List[str]]:
+        """Return (claimed_paths, drifted_paths) where drifted paths match no claimed glob."""
+        claimed = self._parse_task_claimed_paths(task)
+        if not claimed or not touched_paths:
+            return claimed, []
+        drifted: List[str] = []
+        for raw in touched_paths:
+            norm = str(raw).strip().replace("\\", "/")
+            while norm.startswith("./"):
+                norm = norm[2:]
+            if not norm:
+                continue
+            cf = norm.casefold()
+            if not any(fnmatch.fnmatchcase(cf, pat.casefold()) for pat in claimed):
+                drifted.append(norm)
+        return claimed, list(dict.fromkeys(drifted))
 
     def _load_claim_cfg_for_team(self, task: Mapping[str, Any]) -> Dict[str, Any]:
         self._enforce_allowed_team(str(task.get("team") or "default"))
@@ -580,6 +669,9 @@ class _DBTasksMixin:
         audit_agent, verification_status, payload_json, fu_author = audit_meta
         json_mod = _json_mod()
         specs: List[Tuple[str, str, str, str, str]] = [(task_id, "task_completed", audit_agent, verification_status, payload_json)]
+        if drifted := event_payload.get("scope_drift"):
+            drift_payload = json_mod.dumps({"claimed_paths": self._parse_task_claimed_paths(task), "scope_drift": list(drifted)})
+            specs.append((task_id, "task_scope_drift", audit_agent, "warn", drift_payload))
         if waiver_approved := event_payload.get("health_waiver_approved"):
             specs.append((task_id, "code_health_waiver_approved", audit_agent, verification_status, json_mod.dumps(waiver_approved)))
         fu_audit_author = fu_author.replace("\r", " ").replace("\n", " ").strip()
@@ -1250,3 +1342,46 @@ class _DBTasksMixin:
                 _atomic_write(t_file, scaffold)
         self.sync_board()  # type: ignore[attr-defined]
         return {"ok": True, "epic_id": epic_id, "seeded_count": len(seeded_meta), "tasks": [self.get_task(tid) or m for tid, _, m in seeded_meta]}
+
+    _COMPLETE_OPT_KEYS = (
+        "allow_self_approval", "session_id", "evidence_paths", "touched_paths",
+        "model_id", "follow_ups", "follow_up_ids_out", "diff_metrics",
+        "archetype", "check_code_health", "receipt", "rework_rounds",
+    )
+
+    def _unpack_complete_request_obj(self, req: TaskCompletionRequest, kwargs: Dict[str, Any]) -> Tuple[str, str, Optional[str], Dict[str, Any]]:
+        bad = set(kwargs) - {"verifier", *self._COMPLETE_OPT_KEYS}
+        if bad:
+            raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(bad))}")
+        has_rec = bool(req.summary or req.closure_reason or req.gate_receipt)
+        rec = ClosureReceipt(summary=req.summary, closure_reason=req.closure_reason, gate_receipt=req.gate_receipt, evidence_paths=req.evidence_paths) if has_rec else None
+        defaults = {
+            "evidence_paths": req.evidence_paths or None,
+            "follow_ups": req.follow_ups or None,
+            "receipt": rec,
+            "rework_rounds": req.rework_rounds,
+        }
+        opts = {k: kwargs.get(k, defaults.get(k, False if k in ("allow_self_approval", "check_code_health") else None)) for k in self._COMPLETE_OPT_KEYS}
+        return req.task_id, req.agent, kwargs.get("verifier"), opts
+
+    def _unpack_complete_args(self, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Tuple[str, str, Optional[str], Dict[str, Any]]:
+        if args and isinstance(args[0], TaskCompletionRequest):
+            if len(args) > 1:
+                raise TypeError("Too many positional arguments with TaskCompletionRequest")
+            return self._unpack_complete_request_obj(args[0], kwargs)
+        all_names = ("task_id", "agent", "verifier", *self._COMPLETE_OPT_KEYS)
+        bound = dict(zip(all_names, args))
+        for k, v in kwargs.items():
+            if k in bound:
+                raise TypeError(f"Multiple values for argument '{k}'")
+            bound[k] = v
+        if "task_id" not in bound or "agent" not in bound:
+            raise TypeError("complete_task requires 'task_id' and 'agent'")
+        task_id, agent, verifier = bound.pop("task_id"), bound.pop("agent"), bound.pop("verifier", None)
+        bad = set(bound) - set(self._COMPLETE_OPT_KEYS)
+        if bad:
+            raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(bad))}")
+        rework_rounds = self._validate_rework_rounds({"rework_rounds": bound["rework_rounds"]} if "rework_rounds" in bound else {})  # type: ignore[attr-defined]
+        opts = {k: bound.get(k, False if k in ("allow_self_approval", "check_code_health") else None) for k in self._COMPLETE_OPT_KEYS}
+        opts["rework_rounds"] = rework_rounds
+        return task_id, agent, verifier, opts

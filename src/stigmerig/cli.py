@@ -807,6 +807,8 @@ def _add_extension_parsers(subparsers: Any) -> None:
     p_refocus.add_argument("--limit", type=int, default=5, help="Maximum active tasks to list (1-50, default 5)")
     p_refocus.add_argument("--team", default=None, help="Optional team namespace filter")
     p_refocus.add_argument("--no-git", action="store_true", default=False, dest="no_git", help="Skip git status probe for sub-150ms refocus")
+    p_refocus.add_argument("--task", default=None, help="Emit a compact read-only refocus packet for one task ID")
+    p_refocus.add_argument("--allow-personal", action="store_true", default=False, dest="allow_personal", help="Permit refocus on personal-queue tasks")
     p_refocus.add_argument("--json", action="store_true", default=False, help="Emit structured JSON refocus payload")
     p_doc = _add_doctor_parser(subparsers)
     _ = p_doc
@@ -853,6 +855,7 @@ def _add_task_review_and_approve_parsers(task_sub: Any) -> None:
         ("--waiver-reason", {"default": None, "help": "Justification for transitional code-health waiver (>=20 chars)"}),
         ("--waiver-payback", {"default": None, "help": "Follow-up payback title with <=90d \x40remove-when tag"}),
         ("--friction", {"action": "append", "default": None, "dest": "friction_notes", "help": "Repeatable post-ship tooling or workflow friction note"}),
+        ("--json", {"action": "store_true", "default": False, "help": "Emit structured JSON output (default)"}),
     ))
     _add_usage_flags(p_trev); _add_task_receipt_flags(p_trev, include_summary=False)
     p_tapp = _add_flags(task_sub.add_parser("approve", help="Approve a task in review (transitions directly to done)"), (
@@ -934,6 +937,7 @@ def _add_task_claim_and_list_parsers(task_sub: Any) -> None:
         ("--parent", {"default": None, "help": "Filter candidate tasks by parent epic ID when using --next"}),
         ("--agent", {"required": True, "help": "Agent claiming the task"}),
         ("--ttl", {"type": int, "default": 1800, "help": "Lease TTL in seconds (default 1800)"}),
+        ("--paths", {"action": "append", "default": None, "dest": "paths", "help": "Repeatable advisory POSIX glob path lease"}),
         ("--force-backpressure", {"action": "store_true", "help": "Override review-queue backpressure"}),
         ("--json", {"action": "store_true", "help": "Emit structured JSON claim receipt"}),
     ))
@@ -958,6 +962,7 @@ def _add_task_done_parser(task_sub: Any) -> None:
         ("--friction", {"action": "append", "default": None, "dest": "friction_notes", "help": "Repeatable post-ship tooling or workflow friction note"}),
         ("--rework-rounds", {"type": int, "default": 0, "dest": "rework_rounds", "help": "Optional non-negative count of review rework loops for rework_rate telemetry"}),
         ("--compact", {"action": "store_true", "default": False, "help": "Emit single-line compact JSON output"}),
+        ("--json", {"action": "store_true", "default": False, "help": "Emit structured JSON output (default)"}),
         ("--health-waiver", {"default": None, "help": argparse.SUPPRESS}),
         ("--waiver-reason", {"default": None, "help": argparse.SUPPRESS}),
         ("--waiver-payback", {"default": None, "help": argparse.SUPPRESS}),
@@ -978,7 +983,7 @@ def _add_task_submit_parser(task_sub: Any) -> None:
 _CLI_HELP_EPILOG = (
     "Command Tiers:\n"
     "  Daily Loop:         task, plan, board, refocus, guide\n"
-    "  Quality & Security: gate, traps, secrets, health, pushback\n"
+    "  Quality & Security: gate, traps, secrets, health, pushback, hook\n"
     "  Oversight & Release: audit, nist, telemetry, press, version\n"
     "  Governance & Admin: init, doctor, policy, escalation, checkpoint, worktree, install, mcp, ui"
 )
@@ -1765,12 +1770,176 @@ def _raw_rig_dir_light(override: Optional[Path | str] = None) -> Path:
     return Path(env_root) if env_root else (Path.cwd() / ".stigmerig")
 
 
+def _has_sentinel_segment(value: str) -> bool:
+    from urllib.parse import unquote
+
+    candidate = value
+    for _ in range(3):
+        parts = [p.strip().lower() for p in candidate.replace("\\", "/").split("/") if p.strip()]
+        if any(p in {"restricted", "personal", "do_not_read_unless_requested.md"} for p in parts):
+            return True
+        decoded = unquote(candidate)
+        if decoded == candidate:
+            break
+        candidate = decoded
+    return False
+
+
+def _redact_sentinel_text(text: str) -> str:
+    out: list[str] = []
+    for tok in text.split():
+        trimmed = tok.strip(",;:()[]{}\"'")
+        if trimmed and _has_sentinel_segment(trimmed):
+            out.append(tok.replace(trimmed, "[REDACTED_SENTINEL_PATH]"))
+        else:
+            out.append(tok)
+    return " ".join(out)
+
+
+def _is_private_scope_task_row(team: Optional[str], tags: Optional[str]) -> bool:
+    if (team or "").strip().lower() == "personal":
+        return True
+    raw = (tags or "").strip()
+    if not raw:
+        return False
+    if raw.startswith("["):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, list):
+            return any(str(t).strip().lower() == "personal" for t in parsed)
+    return any(part.strip().lower() == "personal" for part in raw.split(","))
+
+
+def _load_refocus_claimed_paths(rig_dir: Path, task_id: str) -> list[str]:
+    import sqlite3
+
+    db_path = rig_dir / "queue.db"
+    if not db_path.is_file():
+        return []
+    try:
+        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+            row = conn.execute("SELECT claimed_paths_json FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    except sqlite3.Error:
+        return []
+    if not row or not row[0]:
+        return []
+    try:
+        items = json.loads(row[0])
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(items, list):
+        return []
+    return ["[REDACTED_SENTINEL_PATH]" if _has_sentinel_segment(str(p)) else str(p) for p in items]
+
+
+def _load_refocus_active_traps(rig_dir: Path) -> list[dict[str, str]]:
+    from stigmerig.safe_io import read_regular_nonlink_json
+
+    traps_path = rig_dir / "traps.json"
+    if not traps_path.is_file():
+        return []
+    try:
+        data = read_regular_nonlink_json(traps_path)
+    except (OSError, ValueError):
+        return []
+    raw_list = data.get("traps", []) if isinstance(data, dict) else []
+    out: list[dict[str, str]] = []
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("status", "promoted")).strip().lower()
+        if status not in ("", "promoted", "active"):
+            continue
+        out.append({"id": str(item.get("trap_id") or item.get("id") or ""), "title": _redact_sentinel_text(str(item.get("title", "")))})
+        if len(out) >= 5:
+            break
+    return out
+
+
+def _load_refocus_last_audit_hash(rig_dir: Path, task_id: str) -> Optional[str]:
+    import sqlite3
+
+    audit_db = rig_dir / "audit.db"
+    if not audit_db.is_file():
+        return None
+    try:
+        with sqlite3.connect(f"file:{audit_db}?mode=ro", uri=True) as conn:
+            row = conn.execute("SELECT entry_hash FROM audit_log WHERE task_id = ? ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
+            if not row:
+                row = conn.execute("SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1").fetchone()
+    except sqlite3.Error:
+        return None
+    return str(row[0]) if row and row[0] else None
+
+
+def _read_refocus_head_commit(rig_dir: Path, no_git: bool) -> Optional[str]:
+    if no_git:
+        return None
+    import subprocess
+
+    repo_root = rig_dir.resolve().parent
+    try:
+        proc = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo_root), capture_output=True, text=True, check=False, timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    sha = (proc.stdout or "").strip()
+    return sha if proc.returncode == 0 and sha else None
+
+
+def _format_refocus_task_text(packet: dict[str, Any]) -> str:
+    task = packet["task"]
+    head = (packet["head_commit"] or "none")[:12]
+    audit = (packet["last_audit_hash"] or "none")[:12]
+    paths = ", ".join(packet["claimed_paths"][:6]) or "none"
+    traps = ", ".join(t["id"] for t in packet["active_traps"][:5]) or "none"
+    lines = [
+        f"REFOCUS TASK | {task['id']} [{task['status']}] | head={head} audit={audit}",
+        f"Title: {task['title']}",
+        f"Paths: {paths}",
+        f"Traps: {traps}",
+    ]
+    joined = "\n".join(lines)
+    return joined if len(joined) <= 1500 else "\n".join(lines[:3])[:1500]
+
+
+def _run_refocus_task_packet(args: argparse.Namespace, rig_dir: Path, task_id: str) -> int:
+    import sqlite3
+
+    db_path = rig_dir / "queue.db"
+    if not db_path.is_file():
+        print(f"[ERROR] queue.db not found in {rig_dir}", file=sys.stderr)
+        return 1
+    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT id, title, status, claimed_by, parent_id, team, tags FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row is None:
+        print(f"[ERROR] task not found: {task_id}", file=sys.stderr)
+        return 1
+    if not getattr(args, "allow_personal", False) and _is_private_scope_task_row(row["team"], row["tags"]):
+        print("Refusing personal-queue task without --allow-personal (airgap policy).", file=sys.stderr)
+        return 1
+    packet: dict[str, Any] = {
+        "task": {"id": row["id"], "title": _redact_sentinel_text(str(row["title"] or "")), "status": row["status"], "claimed_by": row["claimed_by"], "parent_id": row["parent_id"]},
+        "claimed_paths": _load_refocus_claimed_paths(rig_dir, str(row["id"])),
+        "active_traps": _load_refocus_active_traps(rig_dir),
+        "last_audit_hash": _load_refocus_last_audit_hash(rig_dir, str(row["id"])),
+        "head_commit": _read_refocus_head_commit(rig_dir, bool(getattr(args, "no_git", False))),
+    }
+    print(json.dumps(packet, indent=2) if getattr(args, "json", False) else _format_refocus_task_text(packet))
+    return 0
+
+
 def _run_refocus_stateless_cli(args: argparse.Namespace) -> int:
     """Execute `stigmerig refocus` on the stateless read-only path."""
     target_rig: Optional[Path] = None
     try:
         _validate_cli_args(args)
         target_rig = _raw_rig_dir_light(args.rig_dir)
+        task_id = getattr(args, "task", None)
+        if task_id:
+            return _run_refocus_task_packet(args, target_rig, str(task_id))
         rig_dir, active_tasks = _query_active_tasks_ro(target_rig, getattr(args, "team", None))
         return _render_refocus(args, rig_dir, active_tasks)
     except Exception as exc:
@@ -1782,6 +1951,9 @@ def _run_refocus_stateless_cli(args: argparse.Namespace) -> int:
 
 def _run_refocus_cli(args: argparse.Namespace, rig: Any) -> int:
     """Execute `stigmerig refocus` to emit a compact intent anchor after compaction."""
+    task_id = getattr(args, "task", None)
+    if task_id:
+        return _run_refocus_task_packet(args, rig.rig_dir, str(task_id))
     team_filter = getattr(args, "team", None)
     active_tasks = rig.list_tasks(active_only=True, team=team_filter) if team_filter is not None else rig.list_tasks(active_only=True)
     return _render_refocus(args, rig.rig_dir, active_tasks)
@@ -1984,6 +2156,7 @@ _HELP_CMDS: tuple[tuple[str, str], ...] = (
     ("escalation", "Inspect, resolve, promote, simulate, and export escalation precedents"),
     ("pushback", "Run deterministic preflight pushback tripwires"),
     ("press", "Render Post, Journal, and Front Page progress digests"),
+    ("hook", "Evaluate pre-tool security and test-lock guard"),
 )
 _HELP_CHOICES = ",".join(name for name, _ in _HELP_CMDS)
 _TOP_LEVEL_HELP = (
@@ -1994,10 +2167,61 @@ _TOP_LEVEL_HELP = (
     + "\noptions:\n  -h, --help            show this help message and exit\n"
     "  --rig-dir RIG_DIR     Path to .stigmerig state directory (defaults to $STIGMERIG_ROOT or .stigmerig)\n\n"
     "Command Tiers:\n  Daily Loop:         task, plan, board, refocus, guide\n"
-    "  Quality & Security: gate, traps, secrets, health, pushback\n"
+    "  Quality & Security: gate, traps, secrets, health, pushback, hook\n"
     "  Oversight & Release: audit, nist, telemetry, press, version\n"
     "  Governance & Admin: init, doctor, policy, escalation, checkpoint, worktree, install, mcp, ui\n"
 )
+
+
+def _run_task_claim_with_paths(args: Any, rig: Any) -> int:
+    """Execute `task claim` when advisory `--paths` leases are provided."""
+    from stigmerig.cli_dispatch import _claim_failure_detail
+    from stigmerig.db_templates import resolve_execution_contract
+    from stigmerig.traps_config import load_rig_config
+
+    if bool(getattr(args, "next", False)):
+        raise ValueError("Cannot combine --paths with --next")
+    if args.id is None:
+        raise ValueError("Specify --id <ID> or --next")
+    ok = rig.claim_task(
+        task_id=args.id,
+        agent=args.agent,
+        ttl_seconds=args.ttl,
+        ignore_backpressure=args.force_backpressure,
+        claimed_paths=args.paths,
+    )
+    if not ok:
+        err_code, reason = _claim_failure_detail(rig, args.id, args.agent, ignore_backpressure=args.force_backpressure)
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "task_id": args.id, "error_code": err_code, "reason": reason}, indent=2))
+        else:
+            print(f"[ERROR] Failed to claim task {args.id}: {reason}", file=sys.stderr)
+        return 1
+    norm_paths = rig.normalize_claimed_paths(args.paths) or []
+    warnings = rig.find_overlapping_claimed_paths(args.id, norm_paths)
+    contract = resolve_execution_contract(load_rig_config(rig.rig_dir).get("execution_contract"), for_scaffold=False)
+    if getattr(args, "json", False):
+        claimed = rig.get_task(args.id) or {}
+        payload: dict[str, Any] = {
+            "ok": True,
+            "task_id": args.id,
+            "claimed_by": args.agent,
+            "lease_until": claimed.get("lease_until"),
+            "context_path": claimed.get("context_path"),
+            "claimed_paths": norm_paths,
+        }
+        if contract is not None:
+            payload["execution_contract"] = list(contract)
+        if warnings:
+            payload["warnings"] = warnings
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"Task {args.id} claimed by {args.agent}")
+        for line in (contract or ()):
+            print(f"- {line}")
+        for warn in warnings:
+            print(f"[WARN] {warn}", file=sys.stderr)
+    return 0
 
 
 def _run_python_main_inner(raw_argv: Sequence[str], argv: Optional[Sequence[str]]) -> int:
@@ -2023,6 +2247,8 @@ def _run_python_main_inner(raw_argv: Sequence[str], argv: Optional[Sequence[str]
             return _run_init_cli(args, rig)
         repo_root = _resolve_worktree_repo_root(args, rig) if args.command == "worktree" else None
         _require_initialized_dbs(args, rig)
+        if args.command == "task" and args.subcommand == "claim" and getattr(args, "paths", None) is not None:
+            return _run_task_claim_with_paths(args, rig)
         return cli_dispatch.dispatch_stateful_command(args, rig, _build_main_helpers(repo_root))
     except Exception as exc:
         return _handle_cli_exception(exc, args, rig)

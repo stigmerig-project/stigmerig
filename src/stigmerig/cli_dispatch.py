@@ -127,6 +127,7 @@ FAST_STATELESS_COMMANDS: frozenset[str] = frozenset({
     "policy",
     "doctor",
     "version",
+    "hook",
 })
 
 
@@ -189,6 +190,7 @@ def register_extra_subcommands(subparsers: Any) -> None:
     from stigmerig.versioning import add_version_parser
 
     add_gate_parser(subparsers); add_policy_parser(subparsers); add_version_parser(subparsers); add_escalation_parser(subparsers)
+    _add_hook_parser(subparsers)
     _add_flags_cd(subparsers.add_parser("pushback", help="Run deterministic preflight pushback tripwires").add_subparsers(dest="subcommand", required=True).add_parser("check", help="Evaluate pushback tripwires on target paths"), (
         ("--paths", {"nargs": "+", "required": True, "help": "Target relative paths to analyze"}),
         ("--task", {"default": None, "help": "Optional task ID context"}),
@@ -692,7 +694,19 @@ _STATELESS_PARSER_TABLE: dict[str, tuple[str, str]] = {
 }
 
 
+def _add_hook_parser(subparsers: Any) -> None:
+    """Register `stigmerig hook pre-tool` subcommand parser."""
+    hook_sub = subparsers.add_parser("hook", help="Run fail-closed client hook guards").add_subparsers(dest="subcommand", required=True)
+    _add_flags_cd(hook_sub.add_parser("pre-tool", help="Evaluate PreToolUse stdin JSON payload"), (
+        ("--client", {"choices": ("claude", "antigravity", "cursor", "generic"), "default": "generic", "help": "Hook client dialect"}),
+        ("--json", {"action": "store_true", "default": False, "help": "Emit structured JSON decision"}),
+    ))
+
+
 def _register_inline_stateless_parser(cmd: str, subparsers: Any) -> bool:
+    if cmd == "hook":
+        _add_hook_parser(subparsers)
+        return True
     if cmd == "mcp":
         p_mcp = subparsers.add_parser("mcp", help="Run native stdio MCP server")
         for flag, opts in (
@@ -1869,6 +1883,26 @@ def _run_escalation_command(args: argparse.Namespace, rig: Any) -> int:
     return 0 if res.get("promoted") else 1
 
 
+def _dispatch_stateful_extra(args: argparse.Namespace, rig: Any, helpers: Mapping[str, Any]) -> int:
+    if args.command == "telemetry":
+        if getattr(args, "subcommand", None) == "bundle":
+            return _run_telemetry_bundle(args, rig, helpers["write_output"])
+        return helpers["run_telemetry"](args, rig)
+    if args.command == "refocus":
+        return helpers["run_refocus"](args, rig)
+    if args.command == "pushback":
+        return _run_pushback_command(args, rig)
+    if args.command == "press":
+        return _run_press_command(args, rig, write_output=helpers["write_output"])
+    if args.command == "escalation":
+        return _run_escalation_command(args, rig)
+    if args.command == "hook" and getattr(args, "subcommand", None) == "pre-tool":
+        from stigmerig.hook_guard import run_hook_pretool_cli
+
+        return run_hook_pretool_cli(args, rig)
+    return 0
+
+
 def dispatch_stateful_command(
     args: argparse.Namespace,
     rig: Any,
@@ -1898,16 +1932,4 @@ def dispatch_stateful_command(
         return _run_task_command(args, rig, helpers)
     if args.command in ("audit", "board", "nist"):
         return _run_audit_or_board(args, rig, helpers["write_output"])
-    if args.command == "telemetry":
-        if getattr(args, "subcommand", None) == "bundle":
-            return _run_telemetry_bundle(args, rig, helpers["write_output"])
-        return helpers["run_telemetry"](args, rig)
-    if args.command == "refocus":
-        return helpers["run_refocus"](args, rig)
-    if args.command == "pushback":
-        return _run_pushback_command(args, rig)
-    if args.command == "press":
-        return _run_press_command(args, rig, write_output=helpers["write_output"])
-    if args.command == "escalation":
-        return _run_escalation_command(args, rig)
-    return 0
+    return _dispatch_stateful_extra(args, rig, helpers)

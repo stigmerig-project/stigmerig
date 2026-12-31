@@ -114,6 +114,8 @@ def test_doctor_default_omits_skills_and_preserves_4_chunk_shape(
         "state_and_audit",
         "policy_and_hygiene",
         "queue_and_leases",
+        "stale_worktree_count",
+        "stale_worktree_disk_mb",
         "verdict",
     }
     assert "skills" not in report["policy_and_hygiene"]

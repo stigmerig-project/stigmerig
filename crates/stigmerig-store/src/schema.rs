@@ -80,7 +80,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     author TEXT,
     archetype TEXT DEFAULT 'diff_synthesizer',
     team TEXT NOT NULL DEFAULT 'default',
-    rework_rounds INTEGER NOT NULL DEFAULT 0
+    rework_rounds INTEGER NOT NULL DEFAULT 0,
+    claimed_paths_json TEXT
 );
 CREATE TABLE IF NOT EXISTS task_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -148,13 +149,32 @@ CREATE INDEX IF NOT EXISTS idx_task_usage_task_id
 CREATE INDEX IF NOT EXISTS idx_escalation_scope_created
     ON escalation_precedents(scope_glob, decision_class, created_at DESC);";
 
+fn ensure_claimed_paths_column(conn: &Connection) -> Result<(), StigmerigError> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(tasks)")
+        .map_err(|e| StigmerigError::Storage(format!("tasks table_info failed: {e}")))?;
+    let cols = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| StigmerigError::Storage(format!("tasks table_info query failed: {e}")))?;
+    for col in cols {
+        let name =
+            col.map_err(|e| StigmerigError::Storage(format!("tasks table_info row failed: {e}")))?;
+        if name == "claimed_paths_json" {
+            return Ok(());
+        }
+    }
+    conn.execute_batch("ALTER TABLE tasks ADD COLUMN claimed_paths_json TEXT;")
+        .map_err(|e| StigmerigError::Storage(format!("add claimed_paths_json failed: {e}")))
+}
+
 /// Create all 5 queue tables and 7 queue indexes matching `src/stigmerig/db_schema.py`.
 ///
 /// # Errors
 /// Returns `StigmerigError::Storage` on SQLite failure.
 pub fn init_queue_schema(conn: &Connection) -> Result<(), StigmerigError> {
     conn.execute_batch(QUEUE_SCHEMA_SQL)
-        .map_err(|e| StigmerigError::Storage(format!("init queue schema failed: {e}")))
+        .map_err(|e| StigmerigError::Storage(format!("init queue schema failed: {e}")))?;
+    ensure_claimed_paths_column(conn)
 }
 
 /// Create `audit_log` v2 table and install all 4 WORM triggers matching `db_schema.py:223-258`.

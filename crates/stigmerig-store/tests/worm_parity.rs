@@ -296,3 +296,58 @@ fn queue_schema_matches_python_tables_columns_and_indexes() {
         );
     }
 }
+
+const LEGACY_TASKS_SQL: &str = "CREATE TABLE tasks (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'todo',
+    priority INTEGER DEFAULT 100,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    claimed_by TEXT,
+    lease_until TEXT,
+    version INTEGER DEFAULT 0,
+    context_path TEXT,
+    parent_id TEXT,
+    tags TEXT,
+    author TEXT,
+    archetype TEXT DEFAULT 'diff_synthesizer',
+    team TEXT NOT NULL DEFAULT 'default',
+    rework_rounds INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO tasks (id, title, status, priority, created_at, updated_at, version, team, rework_rounds)
+VALUES ('TSK-LEG-1', 'Legacy task', 'todo', 100, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 0, 'default', 0);";
+
+#[test]
+fn queue_schema_has_claimed_paths_json_and_migrates_legacy_db() {
+    let rig = TempRig::new("claimed-paths-fresh");
+    rig.seed();
+    let q_res = Connection::open(rig.path().join("queue.db"));
+    assert!(q_res.is_ok());
+    if let Ok(q_conn) = q_res {
+        assert!(
+            table_columns(&q_conn, "tasks").iter().any(|c| c == "claimed_paths_json"),
+            "Expected claimed_paths_json column on freshly initialized tasks table"
+        );
+    }
+
+    let legacy = TempRig::new("claimed-paths-legacy");
+    let l_res = Connection::open(legacy.path().join("queue.db"));
+    assert!(l_res.is_ok());
+    if let Ok(l_conn) = l_res {
+        assert!(l_conn.execute_batch(LEGACY_TASKS_SQL).is_ok());
+        assert!(init_queue_schema(&l_conn).is_ok());
+        assert!(
+            table_columns(&l_conn, "tasks").iter().any(|c| c == "claimed_paths_json"),
+            "Expected additive ALTER TABLE to add claimed_paths_json"
+        );
+        let survived: Result<(String, String), _> = l_conn.query_row(
+            "SELECT id, title FROM tasks WHERE id = 'TSK-LEG-1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        );
+        assert_eq!(survived.ok(), Some(("TSK-LEG-1".to_string(), "Legacy task".to_string())));
+        let q_ver: Result<i64, _> = l_conn.query_row("PRAGMA user_version", [], |r| r.get(0));
+        assert_eq!(q_ver.ok(), Some(0));
+    }
+}

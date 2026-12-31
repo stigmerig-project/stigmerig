@@ -452,6 +452,122 @@ def _next_gate_action(ok: bool, friction_matches: Sequence[str]) -> str:
     return "All gates passed; ready for task review/done."
 
 
+def _read_task_claimed_paths(rig_dir: Path, task_id: Optional[str]) -> List[str]:
+    """Read tasks.claimed_paths_json read-only from queue.db; return [] if absent."""
+    import sqlite3
+
+    queue_db = rig_dir / "queue.db"
+    if not task_id or not queue_db.is_file():
+        return []
+    try:
+        conn = sqlite3.connect(f"file:{queue_db}?mode=ro", uri=True, timeout=2.0)
+    except sqlite3.Error:
+        return []
+    try:
+        row = conn.execute("SELECT claimed_paths_json FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+    if not row or not row[0]:
+        return []
+    try:
+        raw = json.loads(row[0])
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(raw, list):
+        return []
+    return [str(p).strip().replace("\\", "/").lstrip("/") for p in raw if isinstance(p, str) and p.strip()]
+
+
+def _collect_unclaimed_py_paths(rel_paths: Sequence[str], claimed_globs: Sequence[str]) -> List[str]:
+    """Return modified .py paths that do not match any declared claimed path glob."""
+    from stigmerig.db_helpers import _match_segment_glob
+
+    out: List[str] = []
+    for rel in rel_paths:
+        norm = rel.strip().replace("\\", "/").lstrip("/")
+        if norm.endswith(".py") and not any(_match_segment_glob(norm, pat) for pat in claimed_globs):
+            out.append(norm)
+    return out
+
+
+def _read_head_git_text(ws_root: Path, rel_path: str) -> Optional[str]:
+    """Return file text at HEAD:<rel_path>, or None if missing in HEAD."""
+    lines = _run_git_lines(ws_root, "show", f"HEAD:{rel_path}")
+    return None if lines is None else "\n".join(lines)
+
+
+def _record_collateral_audit(
+    resolved_rig: Path,
+    task_id: Optional[str],
+    warnings: Sequence[Mapping[str, Any]],
+) -> None:
+    """Append non-blocking WORM audit row for collateral_edit_warn when audit.db exists."""
+    import sqlite3
+
+    if not task_id or not warnings or not (resolved_rig / "audit.db").is_file():
+        return
+    try:
+        from stigmerig.db import StigmeRigDB
+
+        summary = ", ".join(f"{w['path']}:{w['symbol']}(fan_in={w['fan_in']})" for w in warnings[:10])
+        payload = json.dumps({"warnings": list(warnings), "summary": summary}, sort_keys=True)
+        StigmeRigDB(rig_dir=resolved_rig).log_audit(
+            task_id, "collateral_edit_warn", "gate", "warn", payload
+        )
+    except (OSError, ValueError, sqlite3.Error):
+        return
+
+
+def _check_collateral_edits(
+    ws_root: Path,
+    resolved_rig: Path,
+    rel_paths: Sequence[str],
+    cfg: Mapping[str, Any],
+    task_id: Optional[str],
+    texts: Optional[Mapping[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    """Warn non-blockingly on unrequested exported-symbol edits in high-fan-in .py files."""
+    if not task_id or not rel_paths or not (ws_root / ".git").exists():
+        return []
+    claimed = _read_task_claimed_paths(resolved_rig, task_id)
+    unclaimed_py = _collect_unclaimed_py_paths(rel_paths, claimed) if claimed else []
+    if not unclaimed_py:
+        return []
+    from stigmerig.topology import build_polyglot_topology, diff_exported_python_symbols, get_module_blast_radius
+
+    scan_cfg = cfg.get("scan", {})
+    graph, _ = build_polyglot_topology(
+        ws_root,
+        extra_pruned_dirs=scan_cfg.get("exclude_dirs", ()),
+        sentinel_files=scan_cfg.get("sentinel_files", ()),
+    )
+    warnings: List[Dict[str, Any]] = []
+    for rel in unclaimed_py:
+        fan_in = len(get_module_blast_radius(graph, rel))
+        if fan_in < 2:
+            continue
+        new_text = texts.get(rel) if texts is not None else None
+        if new_text is None:
+            try:
+                new_text = (ws_root / rel).read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+        old_text = _read_head_git_text(ws_root, rel)
+        for sym in diff_exported_python_symbols(old_text, new_text):
+            warnings.append({
+                "code": "collateral_edit_warn",
+                "path": rel,
+                "symbol": sym,
+                "fan_in": fan_in,
+                "message": f"Unrequested edit to exported symbol '{sym}' in high-fan-in module '{rel}' (fan_in={fan_in})",
+            })
+    if warnings:
+        _record_collateral_audit(resolved_rig, task_id, warnings)
+    return warnings
+
+
 def _run_gate_clean_fast(resolved_rig: Path, mode: str, task_id: Optional[str]) -> Dict[str, Any]:
     """Fast-path truth table when working tree / staged set has zero changed files."""
     task = _load_task_row(resolved_rig, task_id)
@@ -716,6 +832,37 @@ def _parse_gate_cache_opts(cache_opts: Dict[str, Any]) -> tuple[bool, bool]:
     return no_cache, release_check
 
 
+def _build_gate_report(
+    mode: str,
+    scanned_n: int,
+    viol_groups: tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]],
+    friction_matches: List[str],
+    collateral_warns: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Assemble structured gate report dictionary from individual check results."""
+    sec_viols, trap_viols, health_viols, lock_viols = viol_groups
+    gates = {
+        "secrets": not sec_viols,
+        "traps": not trap_viols,
+        "health_diff": not health_viols,
+        "test_lock": not lock_viols,
+        "high_friction": not friction_matches,
+    }
+    ok = gates["secrets"] and gates["traps"] and gates["health_diff"] and gates["test_lock"]
+    report: Dict[str, Any] = {
+        "ok": ok,
+        "mode": mode,
+        "scanned_files": scanned_n,
+        "gates": gates,
+        "high_friction_matches": friction_matches,
+        "violations": [*sec_viols, *trap_viols, *health_viols, *lock_viols],
+        "next_action": _next_gate_action(ok, friction_matches),
+    }
+    if collateral_warns:
+        report["collateral_edit_warn"] = collateral_warns
+    return report
+
+
 def run_gate(
     rig_dir: Path | str,
     *,
@@ -756,24 +903,14 @@ def run_gate(
     lock_viols = _check_test_lock_gate(ws_root, mode, rel_paths, cfg, task)
     _emit_gate_tick(progress, 4, "test_lock", t_l)
     friction_matches = _check_high_friction(rel_paths, cfg, task)
-    all_viols = [*sec_viols, *trap_viols, *health_viols, *lock_viols]
-    gates = {
-        "secrets": not sec_viols,
-        "traps": not trap_viols,
-        "health_diff": not health_viols,
-        "test_lock": not lock_viols,
-        "high_friction": not friction_matches,
-    }
-    ok = gates["secrets"] and gates["traps"] and gates["health_diff"] and gates["test_lock"]
-    report = {
-        "ok": ok,
-        "mode": mode,
-        "scanned_files": scanned_n,
-        "gates": gates,
-        "high_friction_matches": friction_matches,
-        "violations": all_viols,
-        "next_action": _next_gate_action(ok, friction_matches),
-    }
+    collateral_warns = (
+        _check_collateral_edits(ws_root, resolved_rig, rel_paths, cfg, task_id, texts)
+        if mode != "full" and task_id
+        else []
+    )
+    report = _build_gate_report(
+        mode, scanned_n, (sec_viols, trap_viols, health_viols, lock_viols), friction_matches, collateral_warns
+    )
     return _attach_policy_check(report, policy_res)
 
 

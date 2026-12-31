@@ -144,6 +144,301 @@ pub fn redact_sentinel_path(path: &str) -> String {
     }
 }
 
+/// Classification outcome for a pre-tool hook path or shell command check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtectedMatch {
+    pub code: &'static str,
+    pub reason: &'static str,
+    pub is_sentinel: bool,
+}
+
+/// Apply bounded fixed-point percent decoding (default callers pass `max_rounds = 8`).
+#[must_use]
+pub fn decode_percent_fixed_point(input: &str, max_rounds: usize) -> String {
+    let mut cur = input.to_string();
+    for _ in 0..max_rounds {
+        let next = percent_decode_once(&cur);
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
+fn fold_separators(path: &str) -> String {
+    path.replace('\\', "/")
+}
+
+fn has_ntfs_ads(folded: &str) -> bool {
+    let rest = match folded.as_bytes() {
+        [drive, b':', tail @ ..] if drive.is_ascii_alphabetic() => tail,
+        all => all,
+    };
+    rest.contains(&b':')
+}
+
+fn is_unit_tester(agent: &str) -> bool {
+    extract_agent_principal(agent) == "unit_tester"
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p_bytes = pattern.as_bytes();
+    let t_bytes = text.as_bytes();
+    let (mut pi, mut ti) = (0_usize, 0_usize);
+    let (mut star_p, mut star_t) = (None::<usize>, 0_usize);
+    while let Some(&tb) = t_bytes.get(ti) {
+        if let Some(&pb) = p_bytes.get(pi) {
+            if pb == b'?' || pb == tb {
+                pi += 1;
+                ti += 1;
+                continue;
+            }
+            if pb == b'*' {
+                star_p = Some(pi);
+                star_t = ti;
+                pi += 1;
+                continue;
+            }
+        }
+        if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while p_bytes.get(pi) == Some(&b'*') {
+        pi += 1;
+    }
+    pi == p_bytes.len()
+}
+
+fn matches_any_glob(norm: &str, globs: &[String]) -> bool {
+    globs.iter().any(|g| {
+        let pat = fold_separators(g).to_lowercase();
+        let trimmed = pat.trim_start_matches("./");
+        glob_match(trimmed, norm)
+    })
+}
+
+fn check_structural_prefix(folded: &str) -> Option<ProtectedMatch> {
+    if folded.starts_with("//?/") || folded.starts_with("//./") {
+        return Some(ProtectedMatch {
+            code: "HOOK_EXTENDED_PREFIX",
+            reason: "extended-length path prefix is blocked",
+            is_sentinel: false,
+        });
+    }
+    if folded.starts_with("//") {
+        return Some(ProtectedMatch {
+            code: "HOOK_UNC_PATH",
+            reason: "UNC network path is blocked",
+            is_sentinel: false,
+        });
+    }
+    if has_ntfs_ads(folded) {
+        return Some(ProtectedMatch {
+            code: "HOOK_NTFS_ADS",
+            reason: "NTFS alternate data stream path is blocked",
+            is_sentinel: false,
+        });
+    }
+    None
+}
+
+fn is_hook_config_path(segs: &[&str]) -> bool {
+    for pair in segs.windows(2) {
+        if let [dir, file] = pair {
+            if *dir == ".claude"
+                && file.starts_with("settings")
+                && std::path::Path::new(file)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            {
+                return true;
+            }
+            if *dir == ".cursor" && *file == "hooks.json" {
+                return true;
+            }
+            if *dir == ".agents" && file.starts_with("hooks") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_test_lock_path(segs: &[&str]) -> bool {
+    if segs.first().copied() == Some("tests") {
+        return true;
+    }
+    segs.windows(3)
+        .any(|w| matches!(w, ["crates", _, "tests"]))
+}
+
+fn normalize_segments(lower_folded: &str) -> Vec<&str> {
+    lower_folded
+        .split('/')
+        .map(|s| s.trim().trim_end_matches('.'))
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect()
+}
+
+fn check_protected_segments(
+    segs: &[&str],
+    norm: &str,
+    enforce_test_lock: bool,
+    agent: &str,
+    exclude_globs: &[String],
+    extra_globs: &[String],
+) -> Option<ProtectedMatch> {
+    if segs.contains(&".stigmerig")
+        || matches!(segs.last().copied(), Some("policy.lock.json" | "traps.json"))
+        || matches!(segs, ["rig.json"])
+    {
+        return Some(ProtectedMatch {
+            code: "HOOK_RIG_PROTECTED",
+            reason: "StigmeRig control state and immutable configs are protected",
+            is_sentinel: false,
+        });
+    }
+    if is_hook_config_path(segs) {
+        return Some(ProtectedMatch {
+            code: "HOOK_CONFIG_PROTECTED",
+            reason: "installed agent hook configuration is protected",
+            is_sentinel: false,
+        });
+    }
+    if matches_any_glob(norm, extra_globs) {
+        return Some(ProtectedMatch {
+            code: "HOOK_CUSTOM_PROTECTED",
+            reason: "path matches protected glob policy in rig.json",
+            is_sentinel: false,
+        });
+    }
+    if enforce_test_lock
+        && !is_unit_tester(agent)
+        && is_test_lock_path(segs)
+        && !matches_any_glob(norm, exclude_globs)
+    {
+        return Some(ProtectedMatch {
+            code: "HOOK_TEST_LOCK",
+            reason: "test suite is locked; only unit_tester may modify tests",
+            is_sentinel: false,
+        });
+    }
+    None
+}
+
+/// Classify a candidate path against sentinel, structural, rig, hook-config, and test-lock rules.
+#[must_use]
+pub fn classify_protected_path(
+    raw_path: &str,
+    enforce_test_lock: bool,
+    agent: &str,
+    exclude_globs: &[String],
+    extra_globs: &[String],
+) -> Option<ProtectedMatch> {
+    let decoded = decode_percent_fixed_point(raw_path, 8);
+    if raw_path.contains('\0') || decoded.contains('\0') {
+        return Some(ProtectedMatch {
+            code: "HOOK_NUL_BYTE",
+            reason: "path contains NUL byte",
+            is_sentinel: false,
+        });
+    }
+    let raw_folded = fold_separators(raw_path);
+    let dec_folded = fold_separators(&decoded);
+    if let Some(hit) = check_structural_prefix(&raw_folded)
+        .or_else(|| check_structural_prefix(&dec_folded))
+    {
+        return Some(hit);
+    }
+    let lower = dec_folded.to_lowercase();
+    let segs = normalize_segments(&lower);
+    if segs
+        .iter()
+        .any(|s| matches!(*s, "restricted" | "personal" | "do_not_read_unless_requested.md"))
+    {
+        return Some(ProtectedMatch {
+            code: "HOOK_SENTINEL_PATH",
+            reason: "[REDACTED_SENTINEL_PATH]",
+            is_sentinel: true,
+        });
+    }
+    if segs.contains(&"..") {
+        return Some(ProtectedMatch {
+            code: "HOOK_PATH_TRAVERSAL",
+            reason: "path traversal ('..') segment is blocked",
+            is_sentinel: false,
+        });
+    }
+    let norm = segs.join("/");
+    check_protected_segments(&segs, &norm, enforce_test_lock, agent, exclude_globs, extra_globs)
+}
+
+/// Boolean convenience wrapper around [`classify_protected_path`].
+#[must_use]
+pub fn is_protected_hook_path(
+    raw_path: &str,
+    enforce_test_lock: bool,
+    agent: &str,
+    exclude_globs: &[String],
+) -> bool {
+    classify_protected_path(raw_path, enforce_test_lock, agent, exclude_globs, &[]).is_some()
+}
+
+fn shell_has_mutation(command: &str) -> bool {
+    if command.contains('>') {
+        return true;
+    }
+    let mut saw_sed = false;
+    for tok in command.split(|c: char| c.is_whitespace() || matches!(c, '|' | ';' | '&' | '(' | ')')) {
+        let lower = tok.to_ascii_lowercase();
+        if matches!(lower.as_str(), "tee" | "mv" | "cp" | "rm") {
+            return true;
+        }
+        if lower == "sed" {
+            saw_sed = true;
+        } else if saw_sed && (lower.starts_with("-i") || lower == "--in-place") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Check whether a shell command mutates any protected path token.
+#[must_use]
+pub fn classify_shell_command(
+    command: &str,
+    enforce_test_lock: bool,
+    agent: &str,
+    exclude_globs: &[String],
+    extra_globs: &[String],
+) -> Option<ProtectedMatch> {
+    let decoded = decode_percent_fixed_point(command, 8);
+    if !shell_has_mutation(&decoded) {
+        return None;
+    }
+    for raw_tok in decoded.split(|c: char| {
+        c.is_whitespace()
+            || matches!(c, '\'' | '"' | ';' | '|' | '&' | '>' | '<' | '(' | ')' | ',' | '=')
+    }) {
+        let tok = raw_tok.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        if let Some(hit) =
+            classify_protected_path(tok, enforce_test_lock, agent, exclude_globs, extra_globs)
+        {
+            return Some(hit);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

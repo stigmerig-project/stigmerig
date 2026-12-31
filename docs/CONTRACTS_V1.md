@@ -63,6 +63,7 @@ Every initialized `audit.db` installs four SQLite triggers on `audit_log`:
 
 - `PRAGMA user_version` stays `0` (unused) in `v1.0`.
 - Future `1.x` schema changes must be additive-only within Python `3.10` minimum linked SQLite features.
+- `v1.2.0` adds the nullable `claimed_paths_json TEXT` column to `tasks` across Python and Rust while keeping `PRAGMA user_version = 0`.
 - `stigmerig doctor` reports both Python and Rust `sqlite_version` values.
 - Coupled `queue.db` and `audit.db` commits treat `audit.db` as authoritative.
 - Torn cross-file commits emit `TORN_COUPLED_TX` during `doctor` detection and repair.
@@ -124,9 +125,9 @@ HTTP MCP transport and native Rust MCP remain deferred past `v1.0` GA.
 
 ## 4. CLI Surface, Exit Codes, and Cowan Budgets
 
-The CLI freezes exactly `24` canonical top-level commands:
+The CLI freezes `24` canonical top-level commands in `v1.0`, plus the additive 25th `hook` command in `v1.2.0`:
 
-`audit`, `board`, `checkpoint`, `doctor`, `escalation`, `gate`, `guide`, `health`, `init`, `install`, `mcp`, `nist`, `plan`, `policy`, `press`, `pushback`, `refocus`, `secrets`, `task`, `telemetry`, `traps`, `ui`, `version`, `worktree`.
+`audit`, `board`, `checkpoint`, `doctor`, `escalation`, `gate`, `guide`, `health`, `hook`, `init`, `install`, `mcp`, `nist`, `plan`, `policy`, `press`, `pushback`, `refocus`, `secrets`, `task`, `telemetry`, `traps`, `ui`, `version`, `worktree`.
 
 ### 4.1 Exit Codes
 

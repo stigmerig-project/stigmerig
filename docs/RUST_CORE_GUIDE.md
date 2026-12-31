@@ -27,8 +27,9 @@ The compiled binary handles these commands natively:
 
 - `--help` and `-h`
 - `guide`
-- `refocus`
-- `task list`, `task get`, `task claim`, and `task review`
+- `hook pre-tool`
+- `refocus` and `refocus --task`
+- `task list`, `task get`, `task claim` (including `--paths`), and `task review`
 - `audit verify`
 - `gate`, `health`, `leaks`, `topology`, and `traps`
 

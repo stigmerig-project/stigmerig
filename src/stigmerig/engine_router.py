@@ -49,12 +49,16 @@ _GATE_BOOL: frozenset[str] = frozenset({"--changed", "--no-cache", "--entropy", 
 _GATE_VAL: frozenset[str] = frozenset({"--task-id"})
 _GUIDE_BOOL: frozenset[str] = frozenset({"--json"})
 _GUIDE_VAL: frozenset[str] = frozenset({"--tier"})
-_REFOCUS_BOOL: frozenset[str] = frozenset({"--no-git", "--json"})
+_REFOCUS_BOOL: frozenset[str] = frozenset({"--no-git", "--json", "--allow-personal"})
+_REFOCUS_VAL: frozenset[str] = frozenset({"--task"})
 _TASK_LIST_BOOL: frozenset[str] = frozenset({"--all", "--json", "--raw", "--compact"})
 _TASK_LIST_VAL: frozenset[str] = frozenset({"--status", "--parent", "--team"})
 _TASK_CLAIM_BOOL: frozenset[str] = frozenset({"--force-backpressure", "--json"})
 _TASK_CLAIM_VAL: frozenset[str] = frozenset({"--id", "--agent", "--ttl"})
+_TASK_CLAIM_REPEAT: frozenset[str] = frozenset({"--paths"})
 _TASK_REVIEW_VAL: frozenset[str] = frozenset({"--id", "--agent", "--summary"})
+_HOOK_PRETOOL_BOOL: frozenset[str] = frozenset({"--json"})
+_HOOK_PRETOOL_VAL: frozenset[str] = frozenset({"--client"})
 
 
 def resolve_engine_mode() -> str:
@@ -121,11 +125,12 @@ def _parse_allowed_flags(
     bool_flags: frozenset[str],
     value_flags: frozenset[str] = frozenset(),
     multi_flags: frozenset[str] = frozenset(),
+    repeat_flags: frozenset[str] = frozenset(),
 ) -> tuple[set[str], dict[str, str]] | None:
     """Validate argv tokens against strict flag allowlists; return None on mismatch."""
     seen: set[str] = set()
     values: dict[str, str] = {}
-    all_val_flags = value_flags | multi_flags
+    all_val_flags = value_flags | multi_flags | repeat_flags
     idx = 0
     while idx < len(args):
         tok = args[idx]
@@ -133,8 +138,8 @@ def _parse_allowed_flags(
             seen.add(tok)
             idx += 1
             continue
-        if tok in value_flags:
-            if tok in seen or idx + 1 >= len(args):
+        if tok in value_flags or tok in repeat_flags:
+            if (tok in value_flags and tok in seen) or idx + 1 >= len(args):
                 return None
             seen.add(tok)
             values[tok] = args[idx + 1]
@@ -190,11 +195,37 @@ def _is_native_task_argv(sub: str, tail: Sequence[str]) -> bool:
         parsed = _parse_allowed_flags(tail, frozenset(), frozenset({"--id"}))
         return parsed is not None and parsed[0] == {"--id"} and len(tail) in (1, 2)
     if sub == "claim":
-        parsed = _parse_allowed_flags(tail, _TASK_CLAIM_BOOL, _TASK_CLAIM_VAL)
+        parsed = _parse_allowed_flags(tail, _TASK_CLAIM_BOOL, _TASK_CLAIM_VAL, repeat_flags=_TASK_CLAIM_REPEAT)
         return parsed is not None and {"--id", "--agent"}.issubset(parsed[0])
     if sub == "review":
         return _parse_allowed_flags(tail, frozenset(), _TASK_REVIEW_VAL) is not None
     return False
+
+
+def _is_native_audit_or_hook_argv(rest: Sequence[str]) -> bool:
+    if len(rest) < 2:
+        return False
+    first, second = rest[0], rest[1]
+    if first == "audit" and second == "verify":
+        return len(rest) == 2 or (len(rest) == 3 and rest[2] == "--json")
+    if first == "hook" and second == "pre-tool":
+        return _parse_allowed_flags(rest[2:], _HOOK_PRETOOL_BOOL, _HOOK_PRETOOL_VAL) is not None
+    return False
+
+
+def _is_native_core_argv(rest: Sequence[str]) -> bool:
+    first = rest[0]
+    if first in ("--help", "-h"):
+        return len(rest) == 1
+    if first == "guide":
+        parsed = _parse_allowed_flags(rest[1:], _GUIDE_BOOL, _GUIDE_VAL)
+        return parsed is not None and parsed[1].get("--tier", "L1") == "L1"
+    if first == "refocus":
+        parsed = _parse_allowed_flags(rest[1:], _REFOCUS_BOOL, _REFOCUS_VAL)
+        return parsed is not None and ("--no-git" in parsed[0] or "--task" in parsed[0])
+    if first == "task" and len(rest) >= 2:
+        return _is_native_task_argv(rest[1], rest[2:])
+    return _is_native_audit_or_hook_argv(rest)
 
 
 def is_native_slice_argv(raw_argv: Sequence[str]) -> bool:
@@ -204,20 +235,7 @@ def is_native_slice_argv(raw_argv: Sequence[str]) -> bool:
         return True
     if not rest:
         return False
-    first = rest[0]
-    if first in ("--help", "-h"):
-        return len(rest) == 1
-    if first == "guide":
-        parsed = _parse_allowed_flags(rest[1:], _GUIDE_BOOL, _GUIDE_VAL)
-        return parsed is not None and parsed[1].get("--tier", "L1") == "L1"
-    if first == "refocus":
-        parsed = _parse_allowed_flags(rest[1:], _REFOCUS_BOOL)
-        return parsed is not None and "--no-git" in parsed[0]
-    if first == "task" and len(rest) >= 2:
-        return _is_native_task_argv(rest[1], rest[2:])
-    if first == "audit" and len(rest) >= 2 and rest[1] == "verify":
-        return len(rest) == 2 or (len(rest) == 3 and rest[2] == "--json")
-    return False
+    return _is_native_core_argv(rest)
 
 
 def _parse_fallback_code(stdout_text: str) -> str | None:
@@ -248,6 +266,11 @@ def _maybe_log_cold_cli(rig_dir: Path, cmd_label: str, elapsed_ms: float) -> Non
         log_suppressed_error("engine_router.cold_telemetry", exc)
 
 
+def _is_refocus_task_argv(raw_argv: Sequence[str]) -> bool:
+    _, rest = _extract_rig_and_rest(raw_argv)
+    return bool(rest) and rest[0] == "refocus" and any(t == "--task" or t.startswith("--task=") for t in rest[1:])
+
+
 def _run_rust_direct(
     bin_cmd: Sequence[str],
     raw_argv: Sequence[str],
@@ -255,21 +278,22 @@ def _run_rust_direct(
     python_runner: Callable[[], int],
 ) -> int:
     is_scan = is_scan_slice_argv(raw_argv)
+    do_capture = is_scan or _is_refocus_task_argv(raw_argv)
     t0 = time.perf_counter_ns()
     proc = subprocess.run(
         [*bin_cmd, *raw_argv],
-        capture_output=is_scan,
-        text=is_scan,
-        encoding="utf-8" if is_scan else None,
-        errors="replace" if is_scan else None,
+        capture_output=do_capture,
+        text=do_capture,
+        encoding="utf-8" if do_capture else None,
+        errors="replace" if do_capture else None,
         check=False,
     )
     elapsed_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
     _, rest = _extract_rig_and_rest(raw_argv)
     label = " ".join(rest[:2]) if rest else "unknown"
     _maybe_log_cold_cli(rig_dir, label, elapsed_ms)
-    if is_scan:
-        if proc.returncode == 2:
+    if do_capture:
+        if is_scan and proc.returncode == 2:
             code = _parse_fallback_code(proc.stdout or "")
             strict_dfa = "--strict-dfa" in raw_argv
             if code == "PY_AST_PARITY_UNVERIFIED" or (

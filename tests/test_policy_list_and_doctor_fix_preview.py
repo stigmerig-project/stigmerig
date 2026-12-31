@@ -62,12 +62,12 @@ def test_policy_explain_list_sorted_20_codes_and_zero_disk_io(
     direct = list_policy_explanations()
     assert direct["ok"] is True
     assert direct["exit_code"] == 0
-    assert direct["count"] == 44
-    assert len(direct["codes"]) == 44
+    assert direct["count"] == 46
+    assert len(direct["codes"]) == 46
 
     codes = [item["code"] for item in direct["codes"]]
     assert codes == sorted(codes)
-    assert len(set(codes)) == 44
+    assert len(set(codes)) == 46
     assert set(codes) == set(_POLICY_EXPLANATIONS.keys())
     for item in direct["codes"]:
         assert set(item.keys()) == {"code", "severity", "title"}
@@ -87,7 +87,7 @@ def test_policy_explain_list_sorted_20_codes_and_zero_disk_io(
     assert rc_text == 0
     cap_text = capsys.readouterr()
     assert cap_text.err == ""
-    assert "Policy Codes (44):" in cap_text.out
+    assert "Policy Codes (46):" in cap_text.out
     for item in direct["codes"]:
         assert f"[{item['severity']}] {item['code']}: {item['title']}" in cap_text.out
 

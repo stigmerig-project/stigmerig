@@ -12,7 +12,12 @@ pub struct ParsedArgs {
 pub enum Command {
     Help,
     Guide { json: bool },
-    Refocus { json: bool },
+    Refocus {
+        json: bool,
+        no_git: bool,
+        task: Option<String>,
+        allow_personal: bool,
+    },
     TaskList(TaskListArgs),
     TaskGet { id: String },
     TaskClaim(TaskClaimArgs),
@@ -23,6 +28,7 @@ pub enum Command {
     HealthScan(HealthScanArgs),
     HealthTopology(HealthTopologyArgs),
     GateChanged(GateChangedArgs),
+    HookPreTool(HookPreToolArgs),
 }
 
 /// Flags for `task list`.
@@ -43,6 +49,7 @@ pub struct TaskClaimArgs {
     pub ttl: u64,
     pub force_backpressure: bool,
     pub json: bool,
+    pub paths: Vec<String>,
 }
 
 /// Flags for `task review`.
@@ -100,6 +107,12 @@ pub struct GateChangedArgs {
     pub entropy: bool,
     pub strict_dfa: bool,
     pub task_id: Option<String>,
+    pub json: bool,
+}
+
+/// Flags for `hook pre-tool`.
+pub struct HookPreToolArgs {
+    pub client: String,
     pub json: bool,
 }
 
@@ -173,15 +186,26 @@ fn parse_command(rest: Vec<String>) -> Result<Command, String> {
     let sub = rest.get(1).map(String::as_str);
     match first {
         "guide" => Ok(Command::Guide { json: rest.iter().any(|a| a == "--json") }),
-        "refocus" => Ok(Command::Refocus { json: rest.iter().any(|a| a == "--json") }),
+        "refocus" => parse_refocus(rest.into_iter().skip(1).collect()),
         "audit" if sub == Some("verify") => {
             Ok(Command::AuditVerify { json: rest.iter().any(|a| a == "--json") })
         }
         "task" => parse_task_subcommand(rest.into_iter().skip(1).collect()),
+        _ => parse_scan_or_hook(rest),
+    }
+}
+
+fn parse_scan_or_hook(rest: Vec<String>) -> Result<Command, String> {
+    let first = rest.first().map_or("", String::as_str);
+    let sub = rest.get(1).map(String::as_str);
+    match first {
         "traps" if sub == Some("scan") => parse_traps_scan(rest.into_iter().skip(2).collect()),
         "secrets" if sub == Some("scan") => parse_secrets_scan(rest.into_iter().skip(2).collect()),
         "health" => parse_health_subcommand(rest.into_iter().skip(1).collect()),
         "gate" => parse_gate(rest.into_iter().skip(1).collect()),
+        "hook" if sub == Some("pre-tool") => {
+            parse_hook_pre_tool(rest.into_iter().skip(2).collect())
+        }
         other => Err(format!("unsupported native command: {other}")),
     }
 }
@@ -240,32 +264,58 @@ fn parse_task_get(mut it: std::vec::IntoIter<String>) -> Result<Command, String>
     Ok(Command::TaskGet { id: id.ok_or("task get requires --id")? })
 }
 
-fn parse_task_claim(mut it: std::vec::IntoIter<String>) -> Result<Command, String> {
-    let mut id = None;
-    let mut agent = None;
-    let mut ttl = 1800_u64;
-    let mut force_backpressure = false;
-    let mut json = false;
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--id" => id = Some(next_val(&mut it, "--id")?),
-            "--agent" => agent = Some(next_val(&mut it, "--agent")?),
-            "--ttl" => {
-                let raw = next_val(&mut it, "--ttl")?;
-                ttl = raw.parse::<u64>().map_err(|_| format!("invalid --ttl: {raw}"))?;
+fn apply_task_claim_flag(
+    arg: &str,
+    it: &mut std::vec::IntoIter<String>,
+    opts: &mut TaskClaimArgs,
+    has_id: &mut bool,
+    has_agent: &mut bool,
+) -> Result<(), String> {
+    match arg {
+        "--id" => {
+            opts.id = next_val(it, "--id")?;
+            *has_id = true;
+        }
+        "--agent" => {
+            opts.agent = next_val(it, "--agent")?;
+            *has_agent = true;
+        }
+        "--ttl" => {
+            let raw = next_val(it, "--ttl")?;
+            opts.ttl = raw.parse::<u64>().map_err(|_| format!("invalid --ttl: {raw}"))?;
+        }
+        "--paths" => opts.paths.push(next_val(it, "--paths")?),
+        "--force-backpressure" => opts.force_backpressure = true,
+        "--json" => opts.json = true,
+        other => {
+            if let Some(v) = other.strip_prefix("--paths=") {
+                opts.paths.push(v.to_string());
             }
-            "--force-backpressure" => force_backpressure = true,
-            "--json" => json = true,
-            _ => {}
         }
     }
-    Ok(Command::TaskClaim(TaskClaimArgs {
-        id: id.ok_or("task claim requires --id")?,
-        agent: agent.ok_or("task claim requires --agent")?,
-        ttl,
-        force_backpressure,
-        json,
-    }))
+    Ok(())
+}
+
+fn parse_task_claim(mut it: std::vec::IntoIter<String>) -> Result<Command, String> {
+    let mut opts = TaskClaimArgs {
+        id: String::new(),
+        agent: String::new(),
+        ttl: 1800_u64,
+        force_backpressure: false,
+        json: false,
+        paths: Vec::new(),
+    };
+    let (mut has_id, mut has_agent) = (false, false);
+    while let Some(arg) = it.next() {
+        apply_task_claim_flag(&arg, &mut it, &mut opts, &mut has_id, &mut has_agent)?;
+    }
+    if !has_id {
+        return Err("task claim requires --id".to_string());
+    }
+    if !has_agent {
+        return Err("task claim requires --agent".to_string());
+    }
+    Ok(Command::TaskClaim(opts))
 }
 
 fn parse_task_review(mut it: std::vec::IntoIter<String>) -> Result<Command, String> {
@@ -385,6 +435,49 @@ fn parse_gate(args: Vec<String>) -> Result<Command, String> {
         return Err("native gate requires --changed".to_string());
     }
     Ok(Command::GateChanged(opts))
+}
+
+fn parse_refocus(args: Vec<String>) -> Result<Command, String> {
+    let mut json = false;
+    let mut no_git = false;
+    let mut allow_personal = false;
+    let mut task = None;
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        if arg == "--json" {
+            json = true;
+        } else if arg == "--no-git" {
+            no_git = true;
+        } else if arg == "--allow-personal" {
+            allow_personal = true;
+        } else if arg == "--task" {
+            task = Some(next_val(&mut it, "--task")?);
+        } else if let Some(val) = arg.strip_prefix("--task=") {
+            task = Some(val.to_string());
+        }
+    }
+    Ok(Command::Refocus {
+        json,
+        no_git,
+        task,
+        allow_personal,
+    })
+}
+
+fn parse_hook_pre_tool(args: Vec<String>) -> Result<Command, String> {
+    let mut client = "generic".to_string();
+    let mut json = false;
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        if arg == "--client" {
+            client = next_val(&mut it, "--client")?;
+        } else if let Some(val) = arg.strip_prefix("--client=") {
+            client = val.to_string();
+        } else if arg == "--json" {
+            json = true;
+        }
+    }
+    Ok(Command::HookPreTool(HookPreToolArgs { client, json }))
 }
 
 #[cfg(test)]

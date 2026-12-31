@@ -30,8 +30,8 @@ StigmeRig runs locally with zero runtime Python dependencies (`dependencies = []
 Install StigmeRig from GitHub with `pip` or `uv`:
 
 ```bash
-pip install "git+https://github.com/stigmerig-project/stigmerig.git@v1.1.1"
-uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v1.1.1"
+pip install "git+https://github.com/stigmerig-project/stigmerig.git@v1.2.0"
+uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v1.2.0"
 stigmerig --help
 ```
 
@@ -106,6 +106,23 @@ StigmeRig enforces operational security and concurrency invariants across all wo
 - **Forensic Worktree Retention**: When an action raises an exception, StigmeRig marks the task `blocked`. The runner retains the isolated worktree on disk for inspection.
 - **Coupled Queue-Audit Transactions**: Single-connection `ATTACH DATABASE` writes roll back `queue.db` and `audit.db` together on runtime exceptions. SQLite WAL mode keeps multi-file commits atomic per file during `SIGKILL` crashes or power loss.
 - **Cooperative Trust Boundary**: CLI flags such as `--agent` and `--verifier` enforce workflow separation across cooperative local agents.
+
+## v1.2.0 Highlights
+
+See [docs/RELEASE_NOTES_V120.md](docs/RELEASE_NOTES_V120.md) and [CHANGELOG.md](CHANGELOG.md) for full release details.
+
+```bash
+stigmerig install --with-hooks --harness auto
+stigmerig task claim --id TSK-1 --agent builder/a --paths src/module.py
+stigmerig refocus --task TSK-1
+```
+
+- **Pre-Tool Hook Guard (`hook pre-tool`)**: Runs a `<= 35 ms` Rust pre-tool guard before agent file writes.
+- **Client Hook Installer (`install --with-hooks`)**: Detects Claude Code, Antigravity, and Cursor `.cursor/hooks.json` and asks before wiring hooks.
+- **Advisory Path Claims (`task claim --paths`)**: Declares intended edit paths and records `scope_drift` and `collateral_edit_warn` signals.
+- **Scoped Task Refocus (`refocus --task`)**: Emits `<= 400`-token evidence packets with sentinel redaction and explicit `--allow-personal` gating.
+- **Blast-Radius Triage (`Needs You`)**: Sorts `Needs You` cards by blast-radius risk with SafeDOM badges.
+- **Worktree Slot & Disk Telemetry**: Adds race-free `STIGMERIG_WORKTREE_SLOT` allocation and stale worktree disk MB reporting in `doctor`.
 
 ## v1.1.0 Highlights
 

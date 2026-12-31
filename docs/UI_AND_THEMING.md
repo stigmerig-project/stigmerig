@@ -47,7 +47,7 @@ Required tokens: `--bg-base`, `--bg-chrome`, `--bg-column`, `--bg-card`, `--bg-c
 
 `src/stigmerig/ui/shell.js` mounts a zero-build ES module shell (`src/stigmerig/ui/shared/plugin_contract.js`) exporting six primitives: `SafeDOM`, `ViewRegistry`, `WidgetRegistry`, `DataStore`, `ThemeBridge`, and `DensityBridge`.
 
-- **`1` Exceptions (`exceptions_view.js`)**: Default landing view with 4-chunk `Needs You` strips and unified `WAITING HUMAN` badges. Shows Recent Verified Closures, Integrity card, clickable File Overlap Hotspots, and Solo-mode auto-hidden Governance Signals.
+- **`1` Exceptions (`exceptions_view.js`)**: Default landing view with 4-chunk `Needs You` strips and unified `WAITING HUMAN` badges. Sorts `Needs You` cards by deterministic blast-radius `risk_score` with a 1-line `risk_reason` and compact `Drift`/`Collateral` `PASS`/`WARN` SafeDOM badges. Shows Recent Verified Closures, Integrity card, clickable File Overlap Hotspots, and Solo-mode auto-hidden Governance Signals.
 - **`2` All Tasks (`tasks_view.js`)**: Global `/` filter focus (`status:`, `epic:`, `tag:`, `repo:`, `agent:`, `has:overlap`) with quick chips. Supports `J`/`K` navigation, `A`/`R`/`C` split inspector, and mobile `Needs You` jump banner.
 - **`3` Topology (`topology_view.js`)**: Epic-scoped programmatic SVG wave DAG (`document.createElementNS` only) with balanced 3-column layout for single-status epics. Renders blast-radius dimming, `136px` gutter overlap arcs with masked filenames, and mobile vertical wave cards.
 - **`4` Press (`press_view.js`)**: 3-tier hierarchy (**Front Page** -> **Epic Journal** -> **Verified Post**) with a `76ch` monograph. Shows copyable WORM hash (with read-only input fallback), tradeoffs, and safe Markdown `Context.md`.

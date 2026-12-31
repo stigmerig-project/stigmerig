@@ -24,6 +24,9 @@ REFOCUS_P50_LIMIT_MS = 25.0
 GATE_P50_LIMIT_MS = 35.0
 GATE_P95_LIMIT_MS = 60.0
 REDOS_LIMIT_MS = 5.0
+HOOK_PRETOOL_P50_LIMIT_MS = 35.0
+REFOCUS_TASK_P50_LIMIT_MS = 400.0
+_HOOK_SAFE_STDIN = '{"tool_name":"Write","tool_input":{"file_path":"src/app.py"}}\n'
 
 
 def percentile_nearest(values: Sequence[float], pct: float) -> float:
@@ -66,6 +69,24 @@ def _p95_within(summary: dict[str, float], limit_ms: float) -> bool:
     )
 
 
+def _apply_v12_gates(
+    out: dict[str, bool],
+    overall: bool,
+    extra_gates: dict[str, dict[str, float] | None],
+) -> bool:
+    hook_pretool = extra_gates.get("hook_pretool_summary")
+    if hook_pretool is not None:
+        hook_ok = hook_pretool["p50_ms"] <= HOOK_PRETOOL_P50_LIMIT_MS
+        out["hook_pretool_p50_le_35ms"] = hook_ok
+        overall = overall and hook_ok
+    refocus_task = extra_gates.get("refocus_task_summary")
+    if refocus_task is not None:
+        rt_ok = refocus_task["p50_ms"] <= REFOCUS_TASK_P50_LIMIT_MS
+        out["refocus_task_p50_le_400ms"] = rt_ok
+        overall = overall and rt_ok
+    return overall
+
+
 def evaluate_hard_gate(
     wall_summary: dict[str, float],
     help_summary: dict[str, float],
@@ -73,6 +94,7 @@ def evaluate_hard_gate(
     redos_timings_ms: dict[str, float] | None = None,
     guide_summary: dict[str, float] | None = None,
     refocus_summary: dict[str, float] | None = None,
+    **extra_gates: dict[str, float] | None,
 ) -> dict[str, bool]:
     """Evaluate v1.0.0 GA release latency thresholds and legacy keys."""
     p50_ok = wall_summary["p50_ms"] <= TASK_LIST_P50_LIMIT_MS
@@ -104,6 +126,7 @@ def evaluate_hard_gate(
         r_ok = all(ms < REDOS_LIMIT_MS for ms in redos_timings_ms.values())
         out["redos_under_5ms"] = r_ok
         overall = overall and r_ok
+    overall = _apply_v12_gates(out, overall, extra_gates)
     out["overall_pass"] = overall
     return out
 
@@ -209,16 +232,33 @@ def _seed_50_task_rig(rig_dir: Path) -> None:
         rig.create_task(f"TSK-BENCH-{idx:03d}", f"Benchmark task {idx}")
 
 
-def _measure_cmd(cmd: Sequence[str], runs: int, warmup: int, env: dict[str, str]) -> tuple[list[float], list[dict[str, float]]]:
+def _seed_single_task_rig(rig_dir: Path, task_id: str = "TSK-BENCH-1") -> None:
+    src_dir = Path(__file__).resolve().parents[1] / "src"
+    if str(src_dir) not in sys.path:
+        sys.path.insert(0, str(src_dir))
+    from stigmerig.db import StigmeRigDB
+
+    rig = StigmeRigDB(rig_dir=rig_dir)
+    rig.init_rig(scaffold_icm=False)
+    rig.create_task(task_id, "Benchmark refocus task")
+
+
+def _measure_cmd(
+    cmd: Sequence[str],
+    runs: int,
+    warmup: int,
+    env: dict[str, str],
+    stdin_text: str | None = None,
+) -> tuple[list[float], list[dict[str, float]]]:
     for _ in range(warmup):
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+        proc = subprocess.run(cmd, input=stdin_text, env=env, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise RuntimeError(f"warmup failed rc={proc.returncode}: {proc.stderr[:240]}")
     wall_ms: list[float] = []
     timings: list[dict[str, float]] = []
     for _ in range(runs):
         t0 = time.perf_counter_ns()
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+        proc = subprocess.run(cmd, input=stdin_text, env=env, capture_output=True, text=True, check=False)
         elapsed = (time.perf_counter_ns() - t0) / 1_000_000.0
         if proc.returncode != 0:
             raise RuntimeError(f"run failed rc={proc.returncode}: {proc.stderr[:240]}")
@@ -255,6 +295,23 @@ def _build_spawn_decomposition(phases: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _measure_v12_commands(
+    bin_cmd: Sequence[str],
+    rig_dir: Path,
+    runs: int,
+    warmup: int,
+    base_env: dict[str, str],
+) -> tuple[dict[str, float], dict[str, float]]:
+    hook_cmd = [*bin_cmd, "--rig-dir", str(rig_dir), "hook", "pre-tool", "--client", "claude", "--json"]
+    hook_ms, _ = _measure_cmd(hook_cmd, runs, warmup, base_env, stdin_text=_HOOK_SAFE_STDIN)
+    with tempfile.TemporaryDirectory(prefix="stigmerig-refocus-bench-") as rt_tmp:
+        rt_rig = Path(rt_tmp) / ".stigmerig"
+        _seed_single_task_rig(rt_rig, "TSK-BENCH-1")
+        rt_cmd = [*bin_cmd, "--rig-dir", str(rt_rig), "refocus", "--task", "TSK-BENCH-1", "--json"]
+        rt_ms, _ = _measure_cmd(rt_cmd, runs, warmup, base_env)
+    return summarize_samples(hook_ms), summarize_samples(rt_ms)
+
+
 def _run_benchmark(bin_cmd: Sequence[str], rig_dir: Path, runs: int, warmup: int) -> dict[str, Any]:
     base_env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "STIGMERIG_TIMING")}
     list_env = dict(base_env, STIGMERIG_TIMING="1")
@@ -266,6 +323,9 @@ def _run_benchmark(bin_cmd: Sequence[str], rig_dir: Path, runs: int, warmup: int
     guide_ms, _ = _measure_cmd(guide_cmd, runs, warmup, base_env)
     refocus_ms, _ = _measure_cmd(refocus_cmd, runs, warmup, base_env)
     wall_ms, timings = _measure_cmd(list_cmd, runs, warmup, list_env)
+    hook_pretool_summary, refocus_task_summary = _measure_v12_commands(
+        bin_cmd, rig_dir, runs, warmup, base_env
+    )
     with tempfile.TemporaryDirectory(prefix="stigmerig-gate-bench-") as gate_tmp:
         gate_rig = _seed_gate_fixture_repo(Path(gate_tmp))
         gate_cmd = [*bin_cmd, "--rig-dir", str(gate_rig), "gate", "--changed", "--json"]
@@ -284,6 +344,8 @@ def _run_benchmark(bin_cmd: Sequence[str], rig_dir: Path, runs: int, warmup: int
         redos_ms,
         guide_summary,
         refocus_summary,
+        hook_pretool_summary=hook_pretool_summary,
+        refocus_task_summary=refocus_task_summary,
     )
     return {
         "evaluated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -294,6 +356,8 @@ def _run_benchmark(bin_cmd: Sequence[str], rig_dir: Path, runs: int, warmup: int
         "help_wall": help_summary,
         "guide_wall": guide_summary,
         "refocus_wall": refocus_summary,
+        "hook_pretool_wall": hook_pretool_summary,
+        "refocus_task_wall": refocus_task_summary,
         "gate_changed_warm_wall": gate_summary,
         "redos_fixture_ms": redos_ms,
         "phases": phases,

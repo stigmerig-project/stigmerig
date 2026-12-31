@@ -525,7 +525,7 @@ checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "stigmerig-cli"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "pyo3",
  "serde",
@@ -537,7 +537,7 @@ dependencies = [
 
 [[package]]
 name = "stigmerig-domain"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "ed25519-dalek",
  "serde",
@@ -550,7 +550,7 @@ dependencies = [
 
 [[package]]
 name = "stigmerig-scan"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "libc",
  "rayon",
@@ -564,7 +564,7 @@ dependencies = [
 
 [[package]]
 name = "stigmerig-store"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "rusqlite",
  "serde",

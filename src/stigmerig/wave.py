@@ -378,8 +378,95 @@ class WorktreeManager:
         self.worktrees_dir = raw_wt if _is_reparse_link(raw_wt) else raw_wt.resolve()
         self.swarm_name = swarm_name or os.environ.get("STIGMERIG_SWARM_NAME", STIGMERIG_SWARM_NAME)
         common_dir = _git_common_dir(self.repo_root)
+        self._slots_dir = common_dir / "stigmerig-slots"
+        self._slot_lock = threading.Lock()
+        self._task_slots: Dict[str, int] = {}
         with _REPO_LOCKS_GUARD:
             self._lock = _REPO_LOCKS.setdefault(os.path.normcase(str(common_dir)), threading.RLock())
+
+    def _find_persisted_slot(self, clean_id: str) -> Optional[int]:
+        if not self._slots_dir.is_dir() or _is_reparse_link(self._slots_dir):
+            return None
+        for entry in sorted(self._slots_dir.iterdir()):
+            if not entry.is_dir() or not entry.name.startswith("slot-") or _is_reparse_link(entry):
+                continue
+            try:
+                slot = int(entry.name[5:])
+                owner_file = entry / "owner"
+                if owner_file.is_file() and not _is_reparse_link(owner_file):
+                    if owner_file.read_text(encoding="utf-8").strip().upper() == clean_id:
+                        return slot
+            except (OSError, ValueError):
+                continue
+        return None
+
+    def _allocate_slot(self, clean_id: str) -> int:
+        with self._slot_lock:
+            if clean_id in self._task_slots:
+                return self._task_slots[clean_id]
+            existing = self._find_persisted_slot(clean_id)
+            if existing is not None:
+                self._task_slots[clean_id] = existing
+                return existing
+            self._slots_dir.mkdir(parents=True, exist_ok=True)
+            slot = 0
+            while True:
+                slot_dir = self._slots_dir / f"slot-{slot}"
+                try:
+                    slot_dir.mkdir(exist_ok=False)
+                    break
+                except FileExistsError:
+                    slot += 1
+            try:
+                (slot_dir / "owner").write_text(clean_id, encoding="utf-8")
+            except OSError as exc:
+                log_suppressed_error("wave.slot_owner_write", exc)
+            self._task_slots[clean_id] = slot
+            return slot
+
+    def _release_slot(self, clean_id: str) -> None:
+        with self._slot_lock:
+            slot = self._task_slots.pop(clean_id, None)
+            if slot is None:
+                slot = self._find_persisted_slot(clean_id)
+            if slot is not None:
+                slot_dir = self._slots_dir / f"slot-{slot}"
+                if slot_dir.is_dir() and not _is_reparse_link(slot_dir):
+                    try:
+                        (slot_dir / "owner").unlink(missing_ok=True)
+                        slot_dir.rmdir()
+                    except OSError as exc:
+                        log_suppressed_error("wave.slot_dir_remove", exc)
+            try:
+                if self._slots_dir.is_dir() and not _is_reparse_link(self._slots_dir) and not any(self._slots_dir.iterdir()):
+                    self._slots_dir.rmdir()
+            except OSError as exc:
+                log_suppressed_error("wave.slots_rmdir", exc)
+
+    def get_worktree_slot(self, task_id: str) -> int:
+        """Return the allocated non-negative integer slot for task_id."""
+        clean_id = task_id.strip().upper() if isinstance(task_id, str) else ""
+        if not clean_id:
+            raise KeyError(f"No worktree slot allocated for task '{task_id}'")
+        with self._slot_lock:
+            if clean_id in self._task_slots:
+                return self._task_slots[clean_id]
+            existing = self._find_persisted_slot(clean_id)
+            if existing is not None:
+                self._task_slots[clean_id] = existing
+                return existing
+        raise KeyError(f"No worktree slot allocated for task '{clean_id}'")
+
+    def build_worktree_env(
+        self,
+        task_id: str,
+        base_env: Optional[Mapping[str, str]] = None,
+    ) -> Dict[str, str]:
+        """Return a copy of base_env (or os.environ) with STIGMERIG_WORKTREE_SLOT set."""
+        slot = self.get_worktree_slot(task_id)
+        env = dict(os.environ if base_env is None else base_env)
+        env["STIGMERIG_WORKTREE_SLOT"] = str(slot)
+        return env
 
     def _is_valid_worktree(self, wt_path: Path) -> bool:
         if not wt_path.is_dir() or _is_reparse_link(wt_path / ".git") or not (wt_path / ".git").is_file():
@@ -420,6 +507,7 @@ class WorktreeManager:
                 raise RuntimeError(f"Pre-existing worktree '{worktree_path}' is not on refs/heads/{branch_name}")
             if wt_op := _in_progress_git_op(_git_dir(worktree_path)):
                 raise RuntimeError(f"Pre-existing worktree '{worktree_path}' has in-progress git operation: {wt_op}")
+            self._allocate_slot(clean_id)
             return worktree_path
 
         _run_checked(["git", "worktree", "prune"], cwd=str(self.repo_root))
@@ -439,6 +527,7 @@ class WorktreeManager:
             cmd.extend(["-b", branch_name, str(worktree_path)])
 
         _run_checked(cmd, cwd=str(self.repo_root))
+        self._allocate_slot(clean_id)
         return worktree_path
 
     @_git_locked
@@ -467,6 +556,7 @@ class WorktreeManager:
                 capture_output=True,
                 text=True,
             )
+        self._release_slot(clean_id)
 
     def _validate_merge_target_and_refs(self, branch_name: str, target_branch: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
         if repo_op := _in_progress_git_op(_git_dir(self.repo_root)):

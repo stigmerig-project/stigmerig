@@ -175,7 +175,9 @@ def test_fast_parse_refocus_flags_and_invalid_inputs() -> None:
         rig_dir=".stigmerig",
         limit=5,
         team=None,
+        task=None,
         no_git=False,
+        allow_personal=False,
         json=False,
     )
     assert _fast_parse_refocus(
@@ -185,7 +187,9 @@ def test_fast_parse_refocus_flags_and_invalid_inputs() -> None:
         rig_dir=".stigmerig",
         limit=3,
         team="alpha",
+        task=None,
         no_git=True,
+        allow_personal=False,
         json=True,
     )
     assert _fast_parse_refocus(
@@ -195,7 +199,9 @@ def test_fast_parse_refocus_flags_and_invalid_inputs() -> None:
         rig_dir=None,
         limit=4,
         team="beta",
+        task=None,
         no_git=False,
+        allow_personal=False,
         json=True,
     )
 
@@ -215,6 +221,8 @@ def test_try_fast_stateless_argv_refocus() -> None:
         rig_dir=".stigmerig",
         limit=5,
         team=None,
+        task=None,
         no_git=True,
+        allow_personal=False,
         json=True,
     )

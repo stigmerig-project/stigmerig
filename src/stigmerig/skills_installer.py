@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import builtins
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -33,6 +35,9 @@ DETECT_ONLY_CLIENTS: Dict[str, Tuple[str, ...]] = {
 
 _UI_HOOK_KEY = "stigmerig-ui-ensure"
 _UI_AUTOSTART_CMD_MARKER = "stigmerig ui --ensure"
+HOOK_CLIENTS: Tuple[str, ...] = ("antigravity", "claude", "cursor")
+_PRETOOL_HOOK_MARKER = "stigmerig-hook-v1"
+_PRETOOL_CMD_PREFIX = "stigmerig hook pre-tool"
 
 _STAMP_RE = re.compile(r"^<!--\s*stigmerig:skill\s+sha256=([0-9a-f]{16})\s+version=([^\s>]+)\s*-->$")
 _FM_CLOSE_RE = re.compile(r"\A---\r?\n.*?\r?\n---\r?\n", re.DOTALL)
@@ -557,7 +562,7 @@ def add_install_parser(subparsers: Any) -> argparse.ArgumentParser:
     """Register `stigmerig install` CLI parser."""
     p_inst = subparsers.add_parser("install", help="Scan clients and install or check bundled StigmeRig skills")
     p_inst.add_argument("--pack", default="core", choices=sorted(SKILL_PACKS), help="Skill pack (default: core)")
-    p_inst.add_argument("--harness", default="auto", choices=["auto", "antigravity", "claude", "all"], help="Target client")
+    p_inst.add_argument("--harness", default="auto", choices=["auto", "antigravity", "claude", "cursor", "all"], help="Target client")
     p_inst.add_argument("--scope", default="project", choices=["project", "user"], help="Install scope (default: project)")
     p_inst.add_argument("--root", default=".", help="Project repository root (default: .)")
     p_inst.add_argument("--dry-run", action="store_true", help="Preview scan and install plan without writing")
@@ -565,6 +570,7 @@ def add_install_parser(subparsers: Any) -> argparse.ArgumentParser:
     p_inst.add_argument("--sync", action="store_true", help="Upgrade unmodified managed skills")
     p_inst.add_argument("--check", action="store_true", help="Verify installed skill digests")
     p_inst.add_argument("--uninstall", action="store_true", help="Remove StigmeRig-managed skill directories")
+    p_inst.add_argument("--with-hooks", action="store_true", help="Opt-in: manage PreToolUse safety hooks for detected clients")
     p_inst.add_argument("--with-ui-autostart", action="store_true", help="Opt-in: manage SessionStart UI autostart hooks")
     p_inst.add_argument("--with-mcp-plugin", action="store_true", help="Opt-in: manage Antigravity MCP companion plugin")
     p_inst.add_argument("--mcp-role", default=None, help="Explicit STIGMERIG_MCP_ROLE written to plugin mcp_config.json")
@@ -701,6 +707,218 @@ def _run_compiled_target_dispatch(args: argparse.Namespace, root: Path) -> int:
     return 0 if res.get("ok") else 1
 
 
+def _select_hook_clients(repo_root: Path, harness: str, scope: str) -> List[str]:
+    """Select client harnesses eligible for PreToolUse hook management."""
+    if harness == "all":
+        return list(HOOK_CLIENTS)
+    if harness in HOOK_CLIENTS:
+        return [harness]
+    if harness != "auto":
+        raise ValueError(f"Unsupported hook harness {harness!r}")
+    root = repo_root.resolve()
+    detected: List[str] = []
+    if scope == "user":
+        home = Path.home().resolve()
+        if (home / ".gemini" / "config").exists():
+            detected.append("antigravity")
+        if (home / ".claude").exists():
+            detected.append("claude")
+        if (home / ".cursor").exists():
+            detected.append("cursor")
+        return detected
+    if (root / ".agents").exists():
+        detected.append("antigravity")
+    if (root / ".claude").exists() or (root / "CLAUDE.md").exists():
+        detected.append("claude")
+    if (root / ".cursor").exists():
+        detected.append("cursor")
+    return detected
+
+
+def _pretool_hook_target(repo_root: Path, client: str, scope: str) -> Tuple[Path, Path]:
+    """Resolve safe base and config file path for PreToolUse hook installation."""
+    base = Path.home().resolve() if scope == "user" else repo_root.resolve()
+    if client == "claude":
+        rel = Path(".claude/settings.json")
+    elif client == "antigravity":
+        rel = Path(".agents/hooks.json") if scope == "project" else Path(".gemini/config/hooks.json")
+    elif client == "cursor":
+        rel = Path(".cursor/hooks.json")
+    else:
+        raise ValueError(f"Unsupported hook client {client!r}")
+    target = base / rel
+    _assert_safe_path(target, base)
+    return base, target
+
+
+def _is_stigmerig_pretool_entry(item: Any) -> bool:
+    """Return True when a hook entry is managed by StigmeRig PreToolUse installer."""
+    if not isinstance(item, dict):
+        return False
+    if str(item.get("managed_by") or "").startswith("stigmerig"):
+        return True
+    if _PRETOOL_CMD_PREFIX in str(item.get("command") or ""):
+        return True
+    nested = item.get("hooks")
+    return isinstance(nested, list) and any(_is_stigmerig_pretool_entry(sub) for sub in nested)
+
+
+def _merge_pretool_hook_data(data: Dict[str, Any], client: str) -> Dict[str, Any]:
+    """Merge StigmeRig PreToolUse hook config idempotently while preserving user hooks."""
+    out = dict(data)
+    hooks = dict(out.get("hooks") or {}) if isinstance(out.get("hooks"), dict) else {}
+    if client == "cursor":
+        out["version"] = 1
+        out["failClosed"] = True
+        entry = {"command": f"{_PRETOOL_CMD_PREFIX} --client cursor", "managed_by": _PRETOOL_HOOK_MARKER}
+        for ev in ("preToolUse", "beforeShellExecution", "beforeReadFile"):
+            kept = [x for x in (hooks.get(ev) or []) if isinstance(x, dict) and not _is_stigmerig_pretool_entry(x)]
+            kept.append(dict(entry))
+            hooks[ev] = kept
+        out["hooks"] = hooks
+        return out
+    kept = [x for x in (hooks.get("PreToolUse") or []) if isinstance(x, dict) and not _is_stigmerig_pretool_entry(x)]
+    if client == "claude":
+        kept.append({"matcher": "", "managed_by": _PRETOOL_HOOK_MARKER, "hooks": [{"type": "command", "command": f"{_PRETOOL_CMD_PREFIX} --client claude", "managed_by": _PRETOOL_HOOK_MARKER}]})
+    else:
+        kept.append({"type": "command", "command": f"{_PRETOOL_CMD_PREFIX} --client antigravity", "managed_by": _PRETOOL_HOOK_MARKER})
+    hooks["PreToolUse"] = kept
+    out["hooks"] = hooks
+    return out
+
+
+def _strip_pretool_hook_data(data: Dict[str, Any], client: str) -> Tuple[Dict[str, Any], bool]:
+    """Remove only StigmeRig-managed PreToolUse entries, preserving user hooks."""
+    out = dict(data)
+    hooks = dict(out.get("hooks") or {}) if isinstance(out.get("hooks"), dict) else {}
+    events = ("preToolUse", "beforeShellExecution", "beforeReadFile") if client == "cursor" else ("PreToolUse",)
+    removed = False
+    for ev in events:
+        items = hooks.get(ev)
+        if not isinstance(items, list):
+            continue
+        kept = [x for x in items if not _is_stigmerig_pretool_entry(x)]
+        if len(kept) != len(items):
+            removed = True
+            if kept:
+                hooks[ev] = kept
+            else:
+                hooks.pop(ev, None)
+    if hooks:
+        out["hooks"] = hooks
+    elif "hooks" in out and client != "cursor":
+        out.pop("hooks", None)
+    elif client == "cursor" and "hooks" in out:
+        out["hooks"] = hooks
+    return out, removed
+
+
+def _backup_hook_file(target: Path, base: Path) -> Optional[str]:
+    """Write a timestamped backup next to an existing hook config file."""
+    if not target.exists():
+        return None
+    _assert_safe_path(target, base)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    bak = target.with_name(f"{target.name}.{ts}.bak")
+    if bak.exists():
+        bak = target.with_name(f"{target.name}.{ts}.{os.getpid()}.bak")
+    _assert_safe_path(bak, base)
+    bak.write_bytes(target.read_bytes())
+    return str(bak)
+
+
+def _apply_pretool_hook_for_client(repo_root: Path, client: str, scope: str, mode: str) -> Dict[str, Any]:
+    """Execute one preview, apply, or uninstall PreToolUse hook step for a client."""
+    base, target = _pretool_hook_target(repo_root, client, scope)
+    data = _load_hook_json(target, base)
+    if mode in ("preview", "dry_run"):
+        return {"client": client, "path": str(target), "action": "would_install_hook"}
+    if mode == "uninstall_preview":
+        return {"client": client, "path": str(target), "action": "would_remove_hook"}
+    if mode == "uninstall_apply":
+        updated, removed = _strip_pretool_hook_data(data, client)
+        if removed and target.exists():
+            bak = _backup_hook_file(target, base)
+            target.write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8", newline="\n")
+            return {"client": client, "path": str(target), "action": "removed_hook", "backup": bak}
+        return {"client": client, "path": str(target), "action": "absent"}
+    merged = _merge_pretool_hook_data(data, client)
+    bak = _backup_hook_file(target, base)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _assert_safe_path(target, base)
+    target.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8", newline="\n")
+    return {"client": client, "path": str(target), "action": "installed_hook", "backup": bak}
+
+
+def _prompt_hook_install(client: str, target: Path) -> bool:
+    """Prompt interactively for PreToolUse hook installation on a single client."""
+    try:
+        answer = builtins.input(f"Install StigmeRig PreToolUse hook for {client} at {target}? [y/N]: ")
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
+def install_pretool_hooks(
+    repo_root: Path,
+    harness: str = "auto",
+    scope: str = "project",
+    *,
+    apply: bool = False,
+    dry_run: bool = False,
+    uninstall: bool = False,
+) -> Dict[str, Any]:
+    """Manage detect-and-ask PreToolUse safety hooks for Claude, Antigravity, and Cursor."""
+    clients = _select_hook_clients(repo_root, harness, scope)
+    hook_results: List[Dict[str, Any]] = []
+    if uninstall:
+        eff = "uninstall_apply" if (apply and not dry_run) else "uninstall_preview"
+        for client in clients:
+            hook_results.append(_apply_pretool_hook_for_client(repo_root, client, scope, eff))
+        return {"ok": True, "mode": "uninstall", "harness": harness, "scope": scope, "clients": clients, "hook_results": hook_results}
+    if apply and not dry_run:
+        for client in clients:
+            hook_results.append(_apply_pretool_hook_for_client(repo_root, client, scope, "apply"))
+        return {"ok": True, "mode": "apply", "harness": harness, "scope": scope, "clients": clients, "hook_results": hook_results}
+    if not dry_run and sys.stdin.isatty():
+        for client in clients:
+            _, target = _pretool_hook_target(repo_root, client, scope)
+            if _prompt_hook_install(client, target):
+                hook_results.append(_apply_pretool_hook_for_client(repo_root, client, scope, "apply"))
+            else:
+                hook_results.append({"client": client, "path": str(target), "action": "skipped_by_user"})
+        return {"ok": True, "mode": "apply", "harness": harness, "scope": scope, "clients": clients, "hook_results": hook_results}
+    for client in clients:
+        hook_results.append(_apply_pretool_hook_for_client(repo_root, client, scope, "dry_run"))
+    return {"ok": True, "mode": "dry_run", "harness": harness, "scope": scope, "clients": clients, "hook_results": hook_results}
+
+
+def _run_hooks_install_dispatch(args: argparse.Namespace, root: Path) -> int:
+    """Handle `stigmerig install --with-hooks` with safe defaults and JSON/text output."""
+    try:
+        res = install_pretool_hooks(
+            root,
+            harness=str(getattr(args, "harness", "auto")),
+            scope=str(getattr(args, "scope", "project")),
+            apply=bool(getattr(args, "apply", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            uninstall=bool(getattr(args, "uninstall", False)),
+        )
+    except (ValueError, OSError) as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=2))
+    else:
+        for row in res.get("hook_results", []):
+            print(f"[{row['action']}] {row['client']} -> {row['path']}")
+        print(f"[{'PASS' if res['ok'] else 'FAIL'}] stigmerig install --with-hooks ({res['mode']})")
+    return 0 if res.get("ok") else 1
+
+
 def run_install_command(args: argparse.Namespace) -> int:
     """Execute `stigmerig install` safely without initializing databases."""
     root = Path(getattr(args, "root", ".")).resolve()
@@ -709,6 +927,8 @@ def run_install_command(args: argparse.Namespace) -> int:
         return 1
     if getattr(args, "target", None) is not None:
         return _run_compiled_target_dispatch(args, root)
+    if getattr(args, "with_hooks", False):
+        return _run_hooks_install_dispatch(args, root)
     try:
         if getattr(args, "check", False):
             res = check_installed_skills(root, pack=args.pack, harness=args.harness, scope=args.scope)

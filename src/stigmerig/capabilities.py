@@ -788,9 +788,32 @@ ALL_CAPABILITIES: tuple[CapabilitySpec, ...] = (
     CORE_CAPABILITIES + COMPACT_ROUTER_CAPABILITIES + COMPANION_CAPABILITIES
 )
 
+CLI_ONLY_CAPABILITIES: tuple[CapabilitySpec, ...] = (
+    _cap(
+        'stigmerig_hook_pretool',
+        "cli_only",
+        'security',
+        'Fail-closed PreToolUse hook guard evaluating stdin JSON against protected targets and airgap sentinels.',
+        (
+            _param('rig_dir', 'string', description='Repo-relative .stigmerig directory (default .stigmerig)'),
+            _param(
+                'client',
+                'string',
+                default='generic',
+                description='Hook client dialect',
+                cli_flag='--client',
+                enum=('claude', 'antigravity', 'cursor', 'generic'),
+            ),
+            _param('json', 'boolean', default=True, description='Emit structured JSON decision', cli_flag='--json'),
+        ),
+        cli_verb=('hook', 'pre-tool'),
+    ),
+)
+
 __all__ = [
     "ALL_CAPABILITIES",
     "CANONICAL_ROLE_NAMES",
+    "CLI_ONLY_CAPABILITIES",
     "COMPANION_APP_URI",
     "COMPANION_CAPABILITIES",
     "COMPACT_ROUTER_CAPABILITIES",

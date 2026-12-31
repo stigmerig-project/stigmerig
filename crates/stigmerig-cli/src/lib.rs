@@ -3,6 +3,7 @@
 pub mod args;
 pub mod commands;
 pub mod format;
+pub mod hook;
 
 #[cfg(feature = "python")]
 use pyo3::prelude::*;

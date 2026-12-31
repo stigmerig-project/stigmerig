@@ -16,6 +16,14 @@ _RIG_CONFIG_CACHE: Dict[Path, Tuple[Tuple[int, int, int, int], Dict[str, Any]]] 
 
 BAND_METRICS: Tuple[str, ...] = ("exec_seconds", "review_seconds", "diff_lines", "net_loc_delta")
 DEFAULT_FRONTIER_MODEL_TOKENS: Tuple[str, ...] = ("opus", "carbon", "argon", "tier-pro", "gpt-5-pro", "o3-pro")
+DEFAULT_HOOK_GUARD_PROTECTED_GLOBS: Tuple[str, ...] = (
+    ".stigmerig/rig.json",
+    ".stigmerig/policy.lock.json",
+    ".stigmerig/traps.json",
+    ".claude/settings*.json",
+    ".cursor/hooks.json",
+    ".agents/hooks*",
+)
 _PLAN_REVIEW_INDEPENDENCE_MODES: frozenset[str] = frozenset({"zero_episode", "cross_model", "advisory"})
 _TEST_LOCK_MODES: frozenset[str] = frozenset({"all", "existing_only"})
 
@@ -348,6 +356,23 @@ def _parse_reference_evidence_rig_config(raw_ref: Any, base_ref: Dict[str, Any])
     return ref_cfg
 
 
+def _parse_hook_guard_rig_config(raw_hg: Any) -> Dict[str, Any]:
+    """Validate optional hook_guard block and merge default protected globs."""
+    if not isinstance(raw_hg, dict):
+        raise ValueError("Invalid hook_guard in rig.json: must be an object")
+    enabled = raw_hg.get("enabled", False)
+    if enabled is None:
+        enabled = False
+    if not isinstance(enabled, bool):
+        raise ValueError(f"Invalid hook_guard.enabled in rig.json: {enabled!r}")
+    raw_globs = raw_hg.get("protected_globs")
+    extra_globs: Tuple[str, ...] = ()
+    if raw_globs is not None:
+        extra_globs = _validate_str_list(raw_globs, "hook_guard.protected_globs", posix_norm=True)
+    merged = tuple(dict.fromkeys((*DEFAULT_HOOK_GUARD_PROTECTED_GLOBS, *extra_globs)))
+    return {"enabled": enabled, "protected_globs": merged}
+
+
 def _parse_workflow_and_scan_rig_config(raw: Dict[str, Any], defaults: Dict[str, Any]) -> None:
     """Parse optional workflow, plan-review, trap, scan, and secret patterns from rig.json."""
     for key in ("plans_dir", "retros_dir"):
@@ -377,6 +402,9 @@ def _parse_workflow_and_scan_rig_config(raw: Dict[str, Any], defaults: Dict[str,
 
     if "execution_contract" in raw:
         defaults["execution_contract"] = _parse_execution_contract_rig_config(raw["execution_contract"])
+
+    if raw.get("hook_guard") is not None:
+        defaults["hook_guard"] = _parse_hook_guard_rig_config(raw["hook_guard"])
 
 
 def _default_rig_config() -> Dict[str, Any]:
@@ -521,6 +549,7 @@ def _load_traps_rig_defaults(rig_dir: Optional[Path]) -> Dict[str, Any]:
 __all__ = [
     "BAND_METRICS",
     "DEFAULT_FRONTIER_MODEL_TOKENS",
+    "DEFAULT_HOOK_GUARD_PROTECTED_GLOBS",
     "_PLAN_REVIEW_INDEPENDENCE_MODES",
     "_TEST_LOCK_MODES",
     "_default_rig_config",
@@ -528,6 +557,7 @@ __all__ = [
     "_merge_legacy_rig_config",
     "_parse_control_bands_rig_config",
     "_parse_freshness_rig_config",
+    "_parse_hook_guard_rig_config",
     "_parse_plan_review_rig_config",
     "_parse_rig_friction_fields",
     "_parse_rig_friction_tags_and_globs",

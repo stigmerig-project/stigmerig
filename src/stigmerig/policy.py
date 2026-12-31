@@ -51,6 +51,25 @@ _ESCALATION_SUBKEYS: frozenset[str] = _ESCALATION_KEYS - frozenset({"escalation_
 _POLICY_LOCK_ALLOWED_KEYS: frozenset[str] = _ESCALATION_KEYS | frozenset({"floor_sha256", "policy_chain", "repo_id"})
 _ESCALATION_INT_KEYS: tuple[str, ...] = ("default_expires_days", "max_delegated_fan_in", "approval_threshold")
 _ESCALATION_LIST_KEYS: tuple[str, ...] = ("immutable_tags", "immutable_globs", "always_ask_globs")
+_WORKTREE_BANNED_SCRIPT_KEYS: frozenset[str] = frozenset({
+    "setup_script",
+    "setup_command",
+    "setup_hooks",
+    "init_script",
+    "post_create",
+})
+_WORKTREE_BANNED_ENV_KEYS: frozenset[str] = frozenset({
+    "copy_env",
+    "copy_dotenv",
+    "env_files",
+})
+_WORKTREE_TOP_SCRIPT_KEYS: frozenset[str] = frozenset({
+    "worktree_setup_script",
+    "worktree_setup_hooks",
+})
+_WORKTREE_TOP_ENV_KEYS: frozenset[str] = frozenset({
+    "worktree_copy_env",
+})
 _EXTRA_TOP_KEYS: frozenset[str] = frozenset({
     "version",
     "schema_version",
@@ -64,6 +83,11 @@ _EXTRA_TOP_KEYS: frozenset[str] = frozenset({
     "ci",
     "policy_tier",
     "receipts",
+    "hook_guard",
+    "worktree",
+    "worktree_setup_script",
+    "worktree_setup_hooks",
+    "worktree_copy_env",
 })
 _SECTION_ALLOWED_KEYS: Mapping[str, frozenset[str]] = {
     "traps": frozenset({"registry_path"}),
@@ -83,6 +107,8 @@ _SECTION_ALLOWED_KEYS: Mapping[str, frozenset[str]] = {
         "require_clean_tree", "digest_max_bytes",
     }),
     "receipts": frozenset({"trusted_public_keys"}),
+    "hook_guard": frozenset({"enabled", "protected_globs"}),
+    "worktree": _WORKTREE_BANNED_SCRIPT_KEYS | _WORKTREE_BANNED_ENV_KEYS,
 }
 _VERIFY_ARCHETYPES: frozenset[str] = frozenset({"unit_tester", "prose_auditor", "policy_gatekeeper", "security_reviewer"})
 
@@ -608,8 +634,34 @@ def _check_policy_lock_file(rig_dir: Path, issues: List[Dict[str, str]]) -> None
     _check_policy_lock_chain(rig_dir, lock_raw, issues)
 
 
+def _is_banned_directive_active(val: Any) -> bool:
+    if val is None or val is False:
+        return False
+    return bool(val)
+
+
+def _check_worktree_bans(raw: Mapping[str, Any], issues: List[Dict[str, str]]) -> None:
+    """Fail-closed check banning repo-defined worktree setup scripts and .env copy directives."""
+    for key in sorted(_WORKTREE_TOP_SCRIPT_KEYS):
+        if key in raw and _is_banned_directive_active(raw.get(key)):
+            _add_issue(issues, "FAIL", "POLICY_WORKTREE_SCRIPT_BANNED", key, f"Repo-defined worktree script directive '{key}' is banned")
+    for key in sorted(_WORKTREE_TOP_ENV_KEYS):
+        if key in raw and _is_banned_directive_active(raw.get(key)):
+            _add_issue(issues, "FAIL", "POLICY_WORKTREE_ENV_COPY_BANNED", key, f"Repo-defined worktree env copy directive '{key}' is banned")
+    wt = raw.get("worktree")
+    if not isinstance(wt, dict):
+        return
+    for key in sorted(_WORKTREE_BANNED_SCRIPT_KEYS):
+        if key in wt and _is_banned_directive_active(wt.get(key)):
+            _add_issue(issues, "FAIL", "POLICY_WORKTREE_SCRIPT_BANNED", f"worktree.{key}", f"Repo-defined worktree script directive 'worktree.{key}' is banned")
+    for key in sorted(_WORKTREE_BANNED_ENV_KEYS):
+        if key in wt and _is_banned_directive_active(wt.get(key)):
+            _add_issue(issues, "FAIL", "POLICY_WORKTREE_ENV_COPY_BANNED", f"worktree.{key}", f"Repo-defined worktree env copy directive 'worktree.{key}' is banned")
+
+
 def _validate_raw_policy_dict(raw: Dict[str, Any], rig_dir: Path) -> List[Dict[str, str]]:
     issues: List[Dict[str, str]] = []
+    _check_worktree_bans(raw, issues)
     _check_unknown_keys(raw, issues)
     issues.extend(validate_policy_tier_field(raw))
     _check_core_config_sections(raw, rig_dir, issues)
@@ -982,6 +1034,8 @@ _POLICY_EXPLANATIONS: Mapping[str, Mapping[str, str]] = {
     "invalid_policy_tier": {"title": "Invalid policy_tier value", "severity": "FAIL", "explanation": "policy_tier must be either 'solo' or 'team'.", "fix_command": "stigmerig policy tier solo"},
     "deferred_policy_tier": {"title": "Deferred enterprise policy tier", "severity": "FAIL", "explanation": "Enterprise policy tier is deferred post-v1.0 (docs/ROADMAP_V1.md:55,102).", "fix_command": "stigmerig policy tier team --dry-run --json"},
     "worm_triggers_missing": {"title": "WORM audit triggers missing or unreadable", "severity": "FAIL", "explanation": "audit.db is missing one or more required WORM immutability triggers or could not be read.", "fix_command": "stigmerig audit verify --json"},
+    "policy_worktree_script_banned": {"title": "Worktree setup script banned", "severity": "FAIL", "explanation": "Repo-defined worktree setup scripts and hooks are banned to prevent RCE (CVE-2026-41679).", "fix_command": "Remove worktree setup_script/setup_command/setup_hooks/init_script/post_create keys from rig.json."},
+    "policy_worktree_env_copy_banned": {"title": "Worktree .env copy banned", "severity": "FAIL", "explanation": "Automatic .env copying into worktrees is banned to prevent secret sprawl.", "fix_command": "Remove worktree copy_env/copy_dotenv/env_files/worktree_copy_env keys from rig.json."},
 }
 
 
