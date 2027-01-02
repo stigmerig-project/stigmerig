@@ -929,8 +929,12 @@ def _add_task_claim_and_list_parsers(task_sub: Any) -> None:
         ("--json", {"action": "store_true", "default": False, "help": "Emit full indented JSON array"}),
         ("--compact", {"action": "store_true", "default": False, "help": "Emit single-line compact JSON (requires --json)"}),
         ("--card", {"action": "store_true", "default": False, "help": "Render compact 4-line Review Decision Cards"}),
+        ("--allow-personal", {"action": "store_true", "default": False, "dest": "allow_personal", "help": "Include personal-queue tasks (airgap override)"}),
     ))
-    task_sub.add_parser("get", help="Retrieve task details").add_argument("--id", required=True, help="Task ID to inspect")
+    p_tget = task_sub.add_parser("get", help="Retrieve task details")
+    p_tget.add_argument("--id", required=True, help="Task ID to inspect")
+    p_tget.add_argument("--allow-personal", action="store_true", default=False, dest="allow_personal", help="Permit reading personal-queue task (airgap override)")
+    p_tget.add_argument("--json", action="store_true", default=False, help="Emit structured JSON task payload")
     _add_flags(task_sub.add_parser("claim", help="Claim a task with lease TTL"), (
         ("--id", {"required": False, "default": None, "help": "Task ID to claim"}),
         ("--next", {"action": "store_true", "default": False, "help": "Atomically claim highest-priority unblocked todo task"}),
@@ -939,6 +943,7 @@ def _add_task_claim_and_list_parsers(task_sub: Any) -> None:
         ("--ttl", {"type": int, "default": 1800, "help": "Lease TTL in seconds (default 1800)"}),
         ("--paths", {"action": "append", "default": None, "dest": "paths", "help": "Repeatable advisory POSIX glob path lease"}),
         ("--force-backpressure", {"action": "store_true", "help": "Override review-queue backpressure"}),
+        ("--allow-personal", {"action": "store_true", "default": False, "dest": "allow_personal", "help": "Allow claiming personal-queue task (airgap override)"}),
         ("--json", {"action": "store_true", "help": "Emit structured JSON claim receipt"}),
     ))
 
@@ -1019,7 +1024,7 @@ def build_parser() -> Any:
         epilog=_CLI_HELP_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--rig-dir", type=str, default=None, help="Path to .stigmerig state directory (defaults to $STIGMERIG_ROOT or .stigmerig)")
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers = parser.add_subparsers(dest="command", required=True, parser_class=_HintArgumentParser)
     _add_init_parser(subparsers)
     task_sub = subparsers.add_parser("task", help="Manage task lifecycle").add_subparsers(dest="subcommand", required=True)
     _add_task_submit_parser(task_sub)
@@ -1624,25 +1629,31 @@ def _run_telemetry_cli(args: argparse.Namespace, rig: Any) -> int:
 
 def _collect_refocus_modified_files(rig_dir: Path) -> list[str]:
     """Return workspace-relative modified or untracked paths via one fast git status call."""
-    from stigmerig.cli_dispatch import _git_output_lines
+    import subprocess
     from stigmerig.db_helpers import _GIT_ENV_STRIP
+    from stigmerig.safe_io import is_sentinel_guarded_path
 
     ws_root = rig_dir.parent.resolve()
     if not (ws_root / ".git").exists():
         return []
     clean_env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
-    lines = _git_output_lines(ws_root, clean_env, "status", "--porcelain=v1", "--untracked-files=normal")
-    if lines is None:
+    try:
+        proc = subprocess.run(
+            ["git", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+            cwd=str(ws_root), env=clean_env, capture_output=True, text=False, timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
         return []
     out: list[str] = []
-    for raw in lines:
+    for raw in proc.stdout.split(b"\x00"):
         if len(raw) < 4:
             continue
-        path_part = raw[3:].strip()
-        if " -> " in path_part:
-            path_part = path_part.split(" -> ", 1)[1].strip()
-        norm = path_part.strip('"').replace("\\", "/").lstrip("/")
+        norm = raw[3:].decode("utf-8", errors="replace").replace("\\", "/").lstrip("/")
         if not norm or norm in (".stigmerig", ".worktrees") or norm.startswith((".stigmerig/", ".worktrees/")) or norm.endswith((".db-wal", ".db-shm")):
+            continue
+        if is_sentinel_guarded_path(norm, ws_root):
             continue
         out.append(norm)
     return list(dict.fromkeys(out))
@@ -1661,7 +1672,9 @@ def _format_refocus_next_action(buckets: dict[str, list[dict[str, Any]]]) -> str
     return "Queue idle; inspect uncommitted diff or create a scoped task"
 
 
-def _query_active_tasks_ro(raw_rig: Path, team_filter: Optional[str]) -> tuple[Path, list[dict[str, Any]]]:
+def _query_active_tasks_ro(
+    raw_rig: Path, team_filter: Optional[str], *, allow_personal: bool = False
+) -> tuple[Path, list[dict[str, Any]]]:
     """Read active tasks using one read-only SQLite connection without importing stigmerig.db."""
     import sqlite3
     from stigmerig.db_helpers import _has_rig_reparse_link, _is_reparse_link, open_sqlite_readonly, validate_team_slug
@@ -1676,7 +1689,7 @@ def _query_active_tasks_ro(raw_rig: Path, team_filter: Optional[str]) -> tuple[P
         raise PermissionError(f"Refusing symlink or junction database: {audit_db}")
     missing = [name for name, path in (("queue.db", queue_db), ("audit.db", audit_db)) if not path.is_file()]
     if missing:
-        raise FileNotFoundError(f"Uninitialized StigmeRig directory {rig_dir} (missing {', '.join(missing)}); run 'stigmerig init'")
+        raise FileNotFoundError(f"Uninitialized StigmeRig directory {rig_dir} (missing {', '.join(missing)}); Fix: run 'stigmerig init'")
     norm_team = validate_team_slug(team_filter) if team_filter is not None else None
     query = "SELECT * FROM tasks WHERE status NOT IN ('done', 'cancelled', 'canceled', 'archived')"
     params: list[Any] = []
@@ -1693,7 +1706,10 @@ def _query_active_tasks_ro(raw_rig: Path, team_filter: Optional[str]) -> tuple[P
             elif norm_team != "default":
                 return rig_dir, []
         query += " ORDER BY priority ASC, created_at ASC, id ASC"
-        return rig_dir, [dict(row) for row in conn.execute(query, params).fetchall()]
+        rows = [dict(row) for row in conn.execute(query, params).fetchall()]
+        if not allow_personal:
+            rows = [r for r in rows if not _is_private_scope_task_row(r.get("team"), r.get("tags"))]
+        return rig_dir, rows
     finally:
         conn.close()
 
@@ -1737,12 +1753,15 @@ def _render_refocus(args: argparse.Namespace, rig_dir: Path, active_tasks: list[
     from stigmerig.db_helpers import query_resource_meter_ro
     from stigmerig.plan import check_active_plans_wip
 
+    from stigmerig.safe_io import redact_sentinel_text_in_repo
+
+    repo_root = rig_dir.resolve().parent
     buckets, ordered = _collect_refocus_buckets_from_tasks(active_tasks)
     compact_tasks = [
         {
             "id": t["id"],
             "status": t["status"],
-            "title": t.get("title", ""),
+            "title": redact_sentinel_text_in_repo(str(t.get("title", "")), repo_root),
             "parent_id": t.get("parent_id"),
             "claimed_by": t.get("claimed_by"),
             "lease_until": t.get("lease_until"),
@@ -1785,15 +1804,10 @@ def _has_sentinel_segment(value: str) -> bool:
     return False
 
 
-def _redact_sentinel_text(text: str) -> str:
-    out: list[str] = []
-    for tok in text.split():
-        trimmed = tok.strip(",;:()[]{}\"'")
-        if trimmed and _has_sentinel_segment(trimmed):
-            out.append(tok.replace(trimmed, "[REDACTED_SENTINEL_PATH]"))
-        else:
-            out.append(tok)
-    return " ".join(out)
+def _redact_sentinel_text(text: str, repo_root: Optional[Path] = None) -> str:
+    from stigmerig.safe_io import redact_sentinel_text_in_repo
+
+    return redact_sentinel_text_in_repo(text, repo_root)
 
 
 def _is_private_scope_task_row(team: Optional[str], tags: Optional[str]) -> bool:
@@ -1831,7 +1845,10 @@ def _load_refocus_claimed_paths(rig_dir: Path, task_id: str) -> list[str]:
         return []
     if not isinstance(items, list):
         return []
-    return ["[REDACTED_SENTINEL_PATH]" if _has_sentinel_segment(str(p)) else str(p) for p in items]
+    from stigmerig.safe_io import is_sentinel_guarded_path
+
+    repo_root = rig_dir.resolve().parent
+    return ["[REDACTED_SENTINEL_PATH]" if is_sentinel_guarded_path(str(p), repo_root) else str(p) for p in items]
 
 
 def _load_refocus_active_traps(rig_dir: Path) -> list[dict[str, str]]:
@@ -1920,8 +1937,9 @@ def _run_refocus_task_packet(args: argparse.Namespace, rig_dir: Path, task_id: s
     if not getattr(args, "allow_personal", False) and _is_private_scope_task_row(row["team"], row["tags"]):
         print("Refusing personal-queue task without --allow-personal (airgap policy).", file=sys.stderr)
         return 1
+    repo_root = rig_dir.resolve().parent
     packet: dict[str, Any] = {
-        "task": {"id": row["id"], "title": _redact_sentinel_text(str(row["title"] or "")), "status": row["status"], "claimed_by": row["claimed_by"], "parent_id": row["parent_id"]},
+        "task": {"id": row["id"], "title": _redact_sentinel_text(str(row["title"] or ""), repo_root), "status": row["status"], "claimed_by": row["claimed_by"], "parent_id": row["parent_id"]},
         "claimed_paths": _load_refocus_claimed_paths(rig_dir, str(row["id"])),
         "active_traps": _load_refocus_active_traps(rig_dir),
         "last_audit_hash": _load_refocus_last_audit_hash(rig_dir, str(row["id"])),
@@ -1940,7 +1958,9 @@ def _run_refocus_stateless_cli(args: argparse.Namespace) -> int:
         task_id = getattr(args, "task", None)
         if task_id:
             return _run_refocus_task_packet(args, target_rig, str(task_id))
-        rig_dir, active_tasks = _query_active_tasks_ro(target_rig, getattr(args, "team", None))
+        rig_dir, active_tasks = _query_active_tasks_ro(
+            target_rig, getattr(args, "team", None), allow_personal=bool(getattr(args, "allow_personal", False))
+        )
         return _render_refocus(args, rig_dir, active_tasks)
     except Exception as exc:
         if not _is_expected_cli_error(exc):
@@ -1955,7 +1975,12 @@ def _run_refocus_cli(args: argparse.Namespace, rig: Any) -> int:
     if task_id:
         return _run_refocus_task_packet(args, rig.rig_dir, str(task_id))
     team_filter = getattr(args, "team", None)
-    active_tasks = rig.list_tasks(active_only=True, team=team_filter) if team_filter is not None else rig.list_tasks(active_only=True)
+    allow_pers = bool(getattr(args, "allow_personal", False))
+    active_tasks = (
+        rig.list_tasks(active_only=True, team=team_filter, allow_personal=allow_pers)
+        if team_filter is not None
+        else rig.list_tasks(active_only=True, allow_personal=allow_pers)
+    )
     return _render_refocus(args, rig.rig_dir, active_tasks)
 
 
@@ -2029,6 +2054,11 @@ def _handle_task_review_and_approve(args: Any, rig: Any) -> int:
     merged_touched = list(dict.fromkeys([*(getattr(args, "touched_paths", None) or ()), *_detect_git_touched_paths(rig.rig_dir, args.id)]))
     receipt = build_closure_receipt_from_args(args, rig.rig_dir)
     if args.subcommand == "review":
+        from stigmerig.safe_io import is_sentinel_guarded_path, redact_sentinel_text_in_repo
+
+        repo_root = rig.rig_dir.resolve().parent
+        safe_summary = redact_sentinel_text_in_repo(str(args.summary or ""), repo_root)
+        safe_touched = ["[REDACTED_SENTINEL_PATH]" if is_sentinel_guarded_path(p, repo_root) else p for p in merged_touched]
         review_diff_metrics = _resolve_review_diff_metrics(args, rig.rig_dir)
         waiver_arg = (
             {"target": args.health_waiver, "reason": args.waiver_reason, "payback_title": args.waiver_payback}
@@ -2036,16 +2066,17 @@ def _handle_task_review_and_approve(args: Any, rig: Any) -> int:
             else None
         )
         ok, msg = rig.submit_for_review(
-            task_id=args.id, agent=args.agent, summary=args.summary, verification_cmd=args.verification_cmd,
+            task_id=args.id, agent=args.agent, summary=safe_summary, verification_cmd=args.verification_cmd,
             diffstat=args.diffstat, evidence_paths=args.evidence, model_id=args.model,
-            diff_metrics=review_diff_metrics, touched_paths=merged_touched or None,
+            diff_metrics=review_diff_metrics, touched_paths=safe_touched or None,
             check_code_health=bool(getattr(args, "check_code_health", False)), health_waiver=waiver_arg,
             receipt=receipt,
         )
         if not ok:
             print(f"[ERROR] Failed to submit task {args.id} for review: {msg}", file=sys.stderr)
             return 1
-        payload_out = _build_review_success_payload(args, rig, msg, review_diff_metrics, merged_touched)
+        args.summary = safe_summary
+        payload_out = _build_review_success_payload(args, rig, msg, review_diff_metrics, safe_touched)
         if usage_rec := record_usage_from_args(rig, args, "review", args.agent):
             payload_out["usage_recorded"] = usage_rec
         print(json.dumps(payload_out, indent=2))
@@ -2104,7 +2135,7 @@ def _require_initialized_dbs(args: Any, rig: Any) -> None:
     if args.command == "telemetry" and getattr(args, "subcommand", None) == "bundle":
         return
     if missing_dbs := [n for n, p in (("queue.db", rig.queue_db_path), ("audit.db", rig.audit_db_path)) if not p.is_file()]:
-        raise FileNotFoundError(f"Uninitialized StigmeRig directory {rig.rig_dir} (missing {', '.join(missing_dbs)}); run 'stigmerig init'")
+        raise FileNotFoundError(f"Uninitialized StigmeRig directory {rig.rig_dir} (missing {', '.join(missing_dbs)}); Fix: run 'stigmerig init'")
 
 
 def _handle_cli_exception(exc: Exception, args: Any, rig: Optional[Any]) -> int:

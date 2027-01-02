@@ -113,10 +113,19 @@ fn percent_decode_once(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn trim_trailing_dots(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed == "." || trimmed == ".." {
+        trimmed
+    } else {
+        trimmed.trim_end_matches('.')
+    }
+}
+
 fn has_sensitive_segment(norm_path: &str) -> bool {
     let lower = norm_path.to_ascii_lowercase();
     for raw_seg in lower.replace(['\\', '\0'], "/").split('/') {
-        let seg = raw_seg.trim().trim_end_matches('.');
+        let seg = trim_trailing_dots(raw_seg);
         if matches!(seg, "restricted" | "personal" | "do_not_read_unless_requested.md") {
             return true;
         }
@@ -278,10 +287,41 @@ fn is_test_lock_path(segs: &[&str]) -> bool {
         .any(|w| matches!(w, ["crates", _, "tests"]))
 }
 
+/// Classified hook tool category using case-insensitive matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookToolKind {
+    Write,
+    Read,
+    Shell,
+    Unknown,
+}
+
+/// Classify an agent hook tool name case-insensitively.
+#[must_use]
+pub fn classify_hook_tool_kind(name: &str) -> HookToolKind {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "edit"
+        | "write"
+        | "multiedit"
+        | "notebookedit"
+        | "edit_file"
+        | "write_file"
+        | "write_to_file"
+        | "replace_file_content"
+        | "strreplace"
+        | "applypatch" => HookToolKind::Write,
+        "read" | "read_file" | "view_file" | "view_file_outline" | "view_code_item" | "cat" => {
+            HookToolKind::Read
+        }
+        "bash" | "shell" | "run_command" | "terminal" | "execute_command" => HookToolKind::Shell,
+        _ => HookToolKind::Unknown,
+    }
+}
+
 fn normalize_segments(lower_folded: &str) -> Vec<&str> {
     lower_folded
         .split('/')
-        .map(|s| s.trim().trim_end_matches('.'))
+        .map(trim_trailing_dots)
         .filter(|s| !s.is_empty() && *s != ".")
         .collect()
 }
@@ -409,7 +449,119 @@ fn shell_has_mutation(command: &str) -> bool {
     false
 }
 
-/// Check whether a shell command mutates any protected path token.
+/// Classify a read-tool path against NUL, structural prefix, traversal, and sentinel rules.
+#[must_use]
+pub fn classify_read_path(raw_path: &str) -> Option<ProtectedMatch> {
+    let decoded = decode_percent_fixed_point(raw_path, 8);
+    if raw_path.contains('\0') || decoded.contains('\0') {
+        return Some(ProtectedMatch {
+            code: "HOOK_NUL_BYTE",
+            reason: "path contains NUL byte",
+            is_sentinel: false,
+        });
+    }
+    let raw_folded = fold_separators(raw_path);
+    let dec_folded = fold_separators(&decoded);
+    if let Some(hit) = check_structural_prefix(&raw_folded)
+        .or_else(|| check_structural_prefix(&dec_folded))
+    {
+        return Some(hit);
+    }
+    let lower = dec_folded.to_lowercase();
+    let segs = normalize_segments(&lower);
+    if segs
+        .iter()
+        .any(|s| matches!(*s, "restricted" | "personal" | "do_not_read_unless_requested.md"))
+    {
+        return Some(ProtectedMatch {
+            code: "HOOK_SENTINEL_PATH",
+            reason: "[REDACTED_SENTINEL_PATH]",
+            is_sentinel: true,
+        });
+    }
+    if segs.contains(&"..") {
+        return Some(ProtectedMatch {
+            code: "HOOK_PATH_TRAVERSAL",
+            reason: "path traversal ('..') segment is blocked",
+            is_sentinel: false,
+        });
+    }
+    None
+}
+
+fn strip_quotes(tok: &str) -> &str {
+    tok.trim_matches(|c| c == '"' || c == '\'')
+}
+
+fn is_catastrophic_rm_target(target: &str) -> bool {
+    let folded = fold_separators(strip_quotes(target)).to_ascii_lowercase();
+    matches!(folded.as_str(), "/" | "/*" | "~" | "~/" | "$home" | "${home}" | "c:/" | "c:/*")
+}
+
+fn segment_is_catastrophic_rm(tokens: &[&str]) -> bool {
+    let Some(first) = tokens.first().map(|t| strip_quotes(t).to_ascii_lowercase()) else {
+        return false;
+    };
+    if first != "rm" {
+        return false;
+    }
+    let (mut has_r, mut has_f) = (false, false);
+    for &raw in tokens.iter().skip(1) {
+        let tok = strip_quotes(raw);
+        if tok.starts_with("--") {
+            let low = tok.to_ascii_lowercase();
+            has_r |= low == "--recursive";
+            has_f |= low == "--force";
+        } else if tok.starts_with('-') && tok.len() > 1 {
+            let low = tok.to_ascii_lowercase();
+            has_r |= low.contains('r');
+            has_f |= low.contains('f');
+        } else if has_r && has_f && is_catastrophic_rm_target(tok) {
+            return true;
+        }
+    }
+    false
+}
+
+fn segment_is_force_push(tokens: &[&str]) -> bool {
+    let is_git_push = tokens
+        .first()
+        .is_some_and(|t| strip_quotes(t).eq_ignore_ascii_case("git"))
+        && tokens
+            .get(1)
+            .is_some_and(|t| strip_quotes(t).eq_ignore_ascii_case("push"));
+    if !is_git_push {
+        return false;
+    }
+    tokens.iter().skip(2).any(|raw| {
+        let tok = strip_quotes(raw);
+        tok == "-f" || tok == "--force" || tok.starts_with("--force-with-lease")
+    })
+}
+
+fn classify_catastrophic_shell(decoded: &str) -> Option<ProtectedMatch> {
+    let normalized = decoded.replace("&&", ";").replace("||", ";").replace(['|', '\n'], ";");
+    for seg in normalized.split(';') {
+        let tokens: Vec<&str> = seg.split_whitespace().collect();
+        if segment_is_catastrophic_rm(&tokens) {
+            return Some(ProtectedMatch {
+                code: "HOOK_DESTRUCTIVE_SHELL",
+                reason: "destructive recursive rm targeting root/home is blocked",
+                is_sentinel: false,
+            });
+        }
+        if segment_is_force_push(&tokens) {
+            return Some(ProtectedMatch {
+                code: "HOOK_DESTRUCTIVE_SHELL",
+                reason: "force git push is blocked by pre-tool guard",
+                is_sentinel: false,
+            });
+        }
+    }
+    None
+}
+
+/// Check whether a shell command contains NUL bytes, catastrophic ops, or mutates protected paths.
 #[must_use]
 pub fn classify_shell_command(
     command: &str,
@@ -419,6 +571,16 @@ pub fn classify_shell_command(
     extra_globs: &[String],
 ) -> Option<ProtectedMatch> {
     let decoded = decode_percent_fixed_point(command, 8);
+    if command.contains('\0') || decoded.contains('\0') {
+        return Some(ProtectedMatch {
+            code: "HOOK_NUL_BYTE",
+            reason: "shell command contains NUL byte",
+            is_sentinel: false,
+        });
+    }
+    if let Some(hit) = classify_catastrophic_shell(&decoded) {
+        return Some(hit);
+    }
     if !shell_has_mutation(&decoded) {
         return None;
     }

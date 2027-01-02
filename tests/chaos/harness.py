@@ -119,10 +119,20 @@ def send_mcp_rpc(
     env_overrides: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Send newline-delimited JSON-RPC 2.0 requests to stdio MCP server."""
-    cmd = [sys.executable, "-m", "stigmerig", "--rig-dir", str(rig_dir), "mcp"]
+    cmd = [
+        sys.executable,
+        "-m",
+        "stigmerig",
+        "--rig-dir",
+        str(rig_dir),
+        "mcp",
+        "--root",
+        str(rig_dir.parent),
+    ]
     payload = "".join(json.dumps(req) + "\n" for req in requests)
     proc = subprocess.run(
         cmd,
+        cwd=str(rig_dir.parent),
         input=payload,
         capture_output=True,
         text=True,

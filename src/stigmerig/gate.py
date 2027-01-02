@@ -88,25 +88,44 @@ def _resolve_git_rel_prefix(ws_root: Path) -> Optional[str]:
     return "" if rel == "." else rel
 
 
+def _run_git_z_paths(ws_root: Path, *git_args: str) -> Optional[List[str]]:
+    """Run a git command emitting NUL-delimited raw bytes and decode UTF-8 paths."""
+    clean_env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
+    try:
+        proc = subprocess.run(
+            ["git", "-c", "core.fsmonitor=false", *git_args],
+            cwd=str(ws_root), env=clean_env, capture_output=True, text=False, timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    raw_out = proc.stdout or b""
+    if isinstance(raw_out, (bytes, bytearray)):
+        return [part.decode("utf-8", errors="replace") for part in raw_out.split(b"\x00") if part]
+    return [part for part in str(raw_out).split("\x00") if part]
+
+
 def _collect_mode_paths(ws_root: Path, mode: str) -> Optional[List[str]]:
     """Collect relative POSIX file paths for changed/staged modes, or None on git failure."""
     rel_prefix = _resolve_git_rel_prefix(ws_root)
     if rel_prefix is None:
         return []
     if mode == "staged":
-        lines = _run_git_lines(ws_root, "diff", "--no-ext-diff", "--cached", "--name-only", "--diff-filter=ACMR", "--", ".", *_GIT_EXCLUDES)
+        lines = _run_git_z_paths(ws_root, "diff", "--no-ext-diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR", "--", ".", *_GIT_EXCLUDES)
         return None if lines is None else _normalize_git_paths(lines, rel_prefix)
     clean_env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
     try:
         proc = subprocess.run(
             ["git", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "-uall", "--", ".", *_GIT_EXCLUDES],
-            cwd=str(ws_root), env=clean_env, capture_output=True, text=True, timeout=5, check=False,
+            cwd=str(ws_root), env=clean_env, capture_output=True, text=False, timeout=5, check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None
     if proc.returncode != 0:
         return None
-    return _normalize_git_paths(_parse_porcelain_z(proc.stdout), rel_prefix)
+    raw_text = proc.stdout.decode("utf-8", errors="replace") if isinstance(proc.stdout, (bytes, bytearray)) else str(proc.stdout or "")
+    return _normalize_git_paths(_parse_porcelain_z(raw_text), rel_prefix)
 
 
 def _parse_porcelain_z(stdout: str) -> List[str]:
@@ -129,11 +148,24 @@ def _parse_porcelain_z(stdout: str) -> List[str]:
 
 
 def _is_link_or_sentinel(fpath: Path, ws_root: Path, pruned: set[str], sentinels: set[str]) -> bool:
-    """Reject symlinks/junctions, pruned directory parts, or sentinel-contained paths."""
+    """Reject symlinks/junctions (leaf or ancestor), pruned directory parts, or sentinel-contained paths."""
     from stigmerig.leaks import _has_ancestor_sentinel, _path_in_pruned_parts
     from stigmerig.safe_io import is_reparse_or_junction
 
-    if is_reparse_or_junction(fpath) or not fpath.is_file():
+    ws_res = ws_root.resolve()
+    if is_reparse_or_junction(fpath):
+        return True
+    for anc in fpath.parents:
+        if anc == ws_root or anc == ws_res:
+            break
+        if is_reparse_or_junction(anc):
+            return True
+    if not fpath.is_file():
+        return True
+    try:
+        if not fpath.resolve().is_relative_to(ws_res):
+            return True
+    except OSError:
         return True
     if _path_in_pruned_parts(fpath, ws_root, pruned):
         return True
@@ -359,7 +391,7 @@ def _resolve_locked_paths(ws_root: Path, rel_paths: Sequence[str], cfg: Mapping[
     cands = sorted(set(canon_cands))
     if not cands or cfg.get("test_lock_mode", "all") != "existing_only" or not (ws_root / ".git").exists():
         return cands
-    ls_lines = _run_git_lines(ws_root, "ls-tree", "-r", "--name-only", "HEAD")
+    ls_lines = _run_git_z_paths(ws_root, "ls-tree", "-r", "-z", "--name-only", "HEAD")
     if ls_lines is None:
         return cands if _git_head_exists_or_error(ws_root) else []
     existing = {ln.strip().replace("\\", "/").lstrip("/") for ln in ls_lines if ln.strip()}
@@ -520,6 +552,39 @@ def _record_collateral_audit(
         return
 
 
+def _resolve_sole_working_task_id(resolved_rig: Path) -> Optional[str]:
+    """Return the task ID when exactly one working task has non-empty claimed_paths_json."""
+    import sqlite3
+
+    qdb = resolved_rig / "queue.db"
+    if not qdb.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{qdb}?mode=ro", uri=True, timeout=2.0)
+    except sqlite3.Error:
+        return None
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+        if "claimed_paths_json" not in cols:
+            return None
+        rows = conn.execute(
+            "SELECT id, claimed_paths_json FROM tasks WHERE status = 'working' AND claimed_paths_json IS NOT NULL"
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    matches: List[str] = []
+    for tid, raw_json in rows:
+        try:
+            parsed = json.loads(raw_json)
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if isinstance(parsed, list) and any(str(p).strip() for p in parsed):
+            matches.append(str(tid))
+    return matches[0] if len(matches) == 1 else None
+
+
 def _check_collateral_edits(
     ws_root: Path,
     resolved_rig: Path,
@@ -529,9 +594,12 @@ def _check_collateral_edits(
     texts: Optional[Mapping[str, str]] = None,
 ) -> List[Dict[str, Any]]:
     """Warn non-blockingly on unrequested exported-symbol edits in high-fan-in .py files."""
-    if not task_id or not rel_paths or not (ws_root / ".git").exists():
+    if not rel_paths or not (ws_root / ".git").exists():
         return []
-    claimed = _read_task_claimed_paths(resolved_rig, task_id)
+    effective_tid = task_id or _resolve_sole_working_task_id(resolved_rig)
+    if not effective_tid:
+        return []
+    claimed = _read_task_claimed_paths(resolved_rig, effective_tid)
     unclaimed_py = _collect_unclaimed_py_paths(rel_paths, claimed) if claimed else []
     if not unclaimed_py:
         return []
@@ -564,7 +632,7 @@ def _check_collateral_edits(
                 "message": f"Unrequested edit to exported symbol '{sym}' in high-fan-in module '{rel}' (fan_in={fan_in})",
             })
     if warnings:
-        _record_collateral_audit(resolved_rig, task_id, warnings)
+        _record_collateral_audit(resolved_rig, effective_tid, warnings)
     return warnings
 
 
@@ -905,7 +973,7 @@ def run_gate(
     friction_matches = _check_high_friction(rel_paths, cfg, task)
     collateral_warns = (
         _check_collateral_edits(ws_root, resolved_rig, rel_paths, cfg, task_id, texts)
-        if mode != "full" and task_id
+        if mode != "full"
         else []
     )
     report = _build_gate_report(

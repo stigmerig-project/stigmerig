@@ -320,8 +320,11 @@ def _h_plan_advance(arguments: Mapping[str, Any], rig: Any, resolved_rig: Path, 
 
 
 def _h_audit_log(arguments: Mapping[str, Any], rig: Any, _resolved_rig: Path, _session_id: str) -> tuple[int, str]:
+    action = str(arguments.get("action") or "")
+    if action.strip().lower().startswith("hook_"):
+        return 1, "Error: reserved audit action prefix 'hook_' cannot be logged manually"
     entry_hash = rig.log_audit(
-        task_id=arguments["task"], action=arguments["action"], agent=arguments["agent"],
+        task_id=arguments["task"], action=action, agent=arguments["agent"],
         verification_status=arguments["status"], payload=arguments.get("payload") or "",
     )
     return 0, f"Logged audit entry: {entry_hash}"

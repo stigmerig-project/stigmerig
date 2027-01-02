@@ -31,6 +31,14 @@ pub enum Command {
     HookPreTool(HookPreToolArgs),
 }
 
+/// Visibility scope for private `personal`-queue tasks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PersonalScope {
+    #[default]
+    Exclude,
+    Include,
+}
+
 /// Flags for `task list`.
 #[derive(Default)]
 pub struct TaskListArgs {
@@ -40,6 +48,7 @@ pub struct TaskListArgs {
     pub all: bool,
     pub json: bool,
     pub compact: bool,
+    pub personal_scope: PersonalScope,
 }
 
 /// Flags for `task claim`.
@@ -246,6 +255,7 @@ fn parse_task_list(mut it: std::vec::IntoIter<String>) -> Result<Command, String
             "--all" => opts.all = true,
             "--json" | "--raw" => opts.json = true,
             "--compact" => opts.compact = true,
+            "--allow-personal" => opts.personal_scope = PersonalScope::Include,
             _ => {}
         }
     }

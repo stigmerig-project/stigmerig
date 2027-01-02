@@ -253,7 +253,7 @@ def _add_promote_and_dismiss_parsers(traps_sub: Any) -> None:
     ))
     _add_specs(traps_sub.add_parser("dismiss", help="Dismiss a candidate or active trap invariant"), (
         (("--id", "--trap-id"), {"dest": "id", "required": True, "help": "Trap ID to dismiss"}),
-        (("--reason",), {"default": "Operator dismissed", "help": "Dismissal rationale"}),
+        (("--reason",), {"default": None, "help": "Non-empty dismissal rationale (required)"}),
         (("--registry",), {"default": None, "help": "Path to trap registry JSON"}),
         (("--json",), {"action": "store_true", "help": "Emit structured JSON dismissal result"}),
     ))
@@ -459,11 +459,11 @@ def _collect_git_staged_paths(ws_root: Optional[Path]) -> List[str]:
     git_root = Path(top_proc.stdout.strip()).resolve()
     try:
         diff_proc = subprocess.run(
-            ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR"],
+            ["git", "diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"],
             cwd=str(git_root),
             env=clean_env,
             capture_output=True,
-            text=True,
+            text=False,
             timeout=5,
             check=False,
         )
@@ -472,8 +472,10 @@ def _collect_git_staged_paths(ws_root: Optional[Path]) -> List[str]:
     if diff_proc.returncode != 0:
         return []
     staged: List[str] = []
-    for raw in diff_proc.stdout.splitlines():
-        rel = raw.strip().replace("\\", "/")
+    for raw_bytes in diff_proc.stdout.split(b"\x00"):
+        if not raw_bytes:
+            continue
+        rel = raw_bytes.decode("utf-8", errors="replace").strip().replace("\\", "/")
         if not rel:
             continue
         cand = git_root / rel
@@ -881,7 +883,11 @@ def _run_promote_cli(args: argparse.Namespace, reg_path: Path) -> int:
 
 
 def _run_dismiss_cli(args: argparse.Namespace, reg_path: Path) -> int:
-    ok = _traps_mod().dismiss_trap(trap_id=args.id, reason=args.reason, registry_path=reg_path)
+    reason = str(args.reason or "").strip()
+    if not reason:
+        print("[ERROR] traps dismiss requires a non-empty --reason", file=sys.stderr)
+        return 1
+    ok = _traps_mod().dismiss_trap(trap_id=args.id, reason=reason, registry_path=reg_path)
     if not ok:
         print(f"[ERROR] Trap {args.id} not found in {reg_path}", file=sys.stderr)
         return 1

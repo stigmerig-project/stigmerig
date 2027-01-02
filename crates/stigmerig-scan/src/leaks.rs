@@ -84,6 +84,25 @@ pub struct LeakFinding {
     pub source: Option<String>,
 }
 
+/// Structured warning emitted by `secrets scan --json` matching Python `leaks.py`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LeakWarning {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub path: String,
+    pub message: String,
+}
+
+impl LeakWarning {
+    fn new(kind: &str, path: &str, message: &str) -> Self {
+        Self {
+            kind: kind.to_string(),
+            path: path.to_string(),
+            message: message.to_string(),
+        }
+    }
+}
+
 /// Report emitted by `secrets scan --json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeaksScanReport {
@@ -94,7 +113,7 @@ pub struct LeaksScanReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_files: Option<usize>,
     pub findings: Vec<LeakFinding>,
-    pub warnings: Vec<String>,
+    pub warnings: Vec<LeakWarning>,
 }
 
 /// Compute Shannon entropy (bits/character) of `text`.
@@ -232,19 +251,35 @@ fn scan_content_with_compiled(
     findings
 }
 
-fn resolve_explicit_target(root: &Path, p: &Path, warnings: &mut Vec<String>) -> Option<PathBuf> {
+fn resolve_explicit_target(root: &Path, p: &Path, warnings: &mut Vec<LeakWarning>) -> Option<PathBuf> {
     let raw_str = p.to_string_lossy();
+    let trimmed = raw_str.trim().replace('\\', "/");
+    if trimmed == "." || trimmed == "./" {
+        return Some(root.to_path_buf());
+    }
     let Ok(parts) = validate_relative_path(&raw_str) else {
-        warnings.push("skipped unsafe path: [REDACTED_SENTINEL_PATH]".to_string());
+        warnings.push(LeakWarning::new(
+            "unsafe_path",
+            "[REDACTED_SENTINEL_PATH]",
+            "Rejected unsafe or sentinel path.",
+        ));
         return None;
     };
     if has_sentinel_segment(&parts) {
-        warnings.push("skipped sentinel path: [REDACTED_SENTINEL_PATH]".to_string());
+        warnings.push(LeakWarning::new(
+            "sentinel_path",
+            "[REDACTED_SENTINEL_PATH]",
+            "Rejected sentinel path.",
+        ));
         return None;
     }
     let full = parts.iter().fold(root.to_path_buf(), |acc, seg| acc.join(seg));
     if !full.starts_with(root) {
-        warnings.push("skipped out-of-root path: [REDACTED_SENTINEL_PATH]".to_string());
+        warnings.push(LeakWarning::new(
+            "unsafe_path",
+            "[REDACTED_SENTINEL_PATH]",
+            "Rejected out-of-root path.",
+        ));
         return None;
     }
     Some(full)
@@ -254,7 +289,7 @@ fn collect_explicit_entries(
     root: &Path,
     raw_paths: &[PathBuf],
     opts: &LeaksScanOptions,
-) -> (Vec<SafeEntry>, Vec<String>) {
+) -> (Vec<SafeEntry>, Vec<LeakWarning>) {
     let mut warnings = Vec::new();
     let mut entries = Vec::new();
     let walk_opts = WalkOptions {
@@ -277,7 +312,11 @@ fn collect_explicit_entries(
                     }
                 }
             }
-            Err(err) => warnings.push(format!("skipped unsafe path: {err}")),
+            Err(err) => warnings.push(LeakWarning::new(
+                "sentinel_path",
+                "[REDACTED_SENTINEL_PATH]",
+                &format!("Rejected unsafe or sentinel path: {err}"),
+            )),
         }
     }
     entries.sort_by(|a, b| a.rel_posix.cmp(&b.rel_posix));
@@ -288,7 +327,7 @@ fn collect_explicit_entries(
 fn collect_target_entries(
     root: &Path,
     opts: &LeaksScanOptions,
-) -> Result<(Vec<SafeEntry>, Vec<String>, bool), ScanError> {
+) -> Result<(Vec<SafeEntry>, Vec<LeakWarning>, bool), ScanError> {
     if let Some(ref raw_paths) = opts.paths {
         let (entries, warnings) = collect_explicit_entries(root, raw_paths, opts);
         return Ok((entries, warnings, false));

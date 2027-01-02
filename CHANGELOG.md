@@ -3,6 +3,21 @@
 All notable public changes to StigmeRig are documented in this file.
 This project uses Semantic Versioning and keeps zero runtime dependencies (`dependencies = []`).
 
+## [1.2.1] - 2027-01-01
+
+### Security
+
+- **Fail-Closed `hook pre-tool` Parity (`security.rs`, `hook.rs`, `hook_guard.py`):** Preserved `..` segments during normalization. Enforced canonical root containment and ancestor reparse checks before `canonicalize`. Normalized tool names case-insensitively and blocked read tools on sentinel paths. Added tokenized catastrophic shell checks. Denied missing or non-string `tool_name` and NUL bytes. Applied `solo` warn vs `team`/`enterprise` deny for unknown tools. Logged synchronous `HOOK-GUARD` WORM denials on every exit `2` path.
+- **Default Personal Airgap Exclusion (`db_tasks.py`, `db.py`, `queries.rs`, `args.rs`, `commands.rs`, `cli.py`, `cli_dispatch.py`):** Excluded `personal` team and tag tasks by default. Covered `task list`, `task get`, `task claim --next`, `refocus`, `refocus --task`, and stdio MCP with uniform not-found responses. Added keyword-only `allow_personal: bool = False` on `StigmeRigDB.fail_task`.
+- **Sentinel Ancestor Redaction & Secrets Scan (`safe_io.py`, `ui_actions.py`, `leaks.py`, `leaks.rs`):** Enforced ancestor sentinel checks in `refocus`, `task review`, `ui_actions.py` projections, and `task done --evidence`. Pruned sentinel subfolders during `secrets scan --paths .` instead of rejecting `.` and aligned Rust warnings to `{type, path, message}` objects.
+- **Governance Hardening (`cli_dispatch.py`, `rules.py`, `mcp_inproc.py`, `db_tasks.py`, `traps_cli.py`):** Required all four gate-receipt booleans to be `true`. Rejected `source=cache` and stale `head_sha` external receipts. Blocked reserved `hook_*` actions in manual CLI and MCP `audit log`. Required SHA-256 evidence for `security`-tagged tasks on `team`/`enterprise` profiles. Required a non-empty `--reason` on `traps dismiss`.
+
+### Fixed
+
+- **Windows Junction & Unicode Staged Scans (`gate.py`, `gate.rs`, `traps_cli.py`, `cli.py`, `cli_dispatch.py`):** Replaced leaf-only reparse checks with ancestor reparse checks. Switched staged diffs to raw-byte NUL-delimited parsing (`-z`). Auto-bound `collateral_edit_warn` to the sole `working` task across both engines.
+- **Rust CLI Parity & Worktree Telemetry (`commands.rs`, `models.rs`, `queries.rs`, `doctor.py`, `gitops.py`):** Expanded Rust `guide --json` to 24 topics and exposed `claimed_paths_json` in `task get`. Normalized claim path slashes to POSIX `/`. Wired `task_scope_drift` into native text `task review`. Listed `hook` in top-level `--help`. Added `Fix:` hints on CWD drift and stateless subcommands (`version`, `policy`). Fixed prunable worktree classification and 3-tuple unpacking.
+- **Engine Router Self-Dispatch Guard (`engine_router.py`):** Added a recursion guard (`-m stigmerig` detection and `_STIGMERIG_ENGINE_DISPATCH=1`). Setting `STIGMERIG_BIN` to `python -m stigmerig` under `STIGMERIG_ENGINE=rust` now falls back to Python.
+
 ## [1.2.0] - 2026-12-31
 
 ### Added

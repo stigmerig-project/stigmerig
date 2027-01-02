@@ -55,7 +55,7 @@ impl TaskStatus {
     }
 }
 
-/// Full 16-column task record matching `queue.db` `tasks` table.
+/// Full 17-column task record matching `queue.db` `tasks` table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskRecord {
     pub id: String,
@@ -74,6 +74,7 @@ pub struct TaskRecord {
     pub archetype: Option<String>,
     pub team: String,
     pub rework_rounds: i64,
+    pub claimed_paths_json: Option<String>,
 }
 
 /// Compact 6-field task summary matching plain `stigmerig task list`.

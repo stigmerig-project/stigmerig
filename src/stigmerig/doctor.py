@@ -532,7 +532,7 @@ def _probe_orphan_worktrees_readonly(rig_dir: Path, q_probe: Dict[str, Any]) -> 
         from stigmerig.gitops import classify_orphan_worktrees
 
         active_ids = frozenset(q_probe.get("active_task_ids") or ())
-        return classify_orphan_worktrees(repo_root, active_ids)
+        return classify_orphan_worktrees(repo_root, active_ids, include_prunable=True)
     except (FileNotFoundError, OSError, ValueError, RuntimeError):
         return []
 
@@ -605,7 +605,11 @@ def _record_stale_dir(
 
     if is_symlink or cand.name == ".slots" or cand.name.upper() in active_upper:
         return
-    if _is_reparse_link(cand) or not cand.is_dir():
+    if _is_reparse_link(cand):
+        return
+    key = os.path.normcase(os.path.abspath(str(cand)))
+    if not cand.is_dir():
+        seen.setdefault(key, cand)
         return
     seen.setdefault(os.path.normcase(str(cand.resolve())), cand)
 
@@ -650,7 +654,7 @@ def _measure_stale_worktrees_telemetry(
     if not stale_dirs:
         return 0, 0.0
     deadline = time.perf_counter() + 0.15
-    total_bytes = sum(_dir_bytes_bounded(d, deadline) for d in stale_dirs)
+    total_bytes = sum(_dir_bytes_bounded(d, deadline) for d in stale_dirs if d.is_dir())
     return len(stale_dirs), round(total_bytes / (1024.0 * 1024.0), 3)
 
 

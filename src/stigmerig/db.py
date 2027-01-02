@@ -1018,6 +1018,8 @@ class StigmeRigDB(_DBSchemaMixin, _DBTasksMixin):
         agent: str,
         reason: str,
         receipt: Optional[ClosureReceipt] = None,
+        *,
+        allow_personal: bool = False,
     ) -> bool:
         """Mark task as blocked or failed."""
         self._validate_task_id(task_id)
@@ -1026,7 +1028,7 @@ class StigmeRigDB(_DBSchemaMixin, _DBTasksMixin):
             raise ValueError(header_err or "reason must be a non-empty printable string without control characters")
         self._ensure_queue_ready()
         self._ensure_audit_ready()
-        task = self.get_task(task_id)
+        task = self.get_task(task_id, allow_personal=True) if allow_personal else self.get_task(task_id)
         if not task:
             raise KeyError(f"Task '{task_id}' not found.")
         self._enforce_allowed_team(str(task.get("team") or "default"))

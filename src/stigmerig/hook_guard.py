@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import fnmatch
 import json
 import os
@@ -25,24 +26,33 @@ _SENTINEL_FILE_CF: str = "do_not_read_unless_requested.md"
 _BLOCKED_DIRS: frozenset[str] = frozenset({"restricted", "personal"})
 _RIG_CONFIG_FILES: frozenset[str] = frozenset({"rig.json", "policy.lock.json", "traps.json"})
 
-_FILE_WRITE_TOOLS: frozenset[str] = frozenset({
-    "Edit",
-    "Write",
-    "MultiEdit",
-    "NotebookEdit",
+_FILE_WRITE_TOOLS_CF: frozenset[str] = frozenset({
+    "edit",
+    "write",
+    "multiedit",
+    "notebookedit",
     "edit_file",
     "write_file",
     "write_to_file",
     "replace_file_content",
-    "StrReplace",
-    "ApplyPatch",
+    "strreplace",
+    "applypatch",
 })
 
-_SHELL_TOOLS: frozenset[str] = frozenset({
-    "Bash",
-    "Shell",
+_FILE_READ_TOOLS_CF: frozenset[str] = frozenset({
+    "read",
+    "read_file",
+    "view_file",
+    "view_file_outline",
+    "view_code_item",
+    "cat",
+})
+
+_SHELL_TOOLS_CF: frozenset[str] = frozenset({
+    "bash",
+    "shell",
     "run_command",
-    "Terminal",
+    "terminal",
     "execute_command",
 })
 
@@ -87,24 +97,52 @@ def _allow_payload(client: str, warnings: list[str]) -> dict[str, Any]:
     }
 
 
-def _log_denial_audit(rig: Any, client: str, code: str, target_label: str) -> None:
-    """Synchronously record a WORM audit row on hook denial when audit.db exists."""
+def _log_hook_audit(
+    rig: Any,
+    client: str,
+    action: str,
+    status: str,
+    code: str,
+    target_label: str,
+) -> bool:
+    """Synchronously record a WORM audit row; return False on write failure when audit.db exists."""
     if rig is None or not getattr(rig, "audit_db_path", None) or not rig.audit_db_path.is_file():
-        return
+        return True
     audit_payload = json.dumps({"code": code, "client": client, "target": target_label}, sort_keys=True)
     try:
         rig.log_audit(
             task_id="HOOK-GUARD",
-            action="hook_pretool_denied",
+            action=action,
             agent=f"hook/{client}",
-            verification_status="denied",
+            verification_status=status,
             payload=audit_payload,
         )
+        return True
     except (OSError, ValueError, sqlite3.Error):
-        return
+        return False
 
 
-def _read_hook_stdin(client: str) -> tuple[Optional[dict[str, Any]], Optional[tuple[str, str, str]]]:
+def _deny_and_log(
+    rig: Any,
+    client: str,
+    code: str,
+    reason: str,
+    fix: str,
+    target_label: str,
+) -> int:
+    if not _log_hook_audit(rig, client, "hook_pretool_denied", "denied", code, target_label):
+        _emit_json(_deny_payload(
+            client,
+            "HOOK_AUDIT_ERROR",
+            "Failed to persist hook denial audit row",
+            "Fix: repair audit.db permissions or integrity before retrying.",
+        ))
+        return 2
+    _emit_json(_deny_payload(client, code, reason, fix))
+    return 2
+
+
+def _read_hook_stdin() -> tuple[Optional[dict[str, Any]], Optional[tuple[str, str, str]]]:
     """Read up to 65537 bytes from stdin; return (payload, None) or (None, error_tuple)."""
     raw = sys.stdin.buffer.read(_MAX_STDIN_BYTES + 1)
     if len(raw) > _MAX_STDIN_BYTES:
@@ -114,8 +152,22 @@ def _read_hook_stdin(client: str) -> tuple[Optional[dict[str, Any]], Optional[tu
             "Fix: reduce tool_input payload size below 64 KiB.",
         )
     try:
-        parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return None, (
+            "HOOK_INVALID_UTF8",
+            f"Hook payload is not valid UTF-8: {exc}",
+            "Fix: provide valid UTF-8 JSON object on stdin.",
+        )
+    if not text.strip():
+        return None, (
+            "HOOK_EMPTY_STDIN",
+            "Hook stdin payload is empty",
+            "Fix: provide a JSON object with tool_name and tool_input.",
+        )
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
         return None, (
             "HOOK_MALFORMED_JSON",
             f"Malformed hook JSON payload: {exc}",
@@ -128,6 +180,11 @@ def _read_hook_stdin(client: str) -> tuple[Optional[dict[str, Any]], Optional[tu
             "Fix: provide a JSON object with tool_name and tool_input.",
         )
     return parsed, None
+
+
+def _trim_non_dot_part(raw: str) -> str:
+    stripped = raw.strip()
+    return stripped if stripped in (".", "..") else stripped.rstrip(".")
 
 
 def _decode_and_validate_raw(raw_path: str) -> tuple[str, Optional[str]]:
@@ -148,7 +205,8 @@ def _decode_and_validate_raw(raw_path: str) -> tuple[str, Optional[str]]:
     body = folded[2:] if len(folded) >= 2 and folded[0].isalpha() and folded[1] == ":" else folded
     if ":" in body:
         return "", "NTFS alternate data stream ':' rejected"
-    parts = [p for p in body.split("/") if p and p != "."]
+    parts = [_trim_non_dot_part(p) for p in body.split("/")]
+    parts = [p for p in parts if p and p != "."]
     if ".." in parts:
         return "", "Parent traversal '..' rejected"
     return folded, None
@@ -170,25 +228,33 @@ def _resolve_deepest_real(ws_root: Path, rel_parts: Sequence[str]) -> Path:
     return real_base
 
 
-def _load_rig_lock_policy(rig: Any) -> tuple[bool, tuple[str, ...]]:
-    """Read enforce_test_lock and test_lock_exclude_globs from rig.json."""
+def _load_rig_hook_policy(rig: Any) -> tuple[bool, tuple[str, ...], str]:
+    """Read enforce_test_lock, test_lock_exclude_globs, and policy_tier from rig.json once."""
     if rig is None or not getattr(rig, "rig_dir", None):
-        return True, ()
+        return True, (), "team"
     rig_json = rig.rig_dir / "rig.json"
     if not rig_json.is_file():
-        return True, ()
+        return True, (), "team"
     from stigmerig.safe_io import read_regular_nonlink_json
 
     try:
         cfg = read_regular_nonlink_json(rig_json)
     except (OSError, ValueError):
-        return True, ()
+        return True, (), "team"
     if not isinstance(cfg, dict):
-        return True, ()
+        return True, (), "team"
     enforce = bool(cfg.get("enforce_test_lock", True))
     raw_globs = cfg.get("test_lock_exclude_globs") or ()
     globs = tuple(str(g) for g in raw_globs if isinstance(g, str) and g.strip())
-    return enforce, globs
+    from stigmerig.policy_tiers import resolve_policy_tier
+
+    explicit = cfg.get("policy_tier") or cfg.get("profile")
+    tier = (
+        str(explicit).strip().lower()
+        if isinstance(explicit, str) and explicit.strip()
+        else resolve_policy_tier(cfg)
+    )
+    return enforce, globs, tier
 
 
 def _is_sentinel_parts(parts: Sequence[str]) -> bool:
@@ -247,8 +313,9 @@ def _match_protected_parts(
 def _check_target_path(
     raw_target: str,
     ws_root: Path,
-    rig: Any,
+    policy: tuple[bool, tuple[str, ...], str],
     agent: str,
+    read_only: bool = False,
 ) -> tuple[Optional[str], Optional[tuple[str, str, str]]]:
     """Validate and classify a single target path; return (rel_posix, denial_tuple)."""
     folded, err = _decode_and_validate_raw(raw_target)
@@ -294,7 +361,9 @@ def _check_target_path(
         )
 
     rel_posix = "/".join(resolved_rel.parts)
-    enforce_lock, exclude_globs = _load_rig_lock_policy(rig)
+    if read_only:
+        return rel_posix, None
+    enforce_lock, exclude_globs, _ = policy
     match = _match_protected_parts(resolved_rel.parts, rel_posix, enforce_lock, exclude_globs, agent)
     if match is not None:
         code, reason = match
@@ -393,58 +462,172 @@ def _query_overlap_warnings(rig: Any, rel_paths: Sequence[str]) -> list[str]:
     return warnings
 
 
+def _is_catastrophic_rm_tokens(tokens: Sequence[str]) -> bool:
+    if not tokens or tokens[0].strip("\"'").casefold() != "rm":
+        return False
+    has_r, has_f = False, False
+    for raw in tokens[1:]:
+        tok = raw.strip("\"'")
+        if tok.startswith("--"):
+            low = tok.casefold()
+            has_r = has_r or low == "--recursive"
+            has_f = has_f or low == "--force"
+        elif tok.startswith("-") and len(tok) > 1:
+            low = tok.casefold()
+            has_r = has_r or ("r" in low)
+            has_f = has_f or ("f" in low)
+        elif has_r and has_f:
+            norm = tok.replace("\\", "/").casefold()
+            if norm in {"/", "/*", "~", "~/", "$home", "${home}", "c:/", "c:/*"}:
+                return True
+    return False
+
+
+def _is_force_push_tokens(tokens: Sequence[str]) -> bool:
+    if len(tokens) < 2:
+        return False
+    if tokens[0].strip("\"'").casefold() != "git" or tokens[1].strip("\"'").casefold() != "push":
+        return False
+    return any(t.strip("\"'") in {"-f", "--force"} or t.strip("\"'").startswith("--force-with-lease") for t in tokens[2:])
+
+
+def _check_shell_command_denylist(cmd: str) -> Optional[tuple[str, str, str]]:
+    if "\x00" in cmd or "\x00" in urllib.parse.unquote(cmd):
+        return (
+            "HOOK_NUL_BYTE",
+            "Shell command contains NUL byte",
+            "Fix: remove control bytes from shell command.",
+        )
+    normalized = cmd.replace("&&", ";").replace("||", ";").replace("|", ";").replace("\n", ";")
+    for seg in normalized.split(";"):
+        tokens = _tokenize_shell_command(seg)
+        if _is_catastrophic_rm_tokens(tokens):
+            return (
+                "HOOK_DESTRUCTIVE_SHELL",
+                "Destructive recursive rm targeting root/home is blocked",
+                "Fix: avoid destructive recursive rm commands.",
+            )
+        if _is_force_push_tokens(tokens):
+            return (
+                "HOOK_DESTRUCTIVE_SHELL",
+                "Force git push is blocked by pre-tool guard",
+                "Fix: avoid force git push commands.",
+            )
+    return None
+
+
+@dataclass(frozen=True)
+class _HookEvalCtx:
+    ws_root: Path
+    rig: Any
+    policy: tuple[bool, tuple[str, ...], str]
+    agent: str
+    client: str
+    read_only: bool = False
+
+
 def _evaluate_hook_targets(
     targets: Sequence[str],
-    ws_root: Path,
-    rig: Any,
-    agent: str,
-    client: str,
+    ctx: _HookEvalCtx,
 ) -> tuple[list[str], Optional[int]]:
     rel_paths: list[str] = []
     for raw_target in targets:
-        rel_posix, denial = _check_target_path(raw_target, ws_root, rig, agent)
+        rel_posix, denial = _check_target_path(
+            raw_target, ctx.ws_root, ctx.policy, ctx.agent, read_only=ctx.read_only
+        )
         if denial is not None:
             code, reason, fix = denial
-            _log_denial_audit(rig, client, code, rel_posix or "[INVALID_PATH]")
-            _emit_json(_deny_payload(client, code, reason, fix))
-            return [], 2
+            return [], _deny_and_log(ctx.rig, ctx.client, code, reason, fix, rel_posix or "[INVALID_PATH]")
         if rel_posix:
             rel_paths.append(rel_posix)
     return rel_paths, None
 
 
-def _collect_tool_targets(tool_name: str, tool_input: dict[str, Any]) -> Optional[list[str]]:
-    if tool_name in _FILE_WRITE_TOOLS:
-        return _extract_write_targets(tool_input)
-    if tool_name in _SHELL_TOOLS:
-        cmd = str(tool_input.get("command") or tool_input.get("cmd") or tool_input.get("CommandLine") or "")
-        tokens = _tokenize_shell_command(cmd)
-        return _extract_shell_candidate_paths(tokens) if _is_mutating_shell(tokens, cmd) else []
-    return None
+def _dispatch_shell_hook(tool_input: dict[str, Any], ctx: _HookEvalCtx) -> int:
+    cmd = str(tool_input.get("command") or tool_input.get("cmd") or tool_input.get("CommandLine") or "")
+    shell_err = _check_shell_command_denylist(cmd)
+    if shell_err is not None:
+        return _deny_and_log(ctx.rig, ctx.client, shell_err[0], shell_err[1], shell_err[2], "[SHELL_COMMAND]")
+    tokens = _tokenize_shell_command(cmd)
+    targets = _extract_shell_candidate_paths(tokens) if _is_mutating_shell(tokens, cmd) else []
+    _, deny_rc = _evaluate_hook_targets(targets, ctx)
+    if deny_rc is not None:
+        return deny_rc
+    _emit_json(_allow_payload(ctx.client, []))
+    return 0
+
+
+def _dispatch_file_hook(tool_input: dict[str, Any], ctx: _HookEvalCtx) -> int:
+    targets = _extract_write_targets(tool_input)
+    rel_paths, deny_rc = _evaluate_hook_targets(targets, ctx)
+    if deny_rc is not None:
+        return deny_rc
+    warnings = [] if ctx.read_only else _query_overlap_warnings(ctx.rig, rel_paths)
+    _emit_json(_allow_payload(ctx.client, warnings))
+    return 0
+
+
+def _classify_tool_kind(tool_name: str) -> str:
+    cf = tool_name.strip().casefold()
+    if cf in _FILE_WRITE_TOOLS_CF:
+        return "write"
+    if cf in _FILE_READ_TOOLS_CF:
+        return "read"
+    if cf in _SHELL_TOOLS_CF:
+        return "shell"
+    return "unknown"
+
+
+def _handle_unknown_tool(rig: Any, client: str, tool_name: str, policy_tier: str) -> int:
+    if policy_tier == "solo":
+        if not _log_hook_audit(rig, client, "hook_pretool_unknown_tool", "warn", "HOOK_UNKNOWN_TOOL_WARN", tool_name):
+            _emit_json(_deny_payload(client, "HOOK_AUDIT_ERROR", "Failed to persist warning", "Fix: repair audit.db."))
+            return 2
+        _emit_json(_allow_payload(client, [f"Unknown hook tool '{tool_name}' allowed under solo profile"]))
+        return 0
+    return _deny_and_log(
+        rig,
+        client,
+        "HOOK_UNKNOWN_TOOL",
+        "Unknown tool denied under team/enterprise policy",
+        "Fix: invoke a recognized file or shell tool.",
+        tool_name,
+    )
 
 
 def run_hook_pretool_cli(args: Any, rig: Any) -> int:
     """Execute `stigmerig hook pre-tool` stdin guard and return 0 (allow) or 2 (deny)."""
     client = str(getattr(args, "client", None) or "generic")
-    payload, read_err = _read_hook_stdin(client)
+    payload, read_err = _read_hook_stdin()
     if read_err is not None or payload is None:
         code, reason, fix = read_err or ("HOOK_MALFORMED_JSON", "Invalid stdin", "Fix: pass valid JSON.")
-        _log_denial_audit(rig, client, code, "[STDIN_ERROR]")
-        _emit_json(_deny_payload(client, code, reason, fix))
-        return 2
+        return _deny_and_log(rig, client, code, reason, fix, "[STDIN_ERROR]")
 
-    tool_name = str(payload.get("tool_name") or payload.get("tool") or "")
+    raw_tool = payload.get("tool_name")
+    if not isinstance(raw_tool, str) or not raw_tool.strip():
+        return _deny_and_log(
+            rig,
+            client,
+            "HOOK_MISSING_TOOL",
+            "Hook payload missing non-empty string tool_name",
+            "Fix: provide a non-empty string tool_name.",
+            "[MISSING_TOOL]",
+        )
+    tool_name = raw_tool.strip()
     tool_input = _extract_tool_input(payload)
-    targets = _collect_tool_targets(tool_name, tool_input)
-    if targets is None:
-        _emit_json(_allow_payload(client, []))
-        return 0
+    policy = _load_rig_hook_policy(rig)
+    kind = _classify_tool_kind(tool_name)
+    if kind == "unknown":
+        return _handle_unknown_tool(rig, client, tool_name, policy[2])
 
-    agent = str(payload.get("agent") or tool_input.get("agent") or "")
-    ws_root = rig.rig_dir.parent.resolve() if rig is not None else Path.cwd().resolve()
-    rel_paths, deny_rc = _evaluate_hook_targets(targets, ws_root, rig, agent, client)
-    if deny_rc is not None:
-        return deny_rc
-    warnings = _query_overlap_warnings(rig, rel_paths)
-    _emit_json(_allow_payload(client, warnings))
-    return 0
+    ctx = _HookEvalCtx(
+        ws_root=rig.rig_dir.parent.resolve() if rig is not None else Path.cwd().resolve(),
+        rig=rig,
+        policy=policy,
+        agent=os.environ.get("STIGMERIG_AGENT", ""),
+        client=client,
+        read_only=(kind == "read"),
+    )
+    if kind == "shell":
+        return _dispatch_shell_hook(tool_input, ctx)
+    return _dispatch_file_hook(tool_input, ctx)

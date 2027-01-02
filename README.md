@@ -30,8 +30,8 @@ StigmeRig runs locally with zero runtime Python dependencies (`dependencies = []
 Install StigmeRig from GitHub with `pip` or `uv`:
 
 ```bash
-pip install "git+https://github.com/stigmerig-project/stigmerig.git@v1.2.0"
-uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v1.2.0"
+pip install "git+https://github.com/stigmerig-project/stigmerig.git@v1.2.1"
+uv tool install "git+https://github.com/stigmerig-project/stigmerig.git@v1.2.1"
 stigmerig --help
 ```
 

@@ -308,20 +308,43 @@ class _DBTasksMixin:
         contract_lines = resolve_execution_contract(self._load_rig_config().get("execution_contract"), for_scaffold=True)  # type: ignore[attr-defined]
         self._write_task_scaffold(task_file, row_spec, now, contract_lines=contract_lines)
         self.sync_board()  # type: ignore[attr-defined]
-        return self.get_task(task_id) or {}
+        return self.get_task(task_id, allow_personal=True) or {}
 
-    def get_task(self, task_id: str) -> Optional[Dict[str, Any]]:
-        """Fetch a single task by ID."""
+    @staticmethod
+    def _is_private_scope_task_row(row: Mapping[str, Any]) -> bool:
+        if str(row.get("team") or "").strip().lower() == "personal":
+            return True
+        raw_tags = row.get("tags")
+        if not raw_tags:
+            return False
+        text = str(raw_tags).strip()
+        if text.startswith("["):
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, list):
+                    return any(str(t).strip().lower() == "personal" for t in parsed)
+            except json.JSONDecodeError:
+                parsed = None
+        return any(part.strip().lower() == "personal" for part in text.split(","))
+
+    def get_task(self, task_id: str, *, allow_personal: bool = False) -> Optional[Dict[str, Any]]:
+        """Fetch a single task by ID, hiding personal-queue tasks unless allow_personal=True."""
         self._ensure_queue_ready()  # type: ignore[attr-defined]
         with self.get_queue_conn() as conn:  # type: ignore[attr-defined]
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-            return dict(row) if row else None
+            if not row:
+                return None
+            data = dict(row)
+            if not allow_personal and self._is_private_scope_task_row(data):
+                return None
+            return data
 
     def list_tasks(
         self, status: Optional[str] = None, parent_id: Optional[str] = None,
         active_only: bool = False, team: Optional[str] = None,
+        *, allow_personal: bool = False,
     ) -> List[Dict[str, Any]]:
-        """List tasks matching optional filters."""
+        """List tasks matching optional filters, excluding personal-queue tasks by default."""
         self._ensure_queue_ready()  # type: ignore[attr-defined]
         norm_team = validate_team_slug(team) if team is not None else None
         query = "SELECT * FROM tasks WHERE 1=1"
@@ -343,7 +366,10 @@ class _DBTasksMixin:
                 elif norm_team != "default":
                     return []
             query += " ORDER BY priority ASC, created_at ASC, id ASC"
-            return [dict(row) for row in conn.execute(query, params).fetchall()]
+            rows = [dict(row) for row in conn.execute(query, params).fetchall()]
+        if allow_personal:
+            return rows
+        return [row for row in rows if not self._is_private_scope_task_row(row)]
 
     def _validate_claim_inputs(
         self, task_id: str, agent: str, ttl_seconds: Any, ignore_backpressure: Any,
@@ -429,6 +455,8 @@ class _DBTasksMixin:
     def _check_evidence_deny_policy(
         raw_path: Any, p: Path, resolved: Path, anc_res: Sequence[Path], roots: Tuple[Path, Path],
     ) -> Path:
+        from stigmerig.safe_io import has_sentinel_ancestor
+
         allowed_root, rig_resolved = roots
         rel = resolved.relative_to(allowed_root)
         sub_ancs = [r for r in anc_res if r != allowed_root and r.is_relative_to(allowed_root)]
@@ -440,6 +468,12 @@ class _DBTasksMixin:
             or any(part == ".env" or part.startswith(".env.") for part in (*norm_parts, name_lower))
             or name_lower.startswith(("queue.db", "audit.db"))
         )
+        sentinel = (
+            any(part in ("restricted", "personal", "do_not_read_unless_requested.md") for part in norm_parts)
+            or has_sentinel_ancestor(resolved, stop_root=allowed_root)
+        )
+        if sentinel:
+            raise ValueError("Evidence path matches sentinel airgap policy: [REDACTED_SENTINEL_PATH]")
         if resolved.is_relative_to(rig_resolved) or any(r.is_relative_to(rig_resolved) for r in sub_ancs) or denied:
             raise ValueError(f"Evidence path matches denied pattern: {raw_path}")
         return rel
@@ -780,6 +814,20 @@ class _DBTasksMixin:
             return None, (False, f"Cannot complete task '{task_id}': lease expired at {task.get('lease_until')}")
         return task, None
 
+    def _requires_profile_security_evidence(self, task: Mapping[str, Any]) -> bool:
+        from stigmerig.policy_tiers import resolve_policy_tier
+        from stigmerig.safe_io import read_regular_nonlink_json
+
+        rig_json = self.rig_dir / "rig.json"  # type: ignore[attr-defined]
+        try:
+            raw_cfg = read_regular_nonlink_json(rig_json) if rig_json.is_file() else {}
+        except (OSError, ValueError):
+            raw_cfg = {}
+        if not isinstance(raw_cfg, dict) or resolve_policy_tier(raw_cfg) not in ("team", "enterprise"):
+            return False
+        tags = {t.strip().lower() for t in str(task.get("tags") or "").split(",") if t.strip()}
+        return "security" in tags
+
     def _enforce_complete_gates(
         self, task: Mapping[str, Any], agent: str, verifier: Optional[str],
         parsed: Mapping[str, Any], opts: Mapping[str, Any],
@@ -800,7 +848,7 @@ class _DBTasksMixin:
                 raise PermissionError(f"Self-approval forbidden: verifier '{verifier}' matches agent '{agent}' or claimant '{task.get('claimed_by')}'.")
         ev_paths = opts["evidence_paths"]
         records = self._validate_and_hash_evidence(ev_paths) if ev_paths is not None else []
-        if friction and not records:
+        if (friction or self._requires_profile_security_evidence(task)) and not records:
             raise ValueError(f"Intentional friction gate requires non-empty SHA-256 evidence on task '{task_id}'.")
         self._enforce_reference_evidence_gate(task, records, verifier=verifier, is_approve=False)
         return records
@@ -1156,7 +1204,7 @@ class _DBTasksMixin:
         self._enforce_code_health_if_active(task, combined_touched, verifier, check_code_health=bool(opts["check_code_health"]), health_waiver=pending_waiver)  # type: ignore[attr-defined]
         ev_paths = opts["evidence_paths"]
         evidence_records = self._validate_and_hash_evidence(ev_paths) if ev_paths is not None else history["evidence"]
-        if self._matches_intentional_friction(task, combined_touched) and not evidence_records:  # type: ignore[attr-defined]
+        if (self._matches_intentional_friction(task, combined_touched) or self._requires_profile_security_evidence(task)) and not evidence_records:  # type: ignore[attr-defined]
             raise ValueError(f"Intentional friction gate requires non-empty SHA-256 evidence on task '{task_id}'.")
         self._enforce_reference_evidence_gate(task, evidence_records, verifier=verifier, is_approve=True)
         return pending_waiver, combined_touched, evidence_records

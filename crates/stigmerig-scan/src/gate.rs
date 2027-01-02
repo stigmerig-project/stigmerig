@@ -118,21 +118,41 @@ fn has_git_marker(root: &Path) -> bool {
     root.ancestors().any(|dir| dir.join(".git").exists())
 }
 
+fn run_git_z_paths(root: &Path, args: &[&str]) -> Result<Vec<String>, ScanError> {
+    let output = std::process::Command::new("git")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .map_err(|e| ScanError::Io(format!("git failed: {e}")))?;
+    if !output.status.success() {
+        return Err(ScanError::Io(format!(
+            "git exited with {}",
+            output.status.code().unwrap_or(-1)
+        )));
+    }
+    Ok(output
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).replace('\\', "/"))
+        .collect())
+}
+
 fn collect_changed_paths(root: &Path) -> Result<Vec<String>, ScanError> {
     if !has_git_marker(root) {
         return Ok(Vec::new());
     }
     let mut set = BTreeSet::new();
-    let diff_out = run_git_clean(root, &["diff", "--name-only", "HEAD"])?;
-    for line in diff_out.lines() {
-        let trimmed = line.trim().replace('\\', "/");
+    for path in run_git_z_paths(root, &["diff", "--name-only", "-z", "HEAD"])? {
+        let trimmed = path.trim().to_string();
         if !trimmed.is_empty() {
             set.insert(trimmed);
         }
     }
-    let untracked = run_git_clean(root, &["ls-files", "--others", "--exclude-standard"])?;
-    for line in untracked.lines() {
-        let trimmed = line.trim().replace('\\', "/");
+    for path in run_git_z_paths(root, &["ls-files", "--others", "--exclude-standard", "-z"])? {
+        let trimmed = path.trim().to_string();
         if !trimmed.is_empty() {
             set.insert(trimmed);
         }

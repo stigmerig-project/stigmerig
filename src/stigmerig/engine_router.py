@@ -271,6 +271,13 @@ def _is_refocus_task_argv(raw_argv: Sequence[str]) -> bool:
     return bool(rest) and rest[0] == "refocus" and any(t == "--task" or t.startswith("--task=") for t in rest[1:])
 
 
+def _is_self_python_dispatch(bin_cmd: Sequence[str]) -> bool:
+    for idx in range(len(bin_cmd) - 1):
+        if bin_cmd[idx] == "-m" and bin_cmd[idx + 1] in ("stigmerig", "stigmerig.cli"):
+            return True
+    return False
+
+
 def _run_rust_direct(
     bin_cmd: Sequence[str],
     raw_argv: Sequence[str],
@@ -286,6 +293,7 @@ def _run_rust_direct(
         text=do_capture,
         encoding="utf-8" if do_capture else None,
         errors="replace" if do_capture else None,
+        env={**os.environ, "_STIGMERIG_ENGINE_DISPATCH": "1"},
         check=False,
     )
     elapsed_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
@@ -330,6 +338,8 @@ def dispatch_rust_or_python(
             return int(python_runner())
         sys.stdout.write(json.dumps(_MISSING_BIN_PAYLOAD) + "\n")
         return 2
+    if _is_self_python_dispatch(bin_cmd) or os.environ.get("_STIGMERIG_ENGINE_DISPATCH") == "1":
+        return None
     return _run_rust_direct(bin_cmd, raw_argv, rig_dir, python_runner)
 
 

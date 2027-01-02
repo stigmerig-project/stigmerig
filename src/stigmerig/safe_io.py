@@ -90,6 +90,48 @@ def has_sentinel_ancestor(path: Path, stop_root: Optional[Path] = None) -> bool:
     return False
 
 
+def is_sentinel_guarded_path(raw_path: str, repo_root: Optional[Path] = None) -> bool:
+    """Return True when raw_path is lexically sensitive or sits under a sentinel directory."""
+    from urllib.parse import unquote
+
+    candidate = raw_path
+    for _ in range(3):
+        folded = candidate.replace("\\", "/")
+        parts = [p.strip().lower() for p in folded.split("/") if p.strip()]
+        if any(p in {"restricted", "personal", "do_not_read_unless_requested.md"} for p in parts):
+            return True
+        decoded = unquote(candidate)
+        if decoded == candidate:
+            break
+        candidate = decoded
+    if repo_root is None or not repo_root.is_dir():
+        return False
+    cleaned = candidate.strip().replace("\\", "/")
+    if not cleaned:
+        return False
+    rel_cand = Path(cleaned) if Path(cleaned).is_absolute() else (repo_root / cleaned.lstrip("/"))
+    try:
+        resolved_root = repo_root.resolve()
+        abs_cand = Path(os.path.abspath(str(rel_cand)))
+        if abs_cand.is_relative_to(resolved_root):
+            return has_sentinel_ancestor(abs_cand, stop_root=resolved_root)
+    except OSError:
+        return False
+    return False
+
+
+def redact_sentinel_text_in_repo(text: str, repo_root: Optional[Path] = None) -> str:
+    """Replace sentinel-guarded path tokens in text with [REDACTED_SENTINEL_PATH]."""
+    out: list[str] = []
+    for tok in text.split():
+        trimmed = tok.strip(",;:()[]{}\"'")
+        if trimmed and is_sentinel_guarded_path(trimmed, repo_root):
+            out.append(tok.replace(trimmed, "[REDACTED_SENTINEL_PATH]"))
+        else:
+            out.append(tok)
+    return " ".join(out)
+
+
 def _check_no_hardlink_write_target(path: Path) -> None:
     """Refuse existing write targets with more than one hard link (st_nlink > 1)."""
     try:

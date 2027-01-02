@@ -396,7 +396,7 @@ def test_ui_server_needs_you_and_press_etag_304_filter_and_airgap(tmp_path: Path
     rig.claim_task("TSK-PUB-REV", "dev-a")
     rig.submit_for_review("TSK-PUB-REV", "dev-a", summary="Ready")
     rig.create_task("TSK-PRIV", "Private Task", tags="personal, human-hold")
-    rig.fail_task("TSK-PRIV", "dev-a", "Private hold")
+    rig.fail_task("TSK-PRIV", "dev-a", "Private hold", allow_personal=True)
 
     with rig.get_queue_conn() as conn:
         etag_a = compute_oversight_etag(conn, rig.rig_dir, ServerHooks(task_filter=_public_only_filter), "needs-you")

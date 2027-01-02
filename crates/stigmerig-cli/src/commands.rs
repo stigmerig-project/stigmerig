@@ -14,12 +14,14 @@ use stigmerig_scan::health::{scan_health, HealthScanOptions};
 use stigmerig_scan::leaks::{scan_leaks, LeaksScanOptions};
 use stigmerig_scan::topology::{analyze_topology, TopologyOptions};
 use stigmerig_scan::traps::{load_promoted_traps_file, scan_traps, TrapScanOptions};
+use stigmerig_scan::safe_walk::has_sentinel_ancestor;
 use stigmerig_scan::ScanError;
-use stigmerig_store::queries::{claim_task_with_paths, ClaimWithPathsRequest};
+use stigmerig_store::queries::{claim_task_with_paths, get_task_scoped, ClaimWithPathsRequest};
 use stigmerig_store::{
-    get_task, list_tasks, open_readonly, submit_for_review, verify_audit_chain, ListTasksFilter,
-    SystemClock,
+    append_coupled_audit, get_task, list_tasks, open_readonly, run_coupled_tx, submit_for_review,
+    verify_audit_chain, AuditAppendSpec, ListTasksFilter, SystemClock,
 };
+use stigmerig_domain::Clock;
 
 /// Typed CLI failure distinguishing exit code `2` JSON fallbacks from exit code `1` errors.
 pub struct CliFailure {
@@ -38,12 +40,12 @@ impl From<String> for CliFailure {
 
 const HELP_TEXT: &str = "\
 usage: stigmerig [-h] [--rig-dir RIG_DIR]
-                 {init,task,audit,nist,board,telemetry,worktree,traps,health,secrets,checkpoint,plan,guide,install,ui,refocus,doctor,mcp,gate,policy,version,escalation,pushback,press} ...
+                 {init,task,audit,nist,board,telemetry,worktree,traps,health,secrets,checkpoint,plan,guide,install,ui,refocus,doctor,mcp,gate,policy,version,escalation,hook,pushback,press} ...
 
 Sovereign local-first multi-agent stigmergy coordination engine
 
 positional arguments:
-  {init,task,audit,nist,board,telemetry,worktree,traps,health,secrets,checkpoint,plan,guide,install,ui,refocus,doctor,mcp,gate,policy,version,escalation,pushback,press}
+  {init,task,audit,nist,board,telemetry,worktree,traps,health,secrets,checkpoint,plan,guide,install,ui,refocus,doctor,mcp,gate,policy,version,escalation,hook,pushback,press}
     init                Initialize coordination state directory
     task                Manage task lifecycle
     audit               Manage WORM hash-chain audit log
@@ -68,6 +70,7 @@ positional arguments:
     escalation          Inspect, resolve, promote, simulate, and export escalation precedents
     pushback            Run deterministic preflight pushback tripwires
     press               Render Post, Journal, and Front Page progress digests
+    hook                Run fail-closed PreToolUse airgap and protected-path guard hooks
 
 options:
   -h, --help            show this help message and exit
@@ -111,16 +114,45 @@ pub fn run_guide(rig_dir: &Path, as_json: bool) -> Result<(), String> {
     write_stdout_line(&text).map_err(|e| e.to_string())
 }
 
+fn infer_guide_tier(cfg: &Value) -> &str {
+    if let Some(t) = cfg.get("policy_tier").and_then(Value::as_str).map(str::trim) {
+        if !t.is_empty() {
+            return t;
+        }
+    }
+    let has_teams = cfg
+        .get("allowed_teams")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    let has_rbac = cfg
+        .get("mcp")
+        .and_then(|m| m.get("audit_rbac"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if has_teams || has_rbac {
+        "team"
+    } else {
+        "solo"
+    }
+}
+
 fn build_guide_payload(cfg: &Value, rig_str: &str) -> Value {
-    let policy_tier = cfg.get("policy_tier").and_then(Value::as_str).unwrap_or("solo");
+    let policy_tier = infer_guide_tier(cfg);
+    let is_solo = policy_tier.eq_ignore_ascii_case("solo");
     let plans_dir = cfg.get("plans_dir").and_then(Value::as_str).unwrap_or("docs/plans");
     let retros_dir = cfg.get("retros_dir").and_then(Value::as_str).unwrap_or(".stigmerig/retros");
-    let max_pending = cfg.get("max_pending_review").cloned().unwrap_or_else(|| json!(3));
+    let max_pending = cfg.get("max_pending_review").cloned().unwrap_or_else(|| {
+        if is_solo { Value::Null } else { json!(3) }
+    });
     let enforce_lock = cfg.get("enforce_test_lock").and_then(Value::as_bool).unwrap_or(false);
     let enforce_health = cfg.get("enforce_code_health").and_then(Value::as_bool).unwrap_or(true);
     let max_diff = cfg.get("max_diff_lines").cloned().unwrap_or_else(|| json!(400));
     let tags = cfg.get("high_friction_tags").cloned().unwrap_or_else(|| {
-        json!(["destructive", "infra", "migration", "release", "security"])
+        if is_solo {
+            json!([])
+        } else {
+            json!(["destructive", "infra", "migration", "release", "security"])
+        }
     });
     let globs = cfg.get("high_friction_globs").cloned().unwrap_or_else(|| json!([]));
     json!({
@@ -157,8 +189,27 @@ fn guide_topics() -> Value {
         { "name": "init", "summary": "Initialize state, AGENTS.md markers, and rig.json." },
         { "name": "doctor", "summary": "Run 4-chunk health triage (read-only unless --fix without --dry-run)." },
         { "name": "guide", "summary": "Emit L1 overview or topic L2/L3 reference." },
-        { "name": "task", "summary": "Create, list, claim, review, approve, or close tasks." },
-        { "name": "audit", "summary": "Append, verify, summarize, witness, and report WORM audit chains." }
+        { "name": "install", "summary": "Scan clients, install skills, or compile active client configs (--target/--verify)." },
+        { "name": "task", "summary": "Create, list, claim (with --paths), review, approve, or close tasks." },
+        { "name": "audit", "summary": "Append, verify, summarize, witness, and report WORM audit chains." },
+        { "name": "board", "summary": "Sync read-only Task_Board.md from SQLite queue." },
+        { "name": "version", "summary": "Check parity, compute next version, and preview/apply multi-file bumps." },
+        { "name": "telemetry", "summary": "Export handoff diagrams, Anti-DMV metrics, RBAC stats, governance bundle, OTel spans, and bands." },
+        { "name": "worktree", "summary": "Prune worktrees or recover stale git locks." },
+        { "name": "traps", "summary": "Scan sources, verify fixtures, and manage traps." },
+        { "name": "health", "summary": "Check diff health ceilings and dependency cycles." },
+        { "name": "secrets", "summary": "Scan tree, staged files, or history for secrets (defaults --root to explicit --rig-dir parent)." },
+        { "name": "checkpoint", "summary": "Create or restore checkpoint tags under Rule 2." },
+        { "name": "plan", "summary": "Inspect plan phases, check WIP caps, and advance rolling-wave tasks." },
+        { "name": "mcp", "summary": "Run native stdio MCP server with 36 typed tools, RBAC, and airgap containment." },
+        { "name": "gate", "summary": "Run unified secrets, traps, health, test-lock, and polyglot Red-First receipt gate." },
+        { "name": "policy", "summary": "Validate, preview, explain, simulate, migrate, graduate policy tier, or apply rig.json profiles." },
+        { "name": "ui", "summary": "Manage loopback Kanban UI server and read-only governance endpoints." },
+        { "name": "pushback", "summary": "Run deterministic preflight pushback tripwires before large or risky changes." },
+        { "name": "press", "summary": "Render three-tier and federated progress digests." },
+        { "name": "hook", "summary": "Run fail-closed PreToolUse airgap and protected-path guard hooks." },
+        { "name": "refocus", "summary": "Emit compact post-compaction queue anchor or read-only --task packet." },
+        { "name": "escalation", "summary": "Inspect, resolve, promote, simulate, and export escalation precedents." }
     ])
 }
 
@@ -197,16 +248,50 @@ fn bucket_refocus_tasks(tasks: &[TaskRecord]) -> Vec<&TaskRecord> {
     working
 }
 
-fn redact_sentinel_text(text: &str) -> String {
+fn is_sentinel_in_repo(raw: &str, repo_root: &Path) -> bool {
+    if redact_sentinel_path(raw) == "[REDACTED_SENTINEL_PATH]"
+        || redact_sentinel_or_marker_path(raw) == "[REDACTED_SENTINEL_PATH]"
+    {
+        return true;
+    }
+    let cleaned = raw.trim().replace('\\', "/");
+    if cleaned.is_empty() || !repo_root.is_dir() {
+        return false;
+    }
+    let cand = {
+        let p = Path::new(&cleaned);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            repo_root.join(cleaned.trim_start_matches('/'))
+        }
+    };
+    if let (Ok(r_root), Ok(abs_cand)) = (std::fs::canonicalize(repo_root), std::fs::canonicalize(&cand)) {
+        if abs_cand.starts_with(&r_root) {
+            return has_sentinel_ancestor(&abs_cand, Some(&r_root));
+        }
+    }
+    if let Ok(r_root) = std::fs::canonicalize(repo_root) {
+        if let Some(parent) = cand.parent() {
+            if let Ok(r_parent) = std::fs::canonicalize(parent) {
+                if r_parent.starts_with(&r_root) {
+                    return has_sentinel_ancestor(&r_parent, Some(&r_root));
+                }
+            }
+        }
+    }
+    false
+}
+
+fn redact_sentinel_text(text: &str, repo_root: &Path) -> String {
     text.split_whitespace()
         .map(|tok| {
             let trimmed = tok.trim_matches(|c: char| ",;:()[]{}\"'".contains(c));
             if trimmed.is_empty() {
                 return tok.to_string();
             }
-            let redacted = redact_sentinel_path(trimmed);
-            if redacted == "[REDACTED_SENTINEL_PATH]" {
-                tok.replace(trimmed, &redacted)
+            if is_sentinel_in_repo(trimmed, repo_root) {
+                tok.replace(trimmed, "[REDACTED_SENTINEL_PATH]")
             } else {
                 tok.to_string()
             }
@@ -253,7 +338,15 @@ fn load_claimed_paths(rig_dir: &Path, task_id: &str) -> Vec<String> {
     };
     items
         .into_iter()
-        .filter_map(|v| v.as_str().map(redact_sentinel_or_marker_path))
+        .filter_map(|v| {
+            let s = v.as_str()?;
+            let repo_root = rig_dir.parent().unwrap_or_else(|| Path::new("."));
+            if is_sentinel_in_repo(s, repo_root) {
+                Some("[REDACTED_SENTINEL_PATH]".to_string())
+            } else {
+                Some(redact_sentinel_or_marker_path(s))
+            }
+        })
         .collect()
 }
 
@@ -282,6 +375,7 @@ fn load_last_audit_hash(rig_dir: &Path, task_id: &str) -> Option<String> {
 }
 
 fn load_active_trap_summaries(rig_dir: &Path) -> Vec<Value> {
+    let repo_root = ws_root_from_rig(rig_dir);
     let traps = load_promoted_traps_file(&rig_dir.join("traps.json")).unwrap_or_default();
     traps
         .into_iter()
@@ -289,7 +383,7 @@ fn load_active_trap_summaries(rig_dir: &Path) -> Vec<Value> {
         .map(|t| {
             json!({
                 "id": t.trap_id,
-                "title": redact_sentinel_text(&t.title),
+                "title": redact_sentinel_text(&t.title, &repo_root),
             })
         })
         .collect()
@@ -353,16 +447,17 @@ fn run_refocus_task(
     no_git: bool,
     allow_personal: bool,
 ) -> Result<(), String> {
-    let task = get_task(rig_dir, task_id)
+    let task = get_task_scoped(rig_dir, task_id, true)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("task not found: {task_id}"))?;
     if !allow_personal && is_private_scope_task(&task.team, task.tags.as_deref()) {
         return Err("Refusing personal-queue task without --allow-personal (airgap policy).".to_string());
     }
+    let repo_root = rig_dir.parent().unwrap_or_else(|| Path::new("."));
     let packet = json!({
         "task": {
             "id": task.id,
-            "title": redact_sentinel_text(&task.title),
+            "title": redact_sentinel_text(&task.title, repo_root),
             "status": task.status,
             "claimed_by": task.claimed_by,
             "parent_id": task.parent_id,
@@ -382,6 +477,18 @@ fn run_refocus_task(
 
 /// Emit `refocus [--no-git] [--json] [--task <ID> [--allow-personal]]`.
 ///
+fn ensure_queue_initialized(rig_dir: &Path) -> Result<(), String> {
+    if !rig_dir.join("queue.db").is_file() {
+        return Err(format!(
+            "Uninitialized StigmeRig directory {} (missing queue.db); Fix: run 'stigmerig init' or pass '--rig-dir <path>'.",
+            rig_dir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Emit `refocus [--task <ID>] [--json]`.
+///
 /// # Errors
 /// Returns an error string on store, airgap, or stdout failure.
 pub fn run_refocus(
@@ -391,10 +498,16 @@ pub fn run_refocus(
     task: Option<&str>,
     allow_personal: bool,
 ) -> Result<(), String> {
+    ensure_queue_initialized(rig_dir)?;
     if let Some(task_id) = task {
         return run_refocus_task(rig_dir, task_id, as_json, no_git, allow_personal);
     }
-    let filter = ListTasksFilter { active_only: true, ..ListTasksFilter::default() };
+    let repo_root = rig_dir.parent().unwrap_or_else(|| Path::new("."));
+    let filter = ListTasksFilter {
+        active_only: true,
+        allow_personal,
+        ..ListTasksFilter::default()
+    };
     let tasks = list_tasks(rig_dir, &filter).map_err(|e| e.to_string())?;
     let ordered = bucket_refocus_tasks(&tasks);
     let working = ordered.iter().filter(|t| t.status == "working").count();
@@ -409,7 +522,7 @@ pub fn run_refocus(
             .map(|t| json!({
                 "id": t.id,
                 "status": t.status,
-                "title": t.title,
+                "title": redact_sentinel_text(&t.title, repo_root),
                 "parent_id": t.parent_id,
                 "claimed_by": t.claimed_by,
                 "lease_until": t.lease_until,
@@ -450,6 +563,7 @@ pub fn run_task_list(
     t0: Instant,
     startup_parse_ms: f64,
 ) -> Result<(), String> {
+    ensure_queue_initialized(rig_dir)?;
     let t_sql = Instant::now();
     let active_only = !opts.all && opts.status.is_none();
     let filter = ListTasksFilter {
@@ -457,6 +571,7 @@ pub fn run_task_list(
         parent_id: opts.parent.as_deref(),
         team: opts.team.as_deref(),
         active_only,
+        allow_personal: opts.personal_scope == crate::args::PersonalScope::Include,
     };
     let tasks = list_tasks(rig_dir, &filter).map_err(|e| e.to_string())?;
     let sqlite_ms = t_sql.elapsed().as_secs_f64() * 1000.0;
@@ -479,6 +594,7 @@ pub fn run_task_list(
 /// # Errors
 /// Returns an error string if the task is missing or store fails.
 pub fn run_task_get(rig_dir: &Path, task_id: &str) -> Result<(), String> {
+    ensure_queue_initialized(rig_dir)?;
     let task = get_task(rig_dir, task_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("task not found: {task_id}"))?;
@@ -586,7 +702,12 @@ fn emit_claim_success(
         });
         if let Some(obj) = payload.as_object_mut() {
             if !opts.paths.is_empty() {
-                obj.insert("claimed_paths".to_string(), json!(opts.paths));
+                let norm_paths: Vec<String> = opts
+                    .paths
+                    .iter()
+                    .map(|p| p.replace('\\', "/"))
+                    .collect();
+                obj.insert("claimed_paths".to_string(), json!(norm_paths));
             }
             if let Some(lines) = contract {
                 obj.insert("execution_contract".to_string(), json!(lines));
@@ -630,14 +751,97 @@ pub fn run_task_claim(rig_dir: &Path, opts: &TaskClaimArgs) -> Result<(), CliFai
     emit_claim_success(rig_dir, opts, contract.as_ref(), &warnings)
 }
 
+fn collect_git_dirty_paths(repo_root: &Path) -> Vec<String> {
+    if !repo_root.join(".git").exists() {
+        return Vec::new();
+    }
+    let Ok(out) = std::process::Command::new("git")
+        .args(["-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "-uall"])
+        .current_dir(repo_root)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let mut paths = Vec::new();
+    for raw in out.stdout.split(|&b| b == 0) {
+        let (Some(code), Some(tail)) = (raw.get(..2), raw.get(3..)) else {
+            continue;
+        };
+        if code.contains(&b'D') && !code.contains(&b'R') {
+            continue;
+        }
+        let rel = String::from_utf8_lossy(tail).replace('\\', "/");
+        if rel.is_empty() || rel.starts_with(".stigmerig/") || rel == ".stigmerig" {
+            continue;
+        }
+        paths.push(rel);
+    }
+    paths
+}
+
+fn glob_matches_simple(pattern: &str, candidate: &str) -> bool {
+    let pat = pattern.replace('\\', "/").to_ascii_lowercase();
+    let cand = candidate.replace('\\', "/").to_ascii_lowercase();
+    if let Some(prefix) = pat.strip_suffix("/**") {
+        return cand == prefix || cand.starts_with(&format!("{prefix}/"));
+    }
+    if let Some(prefix) = pat.strip_suffix("/*") {
+        return cand.starts_with(&format!("{prefix}/"));
+    }
+    pat == cand
+}
+
+fn log_scope_drift_if_needed(rig_dir: &Path, task_id: &str, agent: &str, dirty: &[String]) {
+    let claimed = load_claimed_paths(rig_dir, task_id);
+    if claimed.is_empty() || dirty.is_empty() {
+        return;
+    }
+    let repo_root = rig_dir.parent().unwrap_or_else(|| Path::new("."));
+    let drifted: Vec<String> = dirty
+        .iter()
+        .filter(|p| !claimed.iter().any(|c| glob_matches_simple(c, p)))
+        .map(|p| {
+            if is_sentinel_in_repo(p, repo_root) {
+                "[REDACTED_SENTINEL_PATH]".to_string()
+            } else {
+                p.clone()
+            }
+        })
+        .collect();
+    if drifted.is_empty() {
+        return;
+    }
+    let ts = SystemClock.now_utc_iso();
+    let payload_json = json!({ "scope_drift": drifted }).to_string();
+    let _ = run_coupled_tx(rig_dir, |conn| {
+        let spec = AuditAppendSpec {
+            timestamp: &ts,
+            task_id,
+            action: "task_scope_drift",
+            agent,
+            verification_status: "warn",
+            payload_json: &payload_json,
+        };
+        let _ = append_coupled_audit(conn, &spec)?;
+        Ok(Some(()))
+    });
+}
+
 /// Execute `task review` matching Python JSON output.
 ///
 /// # Errors
 /// Returns an error string on conflict, validation, or store error.
 pub fn run_task_review(rig_dir: &Path, opts: &TaskReviewArgs) -> Result<(), String> {
+    let repo_root = rig_dir.parent().unwrap_or_else(|| Path::new("."));
+    let safe_summary = redact_sentinel_text(&opts.summary, repo_root);
     let clk = SystemClock;
-    submit_for_review(rig_dir, &opts.id, &opts.agent, &opts.summary, &clk)
+    submit_for_review(rig_dir, &opts.id, &opts.agent, &safe_summary, &clk)
         .map_err(|e| e.to_string())?;
+    let dirty = collect_git_dirty_paths(repo_root);
+    log_scope_drift_if_needed(rig_dir, &opts.id, &opts.agent, &dirty);
     let review_count = list_tasks(
         rig_dir,
         &ListTasksFilter { status: Some("review"), ..ListTasksFilter::default() },
@@ -648,14 +852,14 @@ pub fn run_task_review(rig_dir: &Path, opts: &TaskReviewArgs) -> Result<(), Stri
         "task_id": opts.id,
         "message": "Task submitted for review",
         "readiness": {
-            "has_diff_metrics": false,
-            "has_touched_files": false,
+            "has_diff_metrics": !dirty.is_empty(),
+            "has_touched_files": !dirty.is_empty(),
             "has_verification_cmd": false,
             "has_evidence": false
         },
         "review_card": {
             "task_id": opts.id,
-            "summary": opts.summary,
+            "summary": safe_summary,
             "gates": { "verification": false, "evidence": false },
             "net_loc": Value::Null,
             "risk_tags": [],

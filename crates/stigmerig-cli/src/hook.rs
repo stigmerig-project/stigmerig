@@ -7,9 +7,11 @@ use serde_json::{json, Value};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use stigmerig_domain::security::{
-    classify_protected_path, classify_shell_command, redact_sentinel_path, ProtectedMatch,
+    classify_hook_tool_kind, classify_protected_path, classify_read_path, classify_shell_command,
+    redact_sentinel_path, HookToolKind, ProtectedMatch,
 };
 use stigmerig_domain::Clock;
+use stigmerig_scan::safe_walk::has_sentinel_ancestor;
 use stigmerig_store::{append_coupled_audit, open_readonly, run_coupled_tx, AuditAppendSpec, SystemClock};
 
 const MAX_STDIN_BYTES: usize = 65_536;
@@ -20,8 +22,35 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 struct HookPolicy {
     enforce_test_lock: bool,
+    policy_tier: String,
     exclude_globs: Vec<String>,
     extra_globs: Vec<String>,
+}
+
+fn infer_policy_tier(cfg: &Value) -> String {
+    if let Some(explicit) = cfg
+        .get("policy_tier")
+        .or_else(|| cfg.get("profile"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    {
+        return explicit;
+    }
+    let has_allowed_teams = cfg
+        .get("allowed_teams")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+    let has_mcp_rbac = cfg
+        .get("mcp")
+        .and_then(|m| m.get("audit_rbac"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if has_allowed_teams || has_mcp_rbac {
+        "team".to_string()
+    } else {
+        "solo".to_string()
+    }
 }
 
 fn load_hook_policy(rig_dir: &Path) -> HookPolicy {
@@ -33,6 +62,7 @@ fn load_hook_policy(rig_dir: &Path) -> HookPolicy {
         .get("enforce_test_lock")
         .and_then(Value::as_bool)
         .unwrap_or(true);
+    let policy_tier = infer_policy_tier(&cfg);
     let exclude_globs = string_array(cfg.get("test_lock_exclude_globs"));
     let extra_globs = cfg
         .get("hook_guard")
@@ -40,6 +70,7 @@ fn load_hook_policy(rig_dir: &Path) -> HookPolicy {
         .unwrap_or_default();
     HookPolicy {
         enforce_test_lock,
+        policy_tier,
         exclude_globs,
         extra_globs,
     }
@@ -84,29 +115,6 @@ fn read_bounded_stdin() -> Result<String, (&'static str, &'static str)> {
         return Err(("HOOK_EMPTY_STDIN", "hook payload is empty"));
     }
     Ok(text)
-}
-
-fn is_write_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "Edit"
-            | "Write"
-            | "MultiEdit"
-            | "NotebookEdit"
-            | "edit_file"
-            | "write_file"
-            | "write_to_file"
-            | "replace_file_content"
-            | "StrReplace"
-            | "ApplyPatch"
-    )
-}
-
-fn is_shell_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "Bash" | "Shell" | "run_command" | "Terminal" | "execute_command"
-    )
 }
 
 fn push_path_keys(obj: &serde_json::Map<String, Value>, out: &mut Vec<String>) {
@@ -192,11 +200,21 @@ fn check_no_symlink_components(candidate: &Path) -> Result<(), ProtectedMatch> {
             Component::ParentDir => cur.push(".."),
             Component::Normal(part) => cur.push(part),
         }
-        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
-            if is_reparse_or_symlink(&meta) {
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_reparse_or_symlink(&meta) {
+                    return Err(ProtectedMatch {
+                        code: "HOOK_SYMLINK_BLOCKED",
+                        reason: "symlink or reparse point in target path is blocked",
+                        is_sentinel: false,
+                    });
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
                 return Err(ProtectedMatch {
-                    code: "HOOK_SYMLINK_BLOCKED",
-                    reason: "symlink or reparse point in target path is blocked",
+                    code: "HOOK_SYMLINK_ERROR",
+                    reason: "failed to inspect target path metadata",
                     is_sentinel: false,
                 });
             }
@@ -205,39 +223,91 @@ fn check_no_symlink_components(candidate: &Path) -> Result<(), ProtectedMatch> {
     Ok(())
 }
 
-fn canonicalize_deepest(candidate: &Path) -> PathBuf {
+fn canonicalize_deepest(candidate: &Path) -> Result<(PathBuf, PathBuf), ProtectedMatch> {
     let mut suffix: Vec<std::ffi::OsString> = Vec::new();
     let mut probe = candidate.to_path_buf();
     loop {
-        if let Ok(canon) = std::fs::canonicalize(&probe) {
-            let mut full = canon;
-            for part in suffix.into_iter().rev() {
-                full.push(part);
-            }
-            return full;
-        }
-        match probe.file_name() {
-            Some(name) => {
-                suffix.push(name.to_os_string());
-                if !probe.pop() {
-                    break;
+        match std::fs::canonicalize(&probe) {
+            Ok(canon) => {
+                let mut full = canon.clone();
+                for part in suffix.into_iter().rev() {
+                    full.push(part);
                 }
+                return Ok((canon, full));
             }
-            None => break,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => match probe.file_name() {
+                Some(name) => {
+                    suffix.push(name.to_os_string());
+                    if !probe.pop() {
+                        break;
+                    }
+                }
+                None => break,
+            },
+            Err(_) => {
+                return Err(ProtectedMatch {
+                    code: "HOOK_PATH_OUTSIDE_ROOT",
+                    reason: "failed to canonicalize target path",
+                    is_sentinel: false,
+                });
+            }
         }
     }
-    candidate.to_path_buf()
+    Err(ProtectedMatch {
+        code: "HOOK_PATH_OUTSIDE_ROOT",
+        reason: "target path has no resolvable ancestor",
+        is_sentinel: false,
+    })
 }
 
-fn relative_if_under(resolved: &str, base: &str) -> String {
+fn is_within_base(resolved: &str, base: &str) -> bool {
     let r_low = resolved.to_lowercase();
     let b_low = base.trim_end_matches('/').to_lowercase();
+    r_low == b_low || r_low.starts_with(&format!("{b_low}/"))
+}
+
+fn relative_if_under(resolved: &str, base: &str) -> Option<String> {
+    let r_low = resolved.to_lowercase();
+    let b_low = base.trim_end_matches('/').to_lowercase();
+    if r_low == b_low {
+        return Some(String::new());
+    }
     let prefix = format!("{b_low}/");
     if r_low.starts_with(&prefix) {
-        resolved.get(prefix.len()..).unwrap_or(resolved).to_string()
+        Some(resolved.get(prefix.len()..).unwrap_or(resolved).to_string())
     } else {
-        resolved.to_string()
+        None
     }
+}
+
+fn resolve_and_contain(
+    raw_target: &str,
+    base_dir: &Path,
+) -> Result<(PathBuf, PathBuf, String), ProtectedMatch> {
+    let rel = Path::new(raw_target);
+    let candidate = if rel.is_absolute() {
+        rel.to_path_buf()
+    } else {
+        base_dir.join(rel)
+    };
+    check_no_symlink_components(&candidate)?;
+    let base_canon_path = std::fs::canonicalize(base_dir).map_err(|_| ProtectedMatch {
+        code: "HOOK_PATH_OUTSIDE_ROOT",
+        reason: "failed to canonicalize workspace root",
+        is_sentinel: false,
+    })?;
+    let (deepest_canon, resolved_path) = canonicalize_deepest(&candidate)?;
+    let base_canon = strip_verbatim(&base_canon_path);
+    let resolved = strip_verbatim(&resolved_path);
+    if !is_within_base(&resolved, &base_canon) {
+        return Err(ProtectedMatch {
+            code: "HOOK_PATH_OUTSIDE_ROOT",
+            reason: "target escapes workspace root",
+            is_sentinel: false,
+        });
+    }
+    let check_path = relative_if_under(&resolved, &base_canon).unwrap_or(resolved);
+    Ok((base_canon_path, deepest_canon, check_path))
 }
 
 fn check_fs_and_canonical(
@@ -245,39 +315,66 @@ fn check_fs_and_canonical(
     base_dir: &Path,
     policy: &HookPolicy,
     agent: &str,
+    read_only: bool,
 ) -> Option<ProtectedMatch> {
-    let rel = Path::new(raw_target);
-    let candidate = if rel.is_absolute() {
-        rel.to_path_buf()
-    } else {
-        base_dir.join(rel)
+    let (base_canon_path, deepest_canon, check_path) = match resolve_and_contain(raw_target, base_dir) {
+        Ok(vals) => vals,
+        Err(blocked) => return Some(blocked),
     };
-    if let Err(blocked) = check_no_symlink_components(&candidate) {
-        return Some(blocked);
+    if has_sentinel_ancestor(&deepest_canon, Some(&base_canon_path)) {
+        return Some(ProtectedMatch {
+            code: "HOOK_SENTINEL_DENIED",
+            reason: SENTINEL_REDACTED,
+            is_sentinel: true,
+        });
     }
-    let resolved = strip_verbatim(&canonicalize_deepest(&candidate));
-    let base_canon = strip_verbatim(&canonicalize_deepest(base_dir));
-    let check_path = relative_if_under(&resolved, &base_canon);
-    classify_protected_path(
-        &check_path,
-        policy.enforce_test_lock,
-        agent,
-        &policy.exclude_globs,
-        &policy.extra_globs,
-    )
+    if read_only {
+        classify_read_path(&check_path)
+    } else {
+        classify_protected_path(
+            &check_path,
+            policy.enforce_test_lock,
+            agent,
+            &policy.exclude_globs,
+            &policy.extra_globs,
+        )
+    }
+}
+
+fn record_hook_audit(
+    rig_dir: &Path,
+    client: &str,
+    action: &str,
+    status: &str,
+    payload_json: &str,
+) -> Result<(), String> {
+    if !rig_dir.join("queue.db").is_file() || !rig_dir.join("audit.db").is_file() {
+        return Ok(());
+    }
+    let ts = SystemClock.now_utc_iso();
+    let actor = format!("hook/{client}");
+    run_coupled_tx(rig_dir, |conn| {
+        let spec = AuditAppendSpec {
+            timestamp: &ts,
+            task_id: "HOOK-GUARD",
+            action,
+            agent: &actor,
+            verification_status: status,
+            payload_json,
+        };
+        let _ = append_coupled_audit(conn, &spec)?;
+        Ok(Some(()))
+    })
+    .map_err(|err| err.to_string())
 }
 
 fn record_denied_audit(
     rig_dir: &Path,
     client: &str,
     tool_name: &str,
-    agent: &str,
     hit: &ProtectedMatch,
     raw_target: &str,
-) {
-    if !rig_dir.join("queue.db").is_file() || !rig_dir.join("audit.db").is_file() {
-        return;
-    }
+) -> Result<(), String> {
     let safe_target = if hit.is_sentinel {
         SENTINEL_REDACTED.to_string()
     } else {
@@ -290,30 +387,35 @@ fn record_denied_audit(
         "target": safe_target,
     })
     .to_string();
-    let ts = SystemClock.now_utc_iso();
-    let actor = if agent.is_empty() { "hook-guard" } else { agent };
-    let _ = run_coupled_tx(rig_dir, |conn| {
-        let spec = AuditAppendSpec {
-            timestamp: &ts,
-            task_id: "HOOK-PRETOOL",
-            action: "hook_pretool_denied",
-            agent: actor,
-            verification_status: "denied",
-            payload_json: &payload_json,
-        };
-        let _ = append_coupled_audit(conn, &spec)?;
-        Ok(Some(()))
-    });
+    record_hook_audit(rig_dir, client, "hook_pretool_denied", "denied", &payload_json)
+}
+
+fn deny_with_audit(
+    rig_dir: &Path,
+    client: &str,
+    tool_name: &str,
+    hit: &ProtectedMatch,
+    raw_target: &str,
+) -> CliFailure {
+    if record_denied_audit(rig_dir, client, tool_name, hit, raw_target).is_err() {
+        return deny_response(client, "HOOK_AUDIT_ERROR", "failed to persist hook denial audit row");
+    }
+    deny_response(client, hit.code, hit.reason)
 }
 
 fn deny_response(client: &str, code: &str, reason: &str) -> CliFailure {
     let fix = match code {
         "HOOK_TEST_LOCK" => "Fix: route test edits to unit_tester or adjust test_lock_exclude_globs in rig.json.",
-        "HOOK_SENTINEL_PATH" => "Fix: never access sentinel-protected paths; stay inside task scope.",
+        "HOOK_SENTINEL_PATH" | "HOOK_SENTINEL_DENIED" => {
+            "Fix: never access sentinel-protected paths; stay inside task scope."
+        }
         "HOOK_RIG_PROTECTED" | "HOOK_CONFIG_PROTECTED" => {
             "Fix: use StigmeRig CLI commands instead of editing control files directly."
         }
-        "HOOK_SYMLINK_BLOCKED" => "Fix: target a regular file path without symlinks or reparse points.",
+        "HOOK_SYMLINK_BLOCKED" | "HOOK_SYMLINK_ERROR" => {
+            "Fix: target a regular file path without symlinks or reparse points."
+        }
+        "HOOK_DESTRUCTIVE_SHELL" => "Fix: avoid destructive recursive rm or force-push commands.",
         _ => "Fix: pass a valid JSON hook payload targeting an unprotected repository path.",
     };
     let out = json!({
@@ -389,19 +491,8 @@ fn collect_overlap_warnings(rig_dir: &Path, targets: &[String]) -> Vec<String> {
     warnings
 }
 
-fn extract_agent(payload: &Value) -> String {
-    payload
-        .get("agent")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            payload
-                .get("tool_input")
-                .and_then(|ti| ti.get("agent"))
-                .and_then(Value::as_str)
-        })
-        .map(String::from)
-        .or_else(|| std::env::var("STIGMERIG_AGENT").ok())
-        .unwrap_or_default()
+fn extract_trusted_agent() -> String {
+    std::env::var("STIGMERIG_AGENT").unwrap_or_default()
 }
 
 fn evaluate_write_tool(
@@ -422,14 +513,32 @@ fn evaluate_write_tool(
             &policy.exclude_globs,
             &policy.extra_globs,
         )
-        .or_else(|| check_fs_and_canonical(target, &base_dir, policy, agent));
+        .or_else(|| check_fs_and_canonical(target, &base_dir, policy, agent, false));
         if let Some(m) = hit {
-            record_denied_audit(rig_dir, client, tool_name, agent, &m, target);
-            return Err(deny_response(client, m.code, m.reason));
+            return Err(deny_with_audit(rig_dir, client, tool_name, &m, target));
         }
     }
     let warnings = collect_overlap_warnings(rig_dir, &targets);
     allow_response(client, &warnings)
+}
+
+fn evaluate_read_tool(
+    rig_dir: &Path,
+    client: &str,
+    tool_name: &str,
+    policy: &HookPolicy,
+    payload: &Value,
+) -> Result<(), CliFailure> {
+    let targets = extract_write_targets(payload);
+    let base_dir = resolve_base_dir(rig_dir);
+    for target in &targets {
+        let hit = classify_read_path(target)
+            .or_else(|| check_fs_and_canonical(target, &base_dir, policy, "", true));
+        if let Some(m) = hit {
+            return Err(deny_with_audit(rig_dir, client, tool_name, &m, target));
+        }
+    }
+    allow_response(client, &[])
 }
 
 fn evaluate_shell_tool(
@@ -448,11 +557,43 @@ fn evaluate_shell_tool(
             &policy.exclude_globs,
             &policy.extra_globs,
         ) {
-            record_denied_audit(rig_dir, client, tool_name, agent, &m, &cmd);
-            return Err(deny_response(client, m.code, m.reason));
+            return Err(deny_with_audit(rig_dir, client, tool_name, &m, &cmd));
         }
     }
     allow_response(client, &[])
+}
+
+fn evaluate_unknown_tool(
+    rig_dir: &Path,
+    client: &str,
+    tool_name: &str,
+    policy: &HookPolicy,
+) -> Result<(), CliFailure> {
+    if policy.policy_tier == "solo" {
+        let warn = format!("Unknown hook tool '{tool_name}' allowed under solo profile");
+        let payload_json = json!({
+            "client": client,
+            "tool_name": tool_name,
+            "code": "HOOK_UNKNOWN_TOOL_WARN",
+        })
+        .to_string();
+        if record_hook_audit(rig_dir, client, "hook_pretool_unknown_tool", "warn", &payload_json)
+            .is_err()
+        {
+            return Err(deny_response(
+                client,
+                "HOOK_AUDIT_ERROR",
+                "failed to persist unknown-tool audit warning",
+            ));
+        }
+        return allow_response(client, &[warn]);
+    }
+    let m = ProtectedMatch {
+        code: "HOOK_UNKNOWN_TOOL",
+        reason: "unknown tool denied under team/enterprise policy",
+        is_sentinel: false,
+    };
+    Err(deny_with_audit(rig_dir, client, tool_name, &m, tool_name))
 }
 
 /// Execute `stigmerig hook pre-tool`.
@@ -463,21 +604,45 @@ pub fn run_hook_pre_tool(rig_dir: &Path, args: &HookPreToolArgs) -> Result<(), C
     let client = args.client.as_str();
     let raw_stdin = match read_bounded_stdin() {
         Ok(s) => s,
-        Err((code, reason)) => return Err(deny_response(client, code, reason)),
+        Err((code, reason)) => {
+            let m = ProtectedMatch { code, reason, is_sentinel: false };
+            return Err(deny_with_audit(rig_dir, client, "", &m, "[STDIN_ERROR]"));
+        }
     };
     let Ok(payload) = serde_json::from_str::<Value>(&raw_stdin) else {
-        return Err(deny_response(client, "HOOK_MALFORMED_JSON", "hook payload is not valid JSON"));
+        let m = ProtectedMatch {
+            code: "HOOK_MALFORMED_JSON",
+            reason: "hook payload is not valid JSON",
+            is_sentinel: false,
+        };
+        return Err(deny_with_audit(rig_dir, client, "", &m, "[STDIN_ERROR]"));
     };
-    let Some(tool_name) = payload.get("tool_name").and_then(Value::as_str) else {
-        return Err(deny_response(client, "HOOK_MISSING_TOOL", "hook payload missing string tool_name"));
+    if !payload.is_object() {
+        let m = ProtectedMatch {
+            code: "HOOK_MALFORMED_JSON",
+            reason: "hook payload must be a JSON object",
+            is_sentinel: false,
+        };
+        return Err(deny_with_audit(rig_dir, client, "", &m, "[STDIN_ERROR]"));
+    }
+    let Some(tool_name) = payload
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        let m = ProtectedMatch {
+            code: "HOOK_MISSING_TOOL",
+            reason: "hook payload missing non-empty string tool_name",
+            is_sentinel: false,
+        };
+        return Err(deny_with_audit(rig_dir, client, "", &m, "[MISSING_TOOL]"));
     };
-    let agent = extract_agent(&payload);
+    let agent = extract_trusted_agent();
     let policy = load_hook_policy(rig_dir);
-    if is_write_tool(tool_name) {
-        return evaluate_write_tool(rig_dir, client, tool_name, &agent, &policy, &payload);
+    match classify_hook_tool_kind(tool_name) {
+        HookToolKind::Write => evaluate_write_tool(rig_dir, client, tool_name, &agent, &policy, &payload),
+        HookToolKind::Read => evaluate_read_tool(rig_dir, client, tool_name, &policy, &payload),
+        HookToolKind::Shell => evaluate_shell_tool(rig_dir, client, tool_name, &agent, &policy, &payload),
+        HookToolKind::Unknown => evaluate_unknown_tool(rig_dir, client, tool_name, &policy),
     }
-    if is_shell_tool(tool_name) {
-        return evaluate_shell_tool(rig_dir, client, tool_name, &agent, &policy, &payload);
-    }
-    allow_response(client, &[])
 }

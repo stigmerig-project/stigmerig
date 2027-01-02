@@ -68,11 +68,11 @@ def detect_git_touched_paths(rig_dir: Path, task_id: str) -> list[str]:
             detected.append(norm)
 
     if _git_output_lines(ws_root, clean_env, "rev-parse", "--verify", "--quiet", "HEAD") is not None:
-        _collect(_git_output_lines(ws_root, clean_env, "diff", "--name-only", "HEAD", "--", ".", *_GIT_EXCLUDE_PATHSPECS))
+        _collect(_git_output_lines(ws_root, clean_env, "-c", "core.quotepath=false", "diff", "--name-only", "HEAD", "--", ".", *_GIT_EXCLUDE_PATHSPECS))
     else:
-        _collect(_git_output_lines(ws_root, clean_env, "diff", "--cached", "--name-only", "--", ".", *_GIT_EXCLUDE_PATHSPECS))
-        _collect(_git_output_lines(ws_root, clean_env, "diff", "--name-only", "--", ".", *_GIT_EXCLUDE_PATHSPECS))
-    _collect(_git_output_lines(ws_root, clean_env, "ls-files", "--others", "--exclude-standard", "--", ".", *_GIT_EXCLUDE_PATHSPECS))
+        _collect(_git_output_lines(ws_root, clean_env, "-c", "core.quotepath=false", "diff", "--cached", "--name-only", "--", ".", *_GIT_EXCLUDE_PATHSPECS))
+        _collect(_git_output_lines(ws_root, clean_env, "-c", "core.quotepath=false", "diff", "--name-only", "--", ".", *_GIT_EXCLUDE_PATHSPECS))
+    _collect(_git_output_lines(ws_root, clean_env, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "--", ".", *_GIT_EXCLUDE_PATHSPECS))
     branch_lines = _git_output_lines(ws_root, clean_env, "symbolic-ref", "--quiet", "--short", "HEAD")
     if branch_lines and branch_lines[0].strip() == f"task/{task_id}":
         if _git_output_lines(ws_root, clean_env, "show-ref", "--verify", "--quiet", "refs/heads/main") is not None:
@@ -729,9 +729,14 @@ def build_single_stateless_parser(cmd: str) -> Any:
     import argparse
     import importlib
 
-    parser = argparse.ArgumentParser(prog="stigmerig", description="Sovereign local-first multi-agent stigmergy coordination engine")
+    class _HintArgumentParser(argparse.ArgumentParser):
+        def error(self, message: str) -> Any:
+            print(f"Fix: run '{self.prog} --help'", file=sys.stderr)
+            super().error(message)
+
+    parser = _HintArgumentParser(prog="stigmerig", description="Sovereign local-first multi-agent stigmergy coordination engine")
     parser.add_argument("--rig-dir", type=str, default=None)
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers = parser.add_subparsers(dest="command", required=True, parser_class=_HintArgumentParser)
     if _register_inline_stateless_parser(cmd, subparsers):
         return parser
     if cmd == "checkpoint":
@@ -778,6 +783,26 @@ def _check_no_symlink_path(cand: Path, ws_ancs: set[Path], raw: str) -> None:
             raise ValueError(f"--gate-receipt '{raw}' must not be or traverse a symlink or junction")
 
 
+def _verify_gate_receipt_head_sha(parsed: dict[str, Any], ws_root: Path, raw: str) -> None:
+    """Reject gate receipts carrying an invalid or stale head_sha relative to git HEAD."""
+    if "head_sha" not in parsed:
+        return
+    raw_sha = parsed.get("head_sha")
+    if not isinstance(raw_sha, str) or not raw_sha.strip():
+        raise ValueError(f"--gate-receipt '{raw}' head_sha must be a non-empty string")
+    if not (ws_root / ".git").exists():
+        return
+    import subprocess
+
+    proc = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=str(ws_root),
+        capture_output=True, text=True, timeout=5, check=False,
+    )
+    head = proc.stdout.strip()
+    if proc.returncode == 0 and head and raw_sha.strip().lower() != head.lower():
+        raise ValueError(f"--gate-receipt '{raw}' head_sha '{raw_sha.strip()}' is stale (HEAD is {head[:12]})")
+
+
 def validate_gate_receipt_path(raw: str, rig_dir: Path) -> Path:
     """Validate a repo-contained non-symlink JSON gate receipt path and schema."""
     ws_root = rig_dir.parent.resolve()
@@ -794,8 +819,11 @@ def validate_gate_receipt_path(raw: str, rig_dir: Path) -> Path:
 
     parsed = read_regular_nonlink_json(resolved)
     req = ("secrets", "traps", "health_diff", "test_lock")
-    if not isinstance(parsed, dict) or any(not isinstance(parsed.get(k), bool) for k in req):
-        raise ValueError(f"--gate-receipt '{raw}' must be a JSON object with boolean keys {req}")
+    if not isinstance(parsed, dict) or any(parsed.get(k) is not True for k in req):
+        raise ValueError(f"--gate-receipt '{raw}' must be a JSON object with boolean keys {req} all set to true")
+    if str(parsed.get("source") or "").strip().lower() == "cache":
+        raise ValueError(f"--gate-receipt '{raw}' must not use cached receipt (source=cache)")
+    _verify_gate_receipt_head_sha(parsed, ws_root, raw)
     return resolved
 
 
@@ -838,17 +866,18 @@ def _run_task_list(args: argparse.Namespace, rig: Any) -> int:
         raise ValueError("--compact requires --json")
     active_only = args.status is None and not getattr(args, "include_all", False)
     team_filter = getattr(args, "team", None)
+    allow_pers = bool(getattr(args, "allow_personal", False))
     if args.status == "waiting_human":
         from stigmerig.rules import classify_wait_state
 
-        raw_blocked = rig.list_tasks(status="blocked", parent_id=args.parent, active_only=active_only, team=team_filter)
+        raw_blocked = rig.list_tasks(status="blocked", parent_id=args.parent, active_only=active_only, team=team_filter, allow_personal=allow_pers)
         tasks = [
             t
             for t in raw_blocked
             if classify_wait_state("blocked", [s.strip() for s in str(t.get("tags") or "").split(",") if s.strip()]) == "waiting_human"
         ]
     else:
-        tasks = rig.list_tasks(status=args.status, parent_id=args.parent, active_only=active_only, team=team_filter)
+        tasks = rig.list_tasks(status=args.status, parent_id=args.parent, active_only=active_only, team=team_filter, allow_personal=allow_pers)
     if getattr(args, "card", False):
         cards = [format_cli_review_card(build_cli_review_card(rig, str(t["id"]))) for t in tasks[:35]]
         print("\n\n".join(cards) if cards else "No tasks found.")
@@ -874,7 +903,7 @@ def _run_task_create_or_read(args: argparse.Namespace, rig: Any) -> int:
         return 0
     if args.subcommand == "list":
         return _run_task_list(args, rig)
-    task = rig.get_task(args.id)
+    task = rig.get_task(args.id, allow_personal=bool(getattr(args, "allow_personal", False)))
     if not task:
         print(f"[ERROR] Task {args.id} not found", file=sys.stderr)
         return 1
@@ -892,7 +921,7 @@ def _claim_next_task(args: argparse.Namespace, rig: Any) -> int:
     max_rev = load_rig_config(rig.rig_dir).get("max_pending_review")
     reason = "No claimable todo tasks available"
     for _ in range(3):
-        all_tasks = rig.list_tasks(status=None, parent_id=None, active_only=False)
+        all_tasks = rig.list_tasks(status=None, parent_id=None, active_only=False, allow_personal=bool(getattr(args, "allow_personal", False)))
         cand, reason = select_next_claimable_task(
             all_tasks,
             max_pending_review=max_rev,
@@ -1479,6 +1508,9 @@ def _run_audit_or_board(args: argparse.Namespace, rig: Any, write_output: Any = 
         return _run_audit_report_or_witness(args, rig, write_output)
     if args.command == "audit":
         if args.subcommand == "log":
+            if str(args.action or "").strip().lower().startswith("hook_"):
+                print("[ERROR] Reserved audit action prefix 'hook_' cannot be logged manually", file=sys.stderr)
+                return 1
             entry_hash = rig.log_audit(
                 task_id=args.task,
                 action=args.action,

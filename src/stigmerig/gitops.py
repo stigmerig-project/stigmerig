@@ -259,28 +259,31 @@ def recover_git_locks(
     return base
 
 
-def _parse_worktree_porcelain(repo_root: Path) -> list[tuple[Path, bool]]:
-    """Parse `git worktree list --porcelain` into (path, is_locked) tuples."""
+def _parse_worktree_porcelain(repo_root: Path) -> list[tuple[Path, bool, bool]]:
+    """Parse `git worktree list --porcelain` into (path, is_locked, is_prunable) tuples."""
     res = _run_git(["worktree", "list", "--porcelain"], repo_root, check=False)
     if res.returncode != 0:
         return []
-    entries: list[tuple[Path, bool]] = []
+    entries: list[tuple[Path, bool, bool]] = []
     cur_path: Optional[Path] = None
     cur_locked = False
+    cur_prunable = False
     for raw in res.stdout.splitlines():
         line = raw.strip()
         if not line:
             if cur_path is not None:
-                entries.append((cur_path, cur_locked))
-                cur_path, cur_locked = None, False
+                entries.append((cur_path, cur_locked, cur_prunable))
+                cur_path, cur_locked, cur_prunable = None, False, False
         elif line.startswith("worktree "):
             if cur_path is not None:
-                entries.append((cur_path, cur_locked))
-            cur_path, cur_locked = Path(line[9:].strip()), False
+                entries.append((cur_path, cur_locked, cur_prunable))
+            cur_path, cur_locked, cur_prunable = Path(line[9:].strip()), False, False
         elif line == "locked" or line.startswith("locked "):
             cur_locked = True
+        elif line == "prunable" or line.startswith("prunable "):
+            cur_prunable = True
     if cur_path is not None:
-        entries.append((cur_path, cur_locked))
+        entries.append((cur_path, cur_locked, cur_prunable))
     return entries
 
 
@@ -330,14 +333,24 @@ def _is_entry_under_wt_root(entry: Path, wt_root_res: Path) -> bool:
         return False
 
 
+def _should_keep_porcelain_entry(
+    path: Path, prunable: bool, wt_root_res: Path, include_prunable: bool
+) -> bool:
+    if include_prunable:
+        return prunable or not path.exists() or _is_entry_under_wt_root(path, wt_root_res)
+    return path.exists() and not prunable and _is_entry_under_wt_root(path, wt_root_res)
+
+
 def _gather_worktree_candidates(
     root: Path,
     wt_root: Path,
     active_upper: set[str],
+    *,
+    include_prunable: bool = False,
 ) -> list[tuple[Path, bool]]:
     """Collect candidate orphan worktrees from wt_root and git worktree porcelain."""
     porcelain = _parse_worktree_porcelain(root)
-    locked_by_key = {_norm_path_key(p): locked for p, locked in porcelain}
+    locked_by_key = {_norm_path_key(p): locked for p, locked, _ in porcelain}
     wt_root_key = _norm_path_key(wt_root)
     wt_root_res = wt_root.resolve()
     candidates: list[tuple[Path, bool]] = []
@@ -350,11 +363,11 @@ def _gather_worktree_candidates(
                 seen_keys.add(key)
                 candidates.append((entry, locked_by_key.get(key, False)))
 
-    for p, locked in porcelain:
+    for p, locked, prunable in porcelain:
         key = _norm_path_key(p)
         if key in seen_keys or key == wt_root_key or p.name.upper() in active_upper:
             continue
-        if _is_entry_under_wt_root(p, wt_root_res):
+        if _should_keep_porcelain_entry(p, prunable, wt_root_res, include_prunable):
             seen_keys.add(key)
             candidates.append((p, locked))
     return candidates
@@ -373,6 +386,8 @@ def _classify_single_worktree(
         cls, reason = "live_pid", f"probe_error: {probe_error}"
     elif active_procs:
         cls, reason = "live_pid", f"active_git_processes: {len(active_procs)} (pass --force if unrelated repo)"
+    elif not wt_path.exists():
+        cls, reason = "clean_orphan", "prunable_missing_worktree_dir"
     elif (marker := _detect_worktree_op_marker(wt_path, is_locked)) is not None:
         cls, reason = "live_pid", f"worktree_op_marker: {marker}"
     elif is_reparse_or_junction(wt_path / ".git"):
@@ -395,6 +410,7 @@ def classify_orphan_worktrees(
     active_task_ids: Optional[set[str] | frozenset[str]] = None,
     *,
     worktrees_dir: Optional[Path] = None,
+    include_prunable: bool = False,
 ) -> list[dict[str, Any]]:
     """Classify inactive worktrees under .worktrees (or worktrees_dir)."""
     root = Path(repo_root).resolve()
@@ -409,7 +425,7 @@ def classify_orphan_worktrees(
             }
         ]
     active_upper = {t.upper() for t in (active_task_ids or ())}
-    candidates = _gather_worktree_candidates(root, wt_root, active_upper)
+    candidates = _gather_worktree_candidates(root, wt_root, active_upper, include_prunable=include_prunable)
     if not candidates:
         return []
     active_procs, probe_error = _recheck_processes(force=True)
@@ -462,7 +478,7 @@ def prune_clean_orphan_worktree(
         return {"ok": False, "status": "BLOCKED", "path": str(wt), "removed": False, "error": str(exc)}
     if procs:
         return {"ok": False, "status": "BLOCKED", "path": str(wt), "removed": False, "error": f"active_git_processes: {len(procs)} (pass --force if unrelated repo)"}
-    locked_map = {_norm_path_key(p): locked for p, locked in _parse_worktree_porcelain(root)}
+    locked_map = {_norm_path_key(p): locked for p, locked, _prunable in _parse_worktree_porcelain(root)}
     if (marker := _detect_worktree_op_marker(wt, locked_map.get(_norm_path_key(wt), False))) is not None:
         return {"ok": False, "status": "BLOCKED", "path": str(wt), "removed": False, "error": f"worktree_op_marker: {marker}"}
     status_res = _run_git(["status", "--porcelain", "--untracked-files=all"], wt, check=False)

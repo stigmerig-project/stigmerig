@@ -408,6 +408,31 @@ def _compute_card_risk(
     return score, reason, drift_badge, col_badge
 
 
+def _redact_card_fields(
+    meta: dict[str, Any],
+    task: dict[str, Any],
+    task_id: str,
+    repo_root: Path,
+) -> tuple[list[str], list[str], str, str, list[str]]:
+    """Redact sentinel-guarded paths and text in review decision card fields."""
+    from stigmerig.safe_io import is_sentinel_guarded_path, redact_sentinel_text_in_repo
+
+    ev_paths = [
+        "[REDACTED_SENTINEL_PATH]" if is_sentinel_guarded_path(str(p), repo_root) else str(p)
+        for p in meta["evidence_paths"]
+    ]
+    touched_safe = [
+        "[REDACTED_SENTINEL_PATH]" if is_sentinel_guarded_path(str(p), repo_root) else str(p)
+        for p in meta["touched_paths"][:12]
+    ]
+    safe_summary = redact_sentinel_text_in_repo(
+        meta["summary"] or f"Task {task_id} awaiting review verification.", repo_root
+    )
+    safe_title = redact_sentinel_text_in_repo(str(task.get("title") or ""), repo_root)
+    safe_tradeoffs = [redact_sentinel_text_in_repo(str(x), repo_root) for x in meta["tradeoffs"]]
+    return ev_paths, touched_safe, safe_summary, safe_title, safe_tradeoffs
+
+
 def build_review_card(
     conn: sqlite3.Connection,
     rig_dir: Path,
@@ -431,13 +456,15 @@ def build_review_card(
     risk_tags = [t for t in tags_list if t.lower() in hf_tags]
     net_loc_delta = _safe_diff_int(dm, "net_loc_delta", allow_negative=True)
     risk_score, risk_reason, drift_badge, col_badge = _compute_card_risk(meta, risk_tags, net_loc_delta)
-    ev_paths = meta["evidence_paths"]
+    ev_paths, touched_safe, safe_summary, safe_title, safe_tradeoffs = _redact_card_fields(
+        meta, task, task_id, rig_dir.resolve().parent
+    )
     status = str(task.get("status") or "")
     return 200, {
-        "schema_version": SCHEMA_VERSION, "task_id": task_id, "title": str(task.get("title") or ""),
+        "schema_version": SCHEMA_VERSION, "task_id": task_id, "title": safe_title,
         "status": status, "wait_state": classify_wait_state(status, tags_list),
-        "summary": meta["summary"] or f"Task {task_id} awaiting review verification.",
-        "tradeoffs": meta["tradeoffs"], "closure_reason": meta["closure_reason"], "verification_cmd": meta["verification_cmd"],
+        "summary": safe_summary,
+        "tradeoffs": safe_tradeoffs, "closure_reason": meta["closure_reason"], "verification_cmd": meta["verification_cmd"],
         "risk_score": risk_score, "risk_reason": risk_reason,
         "scope_drift_badge": drift_badge, "collateral_edit_badge": col_badge,
         "gates": {
@@ -449,7 +476,7 @@ def build_review_card(
         "diff": {
             "net_loc_delta": net_loc_delta,
             **{k: _safe_diff_int(dm, k) for k in ("lines_added", "lines_deleted", "files_deleted")},
-            "touched_files": meta["touched_paths"][:12],
+            "touched_files": touched_safe,
         },
         "risk": {
             "high_friction": bool(risk_tags), "risk_tags": risk_tags, "claimed_by": task.get("claimed_by"),

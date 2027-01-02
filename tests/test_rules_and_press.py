@@ -184,7 +184,7 @@ def test_validate_closure_receipt_human_gated_requirements() -> None:
                 summary="Verified release gate",
                 tradeoffs=("kept legacy path",),
                 closure_reason="no-follow-on",
-                gate_receipt={"secrets": True, "traps": True, "health_diff": False, "test_lock": True},
+                gate_receipt={"secrets": True, "traps": True, "health_diff": True, "test_lock": True},
                 evidence_paths=("artifacts/report.json",),
             ),
         )

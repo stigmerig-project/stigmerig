@@ -13,7 +13,32 @@ use stigmerig_domain::{
 const SELECT_TASK_COLS: &str = "\
 SELECT id, title, status, COALESCE(priority, 100), created_at, updated_at, \
 claimed_by, lease_until, COALESCE(version, 0), context_path, parent_id, tags, \
-author, archetype, COALESCE(team, 'default'), COALESCE(rework_rounds, 0) FROM tasks";
+author, archetype, COALESCE(team, 'default'), COALESCE(rework_rounds, 0), \
+claimed_paths_json FROM tasks";
+
+const SELECT_TASK_COLS_LEGACY: &str = "\
+SELECT id, title, status, COALESCE(priority, 100), created_at, updated_at, \
+claimed_by, lease_until, COALESCE(version, 0), context_path, parent_id, tags, \
+author, archetype, COALESCE(team, 'default'), COALESCE(rework_rounds, 0), \
+NULL FROM tasks";
+
+/// Return `true` if a task belongs to the private `personal` team or tag scope.
+#[must_use]
+pub fn is_personal_task(team: &str, tags: Option<&str>) -> bool {
+    if team.trim().eq_ignore_ascii_case("personal") {
+        return true;
+    }
+    let Some(raw) = tags else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.starts_with('[') {
+        if let Ok(parsed) = serde_json::from_str::<Vec<String>>(trimmed) {
+            return parsed.iter().any(|t| t.trim().eq_ignore_ascii_case("personal"));
+        }
+    }
+    trimmed.split(',').any(|t| t.trim().eq_ignore_ascii_case("personal"))
+}
 
 /// Filter parameters for `list_tasks`.
 #[derive(Default)]
@@ -22,6 +47,7 @@ pub struct ListTasksFilter<'a> {
     pub parent_id: Option<&'a str>,
     pub team: Option<&'a str>,
     pub active_only: bool,
+    pub allow_personal: bool,
 }
 
 #[allow(clippy::elidable_lifetime_names)]
@@ -43,11 +69,17 @@ fn map_task_row<'r>(row: &Row<'r>) -> rusqlite::Result<TaskRecord> {
         archetype: row.get(13)?,
         team: row.get(14)?,
         rework_rounds: row.get(15)?,
+        claimed_paths_json: row.get(16)?,
     })
 }
 
+fn has_claimed_paths(conn: &Connection) -> bool {
+    has_column(conn, "claimed_paths_json").unwrap_or(false)
+}
+
 fn read_task_conn(conn: &Connection, task_id: &str) -> Result<Option<TaskRecord>, StigmerigError> {
-    let sql = format!("{SELECT_TASK_COLS} WHERE id = ?1");
+    let base = if has_claimed_paths(conn) { SELECT_TASK_COLS } else { SELECT_TASK_COLS_LEGACY };
+    let sql = format!("{base} WHERE id = ?1");
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|e| StigmerigError::Storage(format!("get_task prepare failed: {e}")))?;
@@ -60,14 +92,32 @@ fn read_task_conn(conn: &Connection, task_id: &str) -> Result<Option<TaskRecord>
     }
 }
 
-/// Fetch a single task record by ID using a live `mode=ro` connection.
+/// Fetch a single task record by ID, hiding personal-queue tasks unless `allow_personal` is `true`.
+///
+/// # Errors
+/// Returns `StigmerigError` on validation, reparse, or SQLite failure.
+pub fn get_task_scoped(
+    rig_dir: &Path,
+    task_id: &str,
+    allow_personal: bool,
+) -> Result<Option<TaskRecord>, StigmerigError> {
+    validate_task_id(task_id)?;
+    let conn = open_readonly(rig_dir, &rig_dir.join("queue.db"))?;
+    let task = read_task_conn(&conn, task_id)?;
+    if let Some(ref rec) = task {
+        if !allow_personal && is_personal_task(&rec.team, rec.tags.as_deref()) {
+            return Ok(None);
+        }
+    }
+    Ok(task)
+}
+
+/// Fetch a single task record by ID using a live `mode=ro` connection (excludes personal tasks).
 ///
 /// # Errors
 /// Returns `StigmerigError` on validation, reparse, or SQLite failure.
 pub fn get_task(rig_dir: &Path, task_id: &str) -> Result<Option<TaskRecord>, StigmerigError> {
-    validate_task_id(task_id)?;
-    let conn = open_readonly(rig_dir, &rig_dir.join("queue.db"))?;
-    read_task_conn(&conn, task_id)
+    get_task_scoped(rig_dir, task_id, false)
 }
 
 /// List tasks ordered by `priority ASC, created_at ASC, id ASC`.
@@ -77,7 +127,8 @@ pub fn get_task(rig_dir: &Path, task_id: &str) -> Result<Option<TaskRecord>, Sti
 #[allow(clippy::elidable_lifetime_names)]
 pub fn list_tasks<'a>(rig_dir: &Path, filter: &ListTasksFilter<'a>) -> Result<Vec<TaskRecord>, StigmerigError> {
     let conn = open_readonly(rig_dir, &rig_dir.join("queue.db"))?;
-    let mut sql = format!("{SELECT_TASK_COLS} WHERE 1=1");
+    let base = if has_claimed_paths(&conn) { SELECT_TASK_COLS } else { SELECT_TASK_COLS_LEGACY };
+    let mut sql = format!("{base} WHERE 1=1");
     let mut args: Vec<Value> = Vec::new();
     if let Some(status) = filter.status {
         args.push(Value::Text(status.to_string()));
@@ -102,7 +153,11 @@ pub fn list_tasks<'a>(rig_dir: &Path, filter: &ListTasksFilter<'a>) -> Result<Ve
         .map_err(|e| StigmerigError::Storage(format!("list_tasks query failed: {e}")))?;
     let mut out = Vec::new();
     for item in rows {
-        out.push(item.map_err(|e| StigmerigError::Storage(e.to_string()))?);
+        let rec = item.map_err(|e| StigmerigError::Storage(e.to_string()))?;
+        if !filter.allow_personal && is_personal_task(&rec.team, rec.tags.as_deref()) {
+            continue;
+        }
+        out.push(rec);
     }
     Ok(out)
 }

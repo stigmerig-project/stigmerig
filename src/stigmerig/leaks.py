@@ -268,6 +268,8 @@ def _is_safe_explicit_rel(raw: str | Path, root_res: Path) -> Path | None:
     text = str(raw)
     if not text or "\x00" in text:
         return None
+    if text.strip().replace("\\", "/") in (".", "./"):
+        return root_res
     if isinstance(raw, Path) and raw.is_absolute():
         return _resolve_abs_explicit_path(raw, root_res)
     parts = _parse_safe_rel_parts(text)

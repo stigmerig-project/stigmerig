@@ -246,8 +246,8 @@ def _validate_gate_receipt_flags(gate_receipt: Optional[Mapping[str, Any]]) -> O
     if not isinstance(gate_receipt, Mapping):
         return "gate_receipt must be a mapping"
     for key in _GATE_BOOL_KEYS:
-        if key in gate_receipt and not isinstance(gate_receipt[key], bool):
-            return f"gate_receipt[{key!r}] must be a boolean"
+        if key in gate_receipt and gate_receipt[key] is not True:
+            return f"gate_receipt[{key!r}] must be True"
     return None
 
 
